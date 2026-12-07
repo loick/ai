@@ -22,8 +22,10 @@ Cover a part directly when consumers rely on its independent behavior. Use a hoo
 ## Drive the rendered UI
 
 - Render with the providers the scenario needs. Use real translations when accessible names depend on them, and give each test fresh provider state. Seed a cache when the scenario starts with cached data.
-- With Testing Library, use `userEvent.setup()` and await the gestures. Query controls by role and accessible name, fields by label, and messages by visible text. Use `within` to scope a repeated control to a recognizable row, dialog, or region.
-- Use `getBy…` for current state, `findBy…` for an asynchronously appearing result, and `queryBy…` for absence. Assert focus, keyboard behavior, or a public callback payload when that is part of the contract.
+- Use the project's interaction helpers and await asynchronous gestures. Find controls by role and accessible name, fields by label, and messages by visible text. Scope repeated controls to a recognizable row, dialog, or region.
+- Check current state directly and wait for asynchronous changes, including disappearance. Assert focus, keyboard behavior, or a public callback payload when that is part of the contract.
+- With Testing Library, `within` scopes queries. Use `getBy…` for current presence, `findBy…` for asynchronous appearance, and `queryBy…` for current absence. Await asynchronous disappearance with `waitForElementToBeRemoved` when the element is initially present.
+- If the project uses a version of `@testing-library/user-event` that supports `setup()`, create a user instance for the test. When using fake timers, pass the runner's timer-advance function to `userEvent.setup({ advanceTimers })` so gestures can finish.
 - Check what the user sees at each meaningful step. A retry test should show the error, let the user trigger the retry, and show the result after success.
 
 For scenario names, test doubles, and network isolation, follow [typescript-unit-tests](../typescript-unit-tests/SKILL.md). Run the affected suite through the project's CI test entry point to confirm discovery and execution. For a regression test, verify that the assertion catches the broken behavior whenever it can be reproduced locally.
