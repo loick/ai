@@ -7,6 +7,8 @@ description: Write or review frontend logic, React component, and hook tests. Ch
 
 Start with a plausible regression. Describe the starting state, what the person does, and what they should observe. Read nearby tests to find the coverage gap and follow the project's test runner and file conventions.
 
+Do not use snapshots in frontend unit or component tests, including inline snapshots and inventories of JSX or rendered markup. Assert the specific visible outcome, returned value or public callback that a regression would change.
+
 ## Choose the lowest layer that can observe the failure
 
 | Regression | Test |

@@ -1,7 +1,7 @@
 ---
 name: coding-conventions
 description: >-
-  Loick's code-authoring conventions — comment style, React component patterns, and JSX formatting. Use whenever writing or editing code, and especially when authoring or changing React / TypeScript (.tsx) components. Triggers: writing code, adding a component, refactoring, "build/add/change a React component", editing JSX.
+  Loick's code-authoring conventions — comment style, React component patterns, JSX formatting, and frontend unit tests. Use whenever writing or editing code, and especially when authoring or changing React / TypeScript (.tsx) components. Triggers: writing code, adding a component, refactoring, "build/add/change a React component", editing JSX.
 metadata:
   domain: dev
   tags: "comments, react, jsx, code-style, conventions"
@@ -39,6 +39,12 @@ A comment describes only the symbol it sits on, pitched at a different altitude 
 - For multi-part UI (tabs, dropdowns, menus), prefer compound components with Context over prop drilling.
 - Compound component API: the main component IS the root (`<Breadcrumb>…</Breadcrumb>`), not a `.Root` child. Attach subparts as static properties (`Breadcrumb.Item`, `Breadcrumb.Separator`).
 
+For JSX conditions and callbacks, follow the [React composition skill](../react-composition/SKILL.md#jsx-readability).
+
 ## JSX Formatting
 
 - Separate sibling components in JSX with a blank line for readability.
+
+## Frontend tests
+
+Follow the [frontend testing skill](../frontend-testing-library/SKILL.md) when writing or reviewing frontend unit and component tests.
