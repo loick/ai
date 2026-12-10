@@ -1,0 +1,5 @@
+interface:
+  display_name: "UX Council"
+  short_description: "Compare UX references and recommend one interaction"
+policy:
+  allow_implicit_invocation: false

@@ -52,9 +52,13 @@ For **Claude Code**, set `ENABLE_LAZYWEB_MCP=1`, `ENABLE_REFERO_MCP=1`, or both 
 For **Codex**, run the command for each server you want and complete sign-in when prompted. Use `codex mcp remove <name>` to remove it later.
 
 ```sh
-codex mcp add lazyweb --url https://www.lazyweb.com/mcp
+codex mcp add lazyweb --url https://www.lazyweb.com/mcp --oauth-client-registration dcr
 codex mcp add refero --url https://api.refero.design/mcp
 ```
+
+If an existing Lazyweb connection shows “Couldn't verify this connector”, retry sign-in with `codex mcp login lazyweb --oauth-client-registration dcr`.
+
+After connecting both servers, invoke `$ux-council` in Codex or `/ux-council` in Claude Code with one interaction to improve. The skill uses at most one research call per server and recommends one change to prototype.
 
 ### Interactive PR feedback
 
