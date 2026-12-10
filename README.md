@@ -43,6 +43,19 @@ Re-run `./install.sh` any time to reconcile config; it is idempotent and stays t
 
 After downloading remote skills, the installer applies `patches/grilling.patch` to ask one question at a time. Upstream remains the source; if the patch no longer applies, installation fails so the customization can be reviewed.
 
+### Optional design research MCPs
+
+Lazyweb provides app screens, flows, and experiment references. Refero provides iOS and web screens and flows. Lazyweb offers free access with usage limits, and Refero's official MCP requires Pro. [Lazyweb MCP](https://design.lazyweb.com/mcp) · [Refero MCP](https://refero.design/mcp)
+
+For **Claude Code**, set `ENABLE_LAZYWEB_MCP=1`, `ENABLE_REFERO_MCP=1`, or both in `.env`, then run `./install.sh`. Both are off by default. Use `/mcp` in Claude Code to authenticate in the browser. To remove an integration, clear its flag and run `claude mcp remove lazyweb --scope user` or `claude mcp remove refero --scope user`.
+
+For **Codex**, run the command for each server you want and complete sign-in when prompted. Use `codex mcp remove <name>` to remove it later.
+
+```sh
+codex mcp add lazyweb --url https://www.lazyweb.com/mcp
+codex mcp add refero --url https://api.refero.design/mcp
+```
+
 ### Interactive PR feedback
 
 Use `/pr-feedback <GitHub PR URL>` to watch a PR until it merges and decide on feedback one item at a time: accept, correct and resolve; or reject with a previewed reply and resolve. Equivalent decisions are reused within that PR. Replies carry no model attribution. Progress lives outside the repo under `~/.local/state/ai/pr-feedback/`; a live agent session is required to keep listening.

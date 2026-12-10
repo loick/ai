@@ -58,6 +58,20 @@ add_mcp "chrome-devtools" '{
   "args": ["-y", "chrome-devtools-mcp@latest"]
 }'
 
+if [ "${ENABLE_LAZYWEB_MCP:-}" = "1" ]; then
+  add_mcp "lazyweb" '{
+    "type": "http",
+    "url": "https://www.lazyweb.com/mcp"
+  }'
+fi
+
+if [ "${ENABLE_REFERO_MCP:-}" = "1" ]; then
+  add_mcp "refero" '{
+    "type": "http",
+    "url": "https://api.refero.design/mcp"
+  }'
+fi
+
 # Device-control MCP for debugging React Native / Expo apps on iOS
 # simulators, Android emulators, and Chromium. The MCP server ships with the
 # argent CLI, so install it globally when it isn't already on PATH.
