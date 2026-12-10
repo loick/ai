@@ -43,22 +43,11 @@ Re-run `./install.sh` any time to reconcile config; it is idempotent and stays t
 
 After downloading remote skills, the installer applies `patches/grilling.patch` to ask one question at a time. Upstream remains the source; if the patch no longer applies, installation fails so the customization can be reviewed.
 
-### Optional design research MCPs
+### UX Council
 
-Lazyweb provides app screens, flows, and experiment references. Refero provides iOS and web screens and flows. Lazyweb offers free access with usage limits, and Refero's official MCP requires Pro. [Lazyweb MCP](https://design.lazyweb.com/mcp) · [Refero MCP](https://refero.design/mcp)
+`./install.sh` installs the UX Council skill and registers Lazyweb and Duo Gallery in Claude Code and in Codex when its CLI is available. Sign in to Lazyweb on first use. Duo Gallery is free and requires no account. [Lazyweb MCP](https://design.lazyweb.com/mcp) · [Duo Gallery MCP](https://duogallery.io/mcp-server)
 
-For **Claude Code**, set `ENABLE_LAZYWEB_MCP=1`, `ENABLE_REFERO_MCP=1`, or both in `.env`, then run `./install.sh`. Both are off by default. Use `/mcp` in Claude Code to authenticate in the browser. To remove an integration, clear its flag and run `claude mcp remove lazyweb --scope user` or `claude mcp remove refero --scope user`.
-
-For **Codex**, run the command for each server you want and complete sign-in when prompted. Use `codex mcp remove <name>` to remove it later.
-
-```sh
-codex mcp add lazyweb --url https://www.lazyweb.com/mcp --oauth-client-registration dcr
-codex mcp add refero --url https://api.refero.design/mcp
-```
-
-If an existing Lazyweb connection shows “Couldn't verify this connector”, retry sign-in with `codex mcp login lazyweb --oauth-client-registration dcr`.
-
-After connecting both servers, invoke `$ux-council` in Codex or `/ux-council` in Claude Code with one interaction to improve. The skill uses at most one research call per server and recommends one change to prototype.
+Invoke `$ux-council` in Codex or `/ux-council` in Claude Code. The skill uses Lazyweb for reports on existing screens and Duo Gallery to find complementary iOS references by category or interface pattern. It returns the report link when available and ends with one change to prototype.
 
 ### Interactive PR feedback
 

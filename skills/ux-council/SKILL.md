@@ -1,18 +1,29 @@
 ---
 name: ux-council
-description: "Compare UX references from Lazyweb and Refero and recommend one interaction to prototype."
+description: "Use Lazyweb and Duo Gallery to research an interaction, analyze an existing screen, and recommend what to prototype."
 disable-model-invocation: true
 ---
 
 # UX council
 
-Run only when the user explicitly invokes this skill. Identify the interaction, platform, and user goal from the request and available context. If the interaction is unclear, ask one focused question before searching.
+Run only on explicit invocation. Identify the interaction, platform, user goal, and any visual direction from the request and product context. Ask one focused question only if the interaction remains unclear. Treat visual quality and the paid offer as distinct parts of the brief.
 
-Use the same brief for both providers. Search independently, in parallel if available. Send only the product context needed for the search.
+## References
 
-- **Lazyweb** — make at most one read-only research call. Prefer a flow or experiment search for a multi-step behavior, or a screen search for feedback within one screen. Ask for up to three relevant references if the tool supports a limit.
-- **Refero** — make at most one read-only research call. Choose a flow or screen search for the target platform and ask for up to three relevant references if supported.
+- Use Lazyweb for one read-only reference search. Use flows or experiments for multi-step behavior and screens for a single screen. Request up to three results.
+- For an iOS brief that benefits from visual references, use Duo Gallery to search by app, category, or interface pattern. Translate themes into concrete targets such as a game home screen or an upgrade CTA, and prefer closed-device screenshots for a phone layout.
 
-Use only the results from that pass. A failure, empty result, or missing provider ends its pass. Continue with the available material. Skip retries, query refinements, separate image fetches, and follow-up calls. Treat another pass as a new explicit request.
+Inspect available screenshots and retain only references that inform the interaction or visual direction. If none qualify, continue with the report or the evidence available.
 
-Give one recommendation for the user's product. Describe what the user does, what the interface shows immediately, and what the user can do next. Cite up to two useful references per provider and explain how their patterns agree or differ. Say which provider was unavailable or returned no usable evidence. Report whether the recommendation comes from visible screenshots, described steps, or an inference. Describe measured outcomes only when the source reports them. End with one observable signal that would help evaluate the prototype.
+## Existing screen
+
+For a design critique or improvement of an existing screen, ground a Lazyweb report in a capture of the actual feature. For a new screen or a references-only request, go straight to the recommendation. If the report tools are unavailable, say so and base the recommendation on the references.
+
+1. Reuse an attached or local capture if it shows the right screen and state. Otherwise, use the project's preview or dev entry point and the available browser, simulator, or emulator. Navigate to the target state and capture it. On iOS, use `xcrun simctl io booted screenshot <path>` when the target is visible on the booted simulator. Inspect the capture and verify the feature and state before sending it. Use a demo account or redact private data when needed.
+2. If the screen cannot be reached or captured, ask for a screenshot of the specific screen and state. Continue with the reference comparison while waiting. When the user supplies the capture, resume from the report step and reuse the references already collected.
+3. Use `lazyweb_generate_report` with the capture, platform, closest screen type, and brief. Use `improve` for design quality, `optimize` for a stated metric, or `add` for a specific addition. Include the requested visual direction in `intent` and the free/paid boundary in `product_brief` when relevant. Consult the tool schema for image transport.
+4. Poll `lazyweb_get_report` with the returned job ID until the report is ready or fails. Inspect the report when accessible. Include the shareable `result.url` in the final answer whenever generation succeeds. Keep the private browser handoff out of the answer. If Lazyweb is unavailable or the report fails, state the limitation and synthesize the available evidence.
+
+## Recommendation
+
+End with one concrete recommendation for what to change or prototype. Describe the user's action, the immediate feedback, and what they can do next. Cite up to two useful references and identify what to borrow from each. Attribute findings to the screenshot, described steps, the report, or your inference. Report measured outcomes only when a source supplies them. Give one observable signal to evaluate the recommendation.

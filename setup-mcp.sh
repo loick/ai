@@ -58,18 +58,23 @@ add_mcp "chrome-devtools" '{
   "args": ["-y", "chrome-devtools-mcp@latest"]
 }'
 
-if [ "${ENABLE_LAZYWEB_MCP:-}" = "1" ]; then
-  add_mcp "lazyweb" '{
-    "type": "http",
-    "url": "https://www.lazyweb.com/mcp"
-  }'
-fi
+add_mcp "lazyweb" '{
+  "type": "http",
+  "url": "https://www.lazyweb.com/mcp"
+}'
 
-if [ "${ENABLE_REFERO_MCP:-}" = "1" ]; then
-  add_mcp "refero" '{
-    "type": "http",
-    "url": "https://api.refero.design/mcp"
-  }'
+add_mcp "duo-gallery" '{
+  "type": "http",
+  "url": "https://duogallery.io/mcp"
+}'
+
+if command -v codex > /dev/null 2>&1; then
+  if ! codex mcp get lazyweb > /dev/null 2>&1; then
+    codex mcp add lazyweb --url https://www.lazyweb.com/mcp --oauth-client-registration dcr
+  fi
+  if ! codex mcp get duo-gallery > /dev/null 2>&1; then
+    codex mcp add duo-gallery --url https://duogallery.io/mcp
+  fi
 fi
 
 # Device-control MCP for debugging React Native / Expo apps on iOS
