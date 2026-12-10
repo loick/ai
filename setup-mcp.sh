@@ -58,6 +58,25 @@ add_mcp "chrome-devtools" '{
   "args": ["-y", "chrome-devtools-mcp@latest"]
 }'
 
+add_mcp "lazyweb" '{
+  "type": "http",
+  "url": "https://www.lazyweb.com/mcp"
+}'
+
+add_mcp "duo-gallery" '{
+  "type": "http",
+  "url": "https://duogallery.io/mcp"
+}'
+
+if command -v codex > /dev/null 2>&1; then
+  if ! codex mcp get lazyweb > /dev/null 2>&1; then
+    codex mcp add lazyweb --url https://www.lazyweb.com/mcp --oauth-client-registration dcr
+  fi
+  if ! codex mcp get duo-gallery > /dev/null 2>&1; then
+    codex mcp add duo-gallery --url https://duogallery.io/mcp
+  fi
+fi
+
 # Device-control MCP for debugging React Native / Expo apps on iOS
 # simulators, Android emulators, and Chromium. The MCP server ships with the
 # argent CLI, so install it globally when it isn't already on PATH.

@@ -43,6 +43,12 @@ Re-run `./install.sh` any time to reconcile config; it is idempotent and stays t
 
 After downloading remote skills, the installer applies `patches/grilling.patch` to ask one question at a time. Upstream remains the source; if the patch no longer applies, installation fails so the customization can be reviewed.
 
+### UX Council
+
+`./install.sh` installs the UX Council skill and registers Lazyweb and Duo Gallery in Claude Code and in Codex when its CLI is available. Sign in to Lazyweb on first use. Duo Gallery is free and requires no account. [Lazyweb MCP](https://design.lazyweb.com/mcp) · [Duo Gallery MCP](https://duogallery.io/mcp-server)
+
+Invoke `$ux-council` in Codex or `/ux-council` in Claude Code. The skill uses Lazyweb for reports on existing screens and Duo Gallery to find complementary iOS references by category or interface pattern. It returns the report link when available and ends with one change to prototype.
+
 ### Interactive PR feedback
 
 Use `/pr-feedback <GitHub PR URL>` to watch a PR until it merges and decide on feedback one item at a time: accept, correct and resolve; or reject with a previewed reply and resolve. Equivalent decisions are reused within that PR. Replies carry no model attribution. Progress lives outside the repo under `~/.local/state/ai/pr-feedback/`; a live agent session is required to keep listening.
