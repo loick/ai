@@ -26,7 +26,7 @@ Then run the review. This sends the diff and intent to the configured providers.
 pr-flow review --base origin/main --intent "Keep v1 pagination while migrating users" --author codex
 ```
 
-The author addresses confirmed findings and commits through project hooks. Repeat review on the new revision. Record a verified rejection with `pr-flow dismiss ID "reason" --base origin/main`. A cached review is tied to branch, base SHA, head SHA and intent. Use --again to evaluate a different policy or provider on the same revision. After three rounds choose --continue for one more or inspect manually.
+The author addresses confirmed findings and commits through project hooks. Repeat review on the new revision. Record a verified rejection with `pr-flow dismiss ID "reason" --base origin/main`. A cached review is tied to branch, base SHA, head SHA and intent. Use --again to evaluate a different policy or provider on the same revision. After eight rounds by default, choose --continue for one more or inspect manually.
 
 The next command **pushes a branch, creates a PR and enables automatic follow-up**. The public body defaults to the title. Supply evidence explicitly. Intent and internal decisions stay out of the PR description.
 
@@ -118,7 +118,7 @@ linear:
   team: ENG
   strategy: create_subissues
 review:
-  max_rounds: 3
+  max_rounds: 8
   reviewers:
     domain: adaptive
     performance: disabled

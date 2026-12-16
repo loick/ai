@@ -153,7 +153,7 @@ export const defaults = {
   watcher: { auto_start: true, auto_stop: true, discover_untracked_prs: false, interval: 60 },
   concurrency: { max_agents: 5, max_agents_per_pr: 3 },
   review: {
-    max_rounds: 3,
+    max_rounds: 8,
     max_chars: 120000,
     reviewers: {
       engineering: 'always',

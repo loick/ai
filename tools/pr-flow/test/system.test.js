@@ -336,7 +336,8 @@ test('Linear creates one parent and reuses a child across retries', async () => 
 test('retry budget, external auto-merge and conflict are hard stops', async () => {
   const { correct } = await import('../corrections.js')
   const { processSnapshot } = await import('../watcher.js')
-  const p = { rounds: 3, limit: 3 }
+  const p = { rounds: 8, limit: config().review.max_rounds }
+  assert.equal(p.limit, 8)
   await correct({ c: config() }, p, {}, [], false, () => {})
   assert.equal(p.status, 'needs-attention')
   await assert.rejects(
