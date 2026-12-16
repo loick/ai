@@ -5,7 +5,7 @@ description: Initialize or change personal pr-flow configuration, providers, rev
 
 # Configure personal review policy
 
-First run `pr-flow help`. On first use offer local history by default, disabled history or a private Git clone. Offer to create a private repository only with explicit authorization. Explain that sync exports metadata including repository identifiers. Never store tokens in YAML.
+First run `pr-flow help`. For initial setup use `pr-flow init` in a terminal the user can interact with directly. If the host captures output, give the terminal command or walk through the choices in chat one question at a time. Never run bare init in a captured shell expecting prompts. Wait for confirmation before writing. Offer local history by default, disabled history or a private Git clone. Offer to create a private repository only with explicit authorization. Explain that sync exports metadata including repository identifiers. Never store tokens in YAML.
 
 Run `pr-flow config show --effective` from the target repository. Use `pr-flow config set KEY VALUE` for global preferences. For overrides use the user's pr-flow config directory under XDG_CONFIG_HOME or ~/.config. Use organizations/owner.yaml or repositories/github.com/owner/repo.yaml in lowercase. A profile refers to profiles/name.yaml. Preserve unrelated settings.
 

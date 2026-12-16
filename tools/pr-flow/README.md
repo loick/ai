@@ -12,7 +12,7 @@ pr-flow init
 pr-flow config show --effective
 ```
 
-Use **/pr** for reviewed publication or to draft the description alone. **pr-config** guides initial setup and offers local storage, disabled history or an existing or new private archive. The terminal init command defaults to local history. Nothing starts until watch, create or start.
+Use **/pr** for reviewed publication or to draft the description alone. **pr-config** guides initial setup and offers local storage, disabled history or an existing or new private archive. In an interactive terminal, `pr-flow init` asks one question at a time. Press Enter for the suggested answer, or type q to cancel. Review the summary before saving. Existing settings are never overwritten. For scripts, use `pr-flow init --non-interactive`. Explicit storage flags and non-TTY execution keep the original unattended behavior, defaulting to local history. To require prompts even with redirected streams use `--interactive`. Nothing starts until watch, create or start.
 
 From a feature branch with a clean committed change and an up-to-date origin/main, preview **without** contacting a provider or GitHub.
 

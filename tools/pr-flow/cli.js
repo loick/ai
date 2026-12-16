@@ -1,15 +1,12 @@
 #!/usr/bin/env node
 import fs from 'node:fs'
-import path from 'node:path'
+import { initialize } from './init.js'
 import { randomUUID } from 'node:crypto'
 import { parseArgs } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { stringify } from 'yaml'
 import {
   check,
   config,
-  defaults,
-  configDir,
   current,
   files,
   read,
@@ -41,14 +38,16 @@ for (const key of 'repo org since base author intent title body mode session ini
   ' ',
 ))
   options[key] = { type: 'string' }
-for (const key of 'json plan again continue approve config effective once'.split(' '))
+for (const key of 'json plan again continue approve config effective once interactive non-interactive'.split(
+  ' ',
+))
   options[key] = { type: 'boolean' }
 const {
   positionals: [cmd, arg, ...args],
   values: opt,
 } = parseArgs({ allowPositionals: true, options })
 const help = `pr-flow
-  init [--storage local|disabled|git --directory PRIVATE_CLONE]
+  init [--interactive | --non-interactive] [--storage local|disabled|git --directory PRIVATE_CLONE]
   config show|validate [--repo owner/repo] | config set KEY YAML_VALUE
   review --intent TEXT [--base origin/main] [--author codex|claude|mistral]
          [--plan] [--again] [--continue] [--strategy balanced|economy|thorough] [--provider NAME]
@@ -200,22 +199,14 @@ async function control(key) {
   )
 }
 async function main() {
+  if (cmd === 'init') {
+    return initialize(opt)
+  }
   fs.mkdirSync(state, { recursive: true })
   switch (cmd) {
     case undefined:
     case 'help':
       return help
-    case 'init': {
-      const file = configDir + '/config.yaml'
-      check(!fs.existsSync(file), 'Already initialized')
-      const data = structuredClone(defaults)
-      data.history.storage = opt.storage || 'local'
-      if (opt.directory) data.history.directory = path.resolve(opt.directory)
-      check(['local', 'disabled', 'git'].includes(data.history.storage), 'Invalid storage')
-      check(data.history.storage !== 'git' || opt.directory, 'Provide --directory')
-      save(file, stringify(data))
-      return file
-    }
     case 'config':
       if (arg === 'set') return setConfig(args[0], args.slice(1).join(' '))
       return config(opt.repo || (await current().catch(() => null))?.repo)
