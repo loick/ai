@@ -1,3 +1,4 @@
+import { originSession } from './progress.js'
 import { randomUUID } from 'node:crypto'
 import { check, files, git, hash, locked, read, save, state } from './store.js'
 
@@ -26,7 +27,7 @@ function newItem(ctx, opt, title) {
     title,
     initiative: opt.initiative,
     author: ctx.author,
-    session: opt.session || process.env.CODEX_THREAD_ID,
+    session: opt.session || originSession(),
     status: 'planned',
     updated: Date.now(),
   }
@@ -101,7 +102,7 @@ export async function begin(ctx, opt, id, tracked) {
         status: 'implementing',
         updated: Date.now(),
         author: ctx.author || work.author,
-        session: opt.session || process.env.CODEX_THREAD_ID || work.session,
+        session: opt.session || originSession() || work.session,
       })
       return work
     }),

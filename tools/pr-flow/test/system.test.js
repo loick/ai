@@ -322,6 +322,9 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await cli('tick')
   await cli('tick')
   assert.equal((await json('show', key)).disagreement, true)
+  const activity = await cli('activity', key)
+  assert.match(activity, /Rejected · @peer/)
+  assert.match(activity, /Replies published · @peer/)
   const calls = () => fs.readFileSync(temp + '/calls', 'utf8')
   assert.doesNotMatch(calls(), /pr merge/)
   await cli('approve', key)
@@ -353,6 +356,13 @@ test('repeatable installation provides the local pr workflow in both hosts', asy
     }
   }
   assert.ok(fs.existsSync(home + '/.claude/skills/pr-insights/SKILL.md'))
+  for (const file of ['/.codex/hooks.json', '/.claude/settings.json']) {
+    const hooks = read(home + file).hooks
+    for (const name of ['UserPromptSubmit', 'Stop']) {
+      assert.equal(hooks[name].length, 1)
+      assert.match(hooks[name][0].hooks[0].command, /progress-hook.js/)
+    }
+  }
   assert.match(await run(home + '/bin/pr-flow', ['help']), /checkpoint/)
 })
 test('concurrency and scheduler enforce per-PR limits', async () => {

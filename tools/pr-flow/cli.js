@@ -49,6 +49,10 @@ const {
   values: opt,
 } = parseArgs({ allowPositionals: true, options })
 const help = `pr-flow
+  board [--once]     Live dashboard every 3s in a terminal · Ctrl+C to exit
+  status [--json]    Snapshot of PRs, agents and blockers
+  activity OWNER/REPO#N    Recent progress and comment decisions
+
   init [--interactive | --non-interactive] [--storage local|disabled|git --directory PRIVATE_CLONE]
   config show|validate [--repo owner/repo] | config set KEY YAML_VALUE
   plan --initiative NAME TITLE [TITLE ...]
@@ -60,7 +64,7 @@ const help = `pr-flow
   create --title TEXT [--body TEXT] [--intent TEXT] [--author NAME] [--mode draft|ready|auto-merge]
          [--initiative NAME] [--ticket ID] [--parent ID] [--base REF] [--stack owner/repo#N]
   watch NUMBER [--intent TEXT] [--session ID] [--mode MODE]
-  start | stop | tick | checkpoint | status [--json] | board [--once]
+  start | stop | tick | checkpoint
   show | pause | takeover | resume | continue | unwatch | approve | restack | reconcile  OWNER/REPO#N
   request OWNER/REPO#N INSTRUCTION
   outcome OWNER/REPO#N miss:CATEGORY|accepted|rejected
@@ -87,6 +91,7 @@ function rows() {
       reviewedCurrent: Boolean(
         p.reviewed && p.reviewed === p.snapshot?.head && p.reviewBase === p.snapshot?.base,
       ),
+      activity: p.activity || [],
       pendingAuthors: [
         ...new Set(
           (p.snapshot?.events || [])
@@ -231,6 +236,7 @@ async function main() {
   if (
     [
       'show',
+      'activity',
       'pause',
       'takeover',
       'resume',
@@ -252,6 +258,14 @@ async function main() {
       })
       if (config(pr.repo).watcher.auto_start) start()
       return pr.paused || pr.block ? 'queued until resumed' : 'queued'
+    }
+    if (cmd === 'activity') {
+      const p = check(read(jobFile(key)) || recall(key), 'Unknown PR')
+      return (
+        (p.activity || [])
+          .map((e) => new Date(e.time).toLocaleTimeString() + ' · ' + e.text)
+          .join('\n') || 'No recorded activity'
+      )
     }
     if (cmd === 'show') return check(read(jobFile(key)) || recall(key), 'Unknown PR')
     return control(key)

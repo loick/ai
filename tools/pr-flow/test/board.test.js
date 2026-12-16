@@ -58,3 +58,12 @@ test('PR data cannot inject terminal commands or link targets', () => {
   )
   assert.ok(!text.includes('\x1b'))
 })
+
+test('legacy missing response requires a retry, not a human reply', () => {
+  const text = renderBoard(
+    { ...data, prs: [{ ...data.prs[0], block: 'Missing response' }] },
+    { tty: false },
+  )
+  assert.match(text, /Agent did not answer every comment/)
+  assert.match(text, /Retry required · pr-flow resume stocklineapp\/website#9415/)
+})

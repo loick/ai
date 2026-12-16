@@ -278,7 +278,9 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
       metric.attempts++
       const attempt = { name: job.name }
       const strict = firstError
-        ? 'STRICT JSON: Return exactly one complete JSON object. No Markdown, commentary or trailing text.\n'
+        ? 'Previous attempt failed: ' +
+          firstError.details.stage +
+          '. STRICT JSON: Return exactly one complete JSON object. No Markdown, commentary or trailing text.\n'
         : ''
       try {
         const output = await providerOutput(
@@ -288,11 +290,14 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
           attempt,
           structured,
         )
+        const problem = job.validate?.(output)
+        if (problem) throw new OutputError(job.name, target, problem, null)
         metric.ms = Date.now() - started
         if (firstError) await diagnose(ctx, firstError, true, metric.attempts)
         return { output, metric }
       } catch (error) {
-        if (error instanceof OutputError && structured && !firstError) {
+        if (error instanceof OutputError && (structured || job.validate) && !firstError) {
+          job.onRetry?.()
           firstError = error
           continue
         }
@@ -353,6 +358,7 @@ export async function review(ctx, diff, intent, priority = 2) {
   )
   const jobs = plan(diff, ctx.c)
   const reviewPlan = preview(diff, ctx.c, ctx.author)
+  ctx.onReviewStart?.(jobs.length)
   const primary = reviewPlan[0].provider
   const inputs = JSON.stringify({ intent, diff })
   async function execute(job, rank = priority) {

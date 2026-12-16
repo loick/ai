@@ -1,9 +1,9 @@
+import { progress, originSession, summarize } from './progress.js'
 import fs from 'node:fs'
 import { spawn } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
   check,
-  run,
   state,
   hash,
   read,
@@ -92,7 +92,7 @@ export async function register(ctx, number, opt = {}, prior) {
       decisions: [],
       last: 0,
       initiative: opt.initiative,
-      session: opt.session || process.env.CODEX_THREAD_ID,
+      session: opt.session || originSession(),
       author: ctx.author,
     }
     const s = await snapshot(p)
@@ -136,6 +136,7 @@ export async function register(ctx, number, opt = {}, prior) {
     p.parent = opt.stack || list().find((x) => x.repo === repo && x.branch === s.baseBranch)?.key
     p.snapshot = s
     p.ciWait = { head: s.head, since: Date.now() }
+    progress(p, c, 'Tracking started')
     persist(p)
     await published(p)
     if (c.watcher.auto_start) start()
@@ -143,29 +144,20 @@ export async function register(ctx, number, opt = {}, prior) {
   })
 }
 async function notify(p, c) {
-  if (!['needs-attention', 'ready-for-you', 'ci-delayed'].includes(p.status) || p.notified === p.status)
+  if (
+    !['needs-attention', 'ready-for-you', 'ci-delayed', 'merge-requested'].includes(p.status) ||
+    p.notified === p.status
+  )
     return
   p.notified = p.status
   const text = p.key + ' ' + p.status + ' ' + p.url
   save(state + '/inbox/' + hash(p.key) + '.json', { session: p.session, text })
-  if (c.notifications.command) {
-    try {
-      await run(c.notifications.command, [p.session || '', text])
-      return
-    } catch {}
-  }
-  if (!c.notifications.native) return
-  if (process.platform === 'darwin')
-    await run('osascript', [
-      '-e',
-      'on run argv',
-      '-e',
-      'display notification (item 1 of argv) with title "PR Flow"',
-      '-e',
-      'end run',
-      text,
-    ]).catch(() => {})
-  if (process.platform === 'linux') await run('notify-send', ['PR Review', text]).catch(() => {})
+  const reason = p.block?.includes('Incomplete comment responses')
+    ? 'Agent response incomplete · pr-flow resume ' + p.key
+    : p.block
+      ? 'inspect with pr-flow show ' + p.key
+      : ''
+  progress(p, c, [p.status, reason].filter(Boolean).join(' · '), { alert: true })
 }
 export async function unaffectedBase(p, s) {
   try {
@@ -228,10 +220,12 @@ export async function processSnapshot(p, s, c, saveNow) {
       '--no-ext-diff',
       (incremental ? p.reviewed : s.base) + '...' + s.head,
     )
+    ctx.onReviewStart = (count) => progress(p, c, 'Review started · ' + count + ' reviewers')
     const report = await review(ctx, diff, { intent: p.intent, decisions: p.decisions.slice(-10) }, 1)
     p.metrics.push(...report.metrics)
     if (report.comparison) p.comparisons.push(report.comparison)
     p.findings = report.findings
+    progress(p, c, 'Review complete · ' + p.findings.length + ' findings')
     p.reviewed = s.head
     p.reviewBase = s.base
     saveNow()
@@ -243,6 +237,7 @@ export async function processSnapshot(p, s, c, saveNow) {
       return
     }
     Object.assign(s, latest)
+    reportComments(p, c, s)
     if (s.armed || s.conflict || s.behind || s.branch !== p.branch) {
       return stop(p, 'PR changed during review. Inspect merge state before proceeding.')
     }
@@ -259,7 +254,7 @@ export async function processSnapshot(p, s, c, saveNow) {
       return stop(p, 'Revision changed before response')
     const newFeedback = events.some((e) => !previous.messages.some((m) => m.event.id === e.id))
     if (!p.findings.length && !failed && !newFeedback) {
-      await finishResponses(p, s, saveNow)
+      await finishResponses(p, s, saveNow, c)
       return
     }
     if (previous.messages.some((m) => p.seen.includes(m.event.id)))
@@ -276,6 +271,16 @@ export async function processSnapshot(p, s, c, saveNow) {
     p.status = 'correcting'
     saveNow()
     await fetchRefs(p, s)
+    progress(
+      p,
+      c,
+      'Correction started · ' +
+        events.length +
+        ' comments · ' +
+        p.findings.length +
+        ' findings' +
+        (failed ? ' · CI failed' : ''),
+    )
     await correct(ctx, p, s, events, failed, saveNow)
     if (!p.block && !p.pending) p.status = 'waiting'
     return
@@ -288,6 +293,12 @@ export async function processSnapshot(p, s, c, saveNow) {
   p.limit = c.review.max_rounds
   p.attempts = []
   p.status = await advance(p, s)
+}
+function reportComments(p, c, s) {
+  const ids = new Set(p.reportedComments || [])
+  const added = s.events.filter((e) => !ids.has(e.id) && !p.seen.includes(e.id))
+  if (added.length) progress(p, c, added.length + ' new comments · ' + summarize(added))
+  p.reportedComments = s.events.map((e) => e.id)
 }
 export async function tickOne(key, manual = false) {
   const release = claim(key)
@@ -309,6 +320,7 @@ export async function tickOne(key, manual = false) {
       p.synced = Date.now()
       if (s.closed) {
         fs.rmSync(state + '/requests/' + hash(key), { recursive: true, force: true })
+        progress(p, c, s.closed)
         archive(p, c, s.closed)
         for (const file of [
           record(p.repo, p.branch),
@@ -319,6 +331,7 @@ export async function tickOne(key, manual = false) {
           fs.rmSync(file, { force: true })
         return
       }
+      reportComments(p, c, s)
       if (!p.paused && !p.block) {
         const incoming = files(state + '/requests/' + hash(key))
         for (const file of incoming) {
@@ -337,7 +350,7 @@ export async function tickOne(key, manual = false) {
       stop(p, e.message)
     }
     p.last = Date.now()
-    if (!['needs-attention', 'ready-for-you', 'ci-delayed'].includes(p.status)) {
+    if (!['needs-attention', 'ready-for-you', 'ci-delayed', 'merge-requested'].includes(p.status)) {
       p.notified = null
       fs.rmSync(state + '/inbox/' + hash(key) + '.json', { force: true })
     }
@@ -382,7 +395,7 @@ export function checkpoint(busy = [], scope = {}) {
     lessons,
     notifications: files(state + '/inbox')
       .map((f) => read(f))
-      .filter((n) => n && (!n.session || n.session === (scope.session || process.env.CODEX_THREAD_ID))),
+      .filter((n) => n && (!n.session || n.session === (scope.session || originSession()))),
   }
 }
 async function discover(c) {

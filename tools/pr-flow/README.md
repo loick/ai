@@ -169,7 +169,9 @@ triggers:
 Check domain terminology, invariants and ownership. Explain each concern with an example.
 ```
 
-Use notifications.command to specify an executable receiving the origin session ID and status text as two arguments. A successful exit confirms delivery. Otherwise native macOS or Linux notifications are attempted if enabled. Use --session for clients without CODEX_THREAD_ID. The inbox is also available on checkpoint. No automatic chat injection.
+Run `pr-flow activity OWNER/REPO#N` for the last 50 updates. The board displays the two latest. A decision to accept, answer or reject a comment precedes actual GitHub delivery and thread resolution. Inspect individual response bodies in `pr-flow show OWNER/REPO#N`. Incomplete model responses trigger one retry before any proposed edit or reply is sent. If still blocked, inspect the PR mode and use `pr-flow resume OWNER/REPO#N` to retry, including any previously authorized auto-merge.
+
+Installation adds UserPromptSubmit and Stop hooks to Codex and Claude Code. Review and trust these hooks in the client if prompted. Session messages appear at the next supported hook, including when a turn ends. Idle clients can use native notifications or notifications.command, an executable receiving the origin session ID and text as two arguments. A successful exit confirms delivery to the adapter. Hosts such as T3 Code must expose the underlying hooks or provide a custom adapter. No model is started for delivery. Set --session at registration if neither CLAUDE_CODE_SESSION_ID nor CODEX_THREAD_ID is available. Session notices are local, capped at 50 pending updates per session and consumed on delivery to a hook. Set notifications.progress to false for alerts only, or notifications.native to false to disable OS notifications.
 
 ## History and evaluation
 

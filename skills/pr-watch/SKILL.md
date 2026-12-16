@@ -7,6 +7,8 @@ description: Check whether PR Flow is watching a PR, diagnose missed reviews or 
 
 When asked whether a PR is being watched, run `pr-flow status --json` on the watcher host. Match the exact owner/repo#number in prs. Report watcher PID or offline, last successful GitHub read (updated), PR status, block, reviewedCurrent, active agents, pendingComments and pendingAuthors. Use `pr-flow show OWNER/REPO#N` for details. An archived record alone does not establish active tracking. If the host differs or fields are unavailable, say what remains unverified.
 
+Read `pr-flow activity OWNER/REPO#N` for the event history. Separate observed comments, accepted changes, answers, rejections, published replies and resolved threads. Check decisions in show for the exact response. Never present an intended reply as already published. A missing or incomplete comment response means the correction model failed validation. Explain that the user can retry with `pr-flow resume OWNER/REPO#N` and mention any auto-merge setting. It does not require the user to reply on GitHub.
+
 Distinguish polling from processing. A blocked or paused PR may keep refreshing GitHub while skipping reviews and corrections. A running PID alone does not prove a recent read. Zero correction rounds or an empty agent queue does not prove review was skipped. For a specific reviewer, check unseen snapshot events against seen IDs. Report any blocker and the appropriate next step. For a status question never run tick, watch, resume or another writer.
 
 Use `pr-flow watch NUMBER --intent TEXT` in the source checkout. Add an origin session or initiative if available. Default watch can modify the PR and reply publicly. Use only for authorized follow-up. For observation alone use status.

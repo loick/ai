@@ -31,6 +31,7 @@ export function remember(p, closed) {
     rounds: p.rounds,
     snapshot: p.snapshot,
     decisions: p.decisions,
+    activity:p.activity,
     findings: p.findings,
     requests: p.requests,
     metrics: p.metrics,
