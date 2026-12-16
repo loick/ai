@@ -2,6 +2,7 @@
 # Format: <github-repo-url> <skill-name>   (use * to install every skill in the repo)
 # Lines starting with # are ignored
 
+https://github.com/github/gh-stack gh-stack
 https://github.com/obra/superpowers receiving-code-review
 https://github.com/obra/superpowers systematic-debugging
 https://github.com/obra/superpowers verification-before-completion

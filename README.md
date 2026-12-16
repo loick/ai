@@ -21,7 +21,7 @@ A mindset, not a rulebook. The principles are stable; the numbers and mechanics 
 
 The [PR Flow toolkit](./tools/pr-flow/README.md) includes six skills, a terminal board and an on-demand watcher. Use `/pr` for reviewed publication or to draft the description alone. The watcher requires Node 22+, Git and an authenticated GitHub CLI. Installation alone does not start it.
 
-Portable AI coding-agent config, shared across machines and tools. `AGENTS.md` is the single source of truth for agent instructions; `CLAUDE.md` is a symlink to it, so Claude Code, Codex, and Cursor all read the same rules. `install.sh` links custom skills into `~/.claude/skills` for Claude Code and `~/.agents/skills` for Codex. Remote skills are installed for Claude Code, Codex, and Cursor. Global instructions, subagents, slash commands, output styles, settings, and MCP setup are configured for Claude Code.
+Portable AI coding-agent config, shared across machines and tools. `install.sh` links `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to the same `AGENTS.md`, and exposes the shared `RTK.md` guide to both clients. Custom skills are linked into `~/.claude/skills` for Claude Code and `~/.agents/skills` for Codex. Remote skills are installed for Claude Code, Codex, and Cursor. Subagents, slash commands, output styles and MCP setup are configured for Claude Code.
 
 ### Prerequisites
 
@@ -32,6 +32,8 @@ brew install jq node
 brew install --cask claude-code
 ```
 
+RTK must also be installed and support `rtk hook claude` and `rtk hook codex` (verified with RTK 1.1.0). The installer registers these native hooks, preserving other hooks and settings. Codex uses `$CODEX_HOME` when set, otherwise `~/.codex`.
+
 Optional, for React Native / Expo debugging on simulators and emulators: `npx @swmansion/argent@latest init` installs the `argent` CLI, which `setup-mcp.sh` wires up as an MCP server (skipped automatically if the CLI isn't present).
 
 ### Install
@@ -41,7 +43,9 @@ cp .env.example .env   # fill in your tokens
 ./install.sh
 ```
 
-Re-run `./install.sh` any time to reconcile config; it is idempotent and stays the source of truth for `~/.claude`.
+Re-run `./install.sh` to reconcile the managed configuration. Native RTK hook declarations are deduplicated on each run. Restart Claude Code and Codex afterward so new sessions load the hooks and shared instructions. Use this installer for RTK setup: running `rtk init` directly can rewrite the shared documents through their symlinks.
+
+Check registration with `rtk init --show` and `rtk init --codex --show`. In Codex, open `/hooks` and review/trust the new RTK hook before testing: newly added or changed non-managed hooks are skipped until trusted. Verify a supported command is rewritten once in each client. Run `node --test setup-rtk.test.mjs` for the configuration merge checks.
 
 After downloading remote skills, the installer applies `patches/grilling.patch` to ask one question at a time. Upstream remains the source; if the patch no longer applies, installation fails so the customization can be reviewed.
 

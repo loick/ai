@@ -1,29 +1,13 @@
-# RTK - Rust Token Killer
+# RTK
 
-**Usage**: Token-optimized CLI proxy (60-90% savings on dev operations)
+Native hooks rewrite supported shell commands before execution in Claude Code and Codex. Keep using normal commands; unsupported commands run unchanged. The clients retain their normal approval and execution checks.
 
-## Meta Commands (always use rtk directly)
+- `rtk proxy <command>`: obtain unfiltered output when investigating a failure or checking complete results.
+- `rtk gain`: inspect measured savings; do not infer savings from the setup alone.
+- `rtk --help`: current command reference.
 
-```bash
-rtk gain              # Show token savings analytics
-rtk gain --history    # Show command usage history with savings
-rtk discover          # Analyze Claude Code history for missed opportunities
-rtk proxy <cmd>       # Execute raw command without filtering (for debugging)
-```
+## Setup and verification
 
-## Installation Verification
+Run this repo's `install.sh` to reconcile both clients without letting an initializer rewrite the shared instructions through their symlinks. RTK must already be installed and provide `rtk hook claude` and `rtk hook codex`.
 
-```bash
-rtk --version         # Should show: rtk X.Y.Z
-rtk gain              # Should work (not "command not found")
-which rtk             # Verify correct binary
-```
-
-⚠️ **Name collision**: If `rtk gain` fails, you may have reachingforthejack/rtk (Rust Type Kit) installed instead.
-
-## Hook-Based Usage
-
-All other commands are automatically rewritten by the Claude Code hook.
-Example: `git status` → `rtk git status` (transparent, 0 tokens overhead)
-
-Refer to CLAUDE.md for full command reference.
+Use `rtk init --show` and `rtk init --codex --show` to inspect registration. Restart the clients after installation; in Codex, review/trust the new RTK hook in `/hooks`. Verify a supported command is rewritten once. Codex does not need to expand this file's `@` reference for its native hook to work.

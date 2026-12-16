@@ -10,7 +10,12 @@
 
 Writing, editing, or reviewing an AGENTS.md / CLAUDE.md — even as a side-effect of other work — use the `writing-agent-docs` skill first. Its core rule: describe the package's shape and boundaries, never its file names or symbols.
 
-### MCPs
-When I want to connect to my personal MCP for:
+## Git worktrees
+
+Create temporary worktrees unlocked so Orca can clean them up after merge. Use `git worktree add --lock` or `git worktree lock` only when the user explicitly asks to protect a worktree.
+
+## Shell output
+
+Native RTK hooks rewrite supported shell commands in Claude Code and Codex. Use `rtk proxy` when unfiltered output is needed.
 
 @RTK.md

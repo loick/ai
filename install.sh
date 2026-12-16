@@ -19,18 +19,30 @@ else
 fi
 
 # jq and node are provided by the machine's package manager, not this repo.
-command -v jq   > /dev/null 2>&1 || echo "⚠ jq not found — settings/MCP merge will be skipped (install jq)"
-command -v node > /dev/null 2>&1 || echo "⚠ node not found — remote skills and Claude CLI need it (install node)"
+command -v jq > /dev/null 2>&1 || { echo "✘ jq is required; install jq first" >&2; exit 1; }
+command -v node > /dev/null 2>&1 || { echo "✘ node is required; install node first" >&2; exit 1; }
+RTK_BIN="$(command -v rtk)" || { echo "✘ RTK is required; install rtk first" >&2; exit 1; }
+rtk hook claude --help > /dev/null || exit 1
+rtk hook codex --help > /dev/null || exit 1
 
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 # AGENTS.md (CLAUDE.md is a symlink to it)
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
-mkdir -p ~/.claude
-# @-imports inside the doc resolve relative to the symlink target, so the rule
-# files sit next to AGENTS.md in this repo and need no separate link.
-ln -Fs "$SCRIPT_DIR/AGENTS.md" ~/.claude/CLAUDE.md
-echo "✔ CLAUDE.md symlink → AGENTS.md"
+CLAUDE_DIR="$HOME/.claude"
+CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
+
+mkdir -p "$CLAUDE_DIR" "$CODEX_DIR"
+ln -sfn "$SCRIPT_DIR/AGENTS.md" "$CLAUDE_DIR/CLAUDE.md"
+ln -sfn "$SCRIPT_DIR/AGENTS.md" "$CODEX_DIR/AGENTS.md"
+for destination in "$CLAUDE_DIR" "$CODEX_DIR"; do
+  ln -sfn "$SCRIPT_DIR/RTK.md" "$destination/RTK.md"
+done
+echo "✔ Shared instructions linked for Claude Code and Codex"
+
+node "$SCRIPT_DIR/setup-rtk.mjs" "$CLAUDE_DIR/settings.json" "$CODEX_DIR/hooks.json" "$RTK_BIN" || exit 1
+echo "✔ Native RTK hooks configured for Claude Code and Codex"
+echo "  ↳ Restart the clients; in Codex, review/trust the RTK hook in /hooks"
 
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 # Agents (VoltAgent/awesome-claude-code-subagents)
