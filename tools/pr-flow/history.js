@@ -1,8 +1,70 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { state, configDir, files, config, save, read, hash, check, git, gh } from './store.js'
+import { state, configDir, files, config, save, read, locked, hash, check, git, gh } from './store.js'
+const memoryFile = (key) => '/memory/' + hash(key) + '.json'
+
+export function recall(key) {
+  const local = read(state + memoryFile(key))
+  const h = config(key.split('#')[0]).history
+  if (!h.enabled || h.storage !== 'git' || !h.directory) return local
+  const remote = read(path.resolve(h.directory) + memoryFile(key))
+  if (remote?.key !== key || !Array.isArray(remote.timeline)) return local
+  return !local || remote.updated > local.updated ? remote : local
+}
+
+export function remember(p, closed) {
+  const h = config(p.repo).history
+  if (!h.enabled || h.storage === 'disabled') return
+  const previous = recall(p.key)
+  const timeline = previous?.timeline || []
+  const current = {
+    key: p.key,
+    repo: p.repo,
+    number: p.number,
+    url: p.url,
+    branch: p.branch,
+    intent: p.intent,
+    initiative: p.initiative,
+    author: p.author,
+    parent: p.parent,
+    status: closed || p.status,
+    rounds: p.rounds,
+    snapshot: p.snapshot,
+    decisions: p.decisions,
+    findings: p.findings,
+    requests: p.requests,
+    metrics: p.metrics,
+    comparisons: p.comparisons,
+    outcomes: p.outcomes,
+  }
+  const changes = Object.fromEntries(
+    Object.entries(current).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(previous?.[k])),
+  )
+  if (!Object.keys(changes).length) return
+  const updated = Date.now()
+  timeline.push({ updated, changes })
+  const entry = { ...current, updated, timeline }
+  save(state + memoryFile(p.key), entry)
+  if (h.storage === 'git') save(state + '/pending-memory/' + hash(p.key) + '.json', entry)
+}
+
+export async function flushHistory() {
+  const h = config().history
+  if (!h.enabled || h.storage !== 'git' || !h.directory) return
+  if (!files(state + '/pending-memory').length && !files(state + '/export').length) return
+  try {
+    await locked('sync', () => sync(false))
+  } catch (error) {
+    if (error.message !== 'Busy: sync') {
+      save(state + '/history-error.json', { time: Date.now(), message: error.message })
+      console.error('History sync deferred. Run pr-flow sync to retry.')
+    }
+  }
+}
+
 export function archive(p, c, closed) {
   if (!c.history.enabled || c.history.storage === 'disabled') return
+  remember(p, closed)
   const id = hash(p.key)
   const row = {
     repo: p.repo,
@@ -48,10 +110,22 @@ export async function sync(includeConfig) {
     if (entry.split(path.sep)[0] === '.git') continue
     check(!fs.lstatSync(path.join(dir, entry)).isSymbolicLink(), 'Archive cannot contain symlinks')
   }
-  const entries = files(state + '/export').filter((f) => {
+  const eligible = (f) => {
     const settings = config(read(f).repo).history
     return settings.enabled && settings.storage === 'git'
-  })
+  }
+  const entries = files(state + '/export').filter(eligible)
+  const memories = files(state + '/pending-memory')
+    .filter(eligible)
+    .map((file) => [file, read(file)])
+  for (const [file, entry] of memories) {
+    const target = dir + '/memory/' + path.basename(file)
+    check(
+      !(read(target)?.updated > entry.updated),
+      'Newer PR history on remote. Inspect before syncing.',
+    )
+  }
+  for (const [, entry] of memories) save(dir + memoryFile(entry.key), entry)
   for (const file of entries) save(dir + '/history/' + path.basename(file), read(file))
   if (includeConfig) {
     for (const f of fs.readdirSync(configDir, { recursive: true })) {
@@ -71,6 +145,7 @@ export async function sync(includeConfig) {
       dir,
       'add',
       '--',
+      ...(memories.length ? ['memory'] : []),
       ...(entries.length ? ['history'] : []),
       ...(includeConfig ? ['config'] : []),
     )
@@ -78,7 +153,11 @@ export async function sync(includeConfig) {
   }
   await git(dir, 'push', 'origin', 'HEAD')
   for (const f of entries) fs.unlinkSync(f)
-  return { exported: entries.length }
+  for (const [file, entry] of memories) {
+    if (JSON.stringify(read(file)) === JSON.stringify(entry)) fs.unlinkSync(file)
+  }
+  fs.rmSync(state + '/history-error.json', { force: true })
+  return { exported: entries.length, memories: memories.length }
 }
 export function insights({ repo, org, since } = {}) {
   const days = Number(since?.replace(/d$/, '') || 36500)

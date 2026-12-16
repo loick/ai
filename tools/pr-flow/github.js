@@ -56,6 +56,7 @@ export async function snapshot(p) {
       events.push({
         id: c.id + ':' + c.updatedAt,
         body: c.body,
+        author: c.author?.login,
         source: mine ? 'owner' : c.author?.__typename === 'Bot' ? 'bot' : 'human',
         thread: thread?.id,
         path: thread?.path,

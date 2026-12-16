@@ -21,14 +21,17 @@ import { localWork, published } from './work.js'
 import { review } from './review.js'
 import { snapshot, fetchRefs, advance } from './github.js'
 import { correct, stop, finishResponses } from './corrections.js'
-import { archive } from './history.js'
+import { archive, remember, recall, flushHistory } from './history.js'
 import { record, initiative } from './publish.js'
 export const jobFile = (key) => state + '/prs/' + hash(key) + '.json'
 export const list = () =>
   files(state + '/prs')
     .map((f) => read(f))
     .filter(Boolean)
-export const persist = (p) => save(jobFile(p.key), p)
+export function persist(p) {
+  save(jobFile(p.key), p)
+  remember(p)
+}
 const daemon = state + '/daemon.json'
 const stopped = state + '/stopped.json'
 export function running() {
@@ -94,6 +97,11 @@ export async function register(ctx, number, opt = {}, prior) {
     }
     const s = await snapshot(p)
     check(!s.closed, 'Closed PR')
+    const memory = recall(key)
+    if (memory?.branch === s.branch && Array.isArray(memory.decisions)) {
+      p.decisions = memory.decisions
+      p.initiative ||= memory.initiative
+    }
     const cached = prior || read(record(repo, s.branch))
     if (
       cached &&
@@ -113,6 +121,7 @@ export async function register(ctx, number, opt = {}, prior) {
     p.intent =
       opt.intent ||
       (cached?.head === s.head && cached.intent) ||
+      (memory?.branch === s.branch && memory?.intent) ||
       [s.title, s.description].filter(Boolean).join('\n')
     p.author ??= cached?.author
     p.initiative ??= cached?.initiative
@@ -341,6 +350,7 @@ export async function tickOne(key, manual = false) {
 export async function tick(manual = false) {
   const active = list().sort((a, b) => b.requests.length - a.requests.length || a.last - b.last)
   const tasks = await Promise.allSettled(active.map((p) => tickOne(p.key, manual)))
+  await flushHistory()
   const failed = tasks.find((t) => t.status === 'rejected')
   if (failed) throw failed.reason
   return tasks.map((t) => t.value).filter(Boolean)
@@ -389,6 +399,8 @@ export async function serve() {
   if (!release) return
   save(daemon, { pid: process.pid })
   let lastDiscovery = 0
+  let lastSync = 0
+  let flushing
   const pending = new Map()
   const report = (e) => save(state + '/watcher-error.json', { time: Date.now(), message: e.message })
   try {
@@ -399,8 +411,16 @@ export async function serve() {
           lastDiscovery = Date.now()
           await discover(c)
         }
-        if (c.watcher.auto_stop && !list().length && !c.watcher.discover_untracked_prs && !pending.size)
-          break
+        const idle = !list().length && !pending.size
+        if (!flushing && Date.now() - lastSync >= 15000) {
+          lastSync = Date.now()
+          flushing = flushHistory()
+            .catch(report)
+            .finally(() => {
+              flushing = null
+            })
+        }
+        if (c.watcher.auto_stop && idle && !c.watcher.discover_untracked_prs) break
         for (const p of list()) {
           if (!pending.has(p.key)) {
             pending.set(
@@ -418,6 +438,8 @@ export async function serve() {
     }
   } finally {
     await Promise.allSettled(pending.values())
+    await flushing
+    await flushHistory().catch(report)
     fs.rmSync(daemon, { force: true })
     release()
     if (!read(stopped) && list().length) start()

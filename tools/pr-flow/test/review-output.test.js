@@ -1,0 +1,149 @@
+import test, { after } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-flow-output-'))
+process.env.PR_FLOW_HOME = home
+process.env.PATH = home + path.delimiter + process.env.PATH
+after(() => fs.rmSync(home, { recursive: true, force: true }))
+const { defaults } = await import('../store.js')
+const { review } = await import('../review.js')
+const valid = JSON.stringify({ findings: [] })
+const incident = valid.padEnd(4819, ' ') + '\n\n' + 'x'.repeat(288)
+
+for (const name of ['claude', 'codex']) {
+  fs.writeFileSync(
+    path.join(home, name),
+    `#!/usr/bin/env node
+const fs=require('node:fs'), root=process.env.PR_FLOW_HOME
+const args=process.argv.slice(2)
+const prompt=fs.readFileSync(0,'utf8')
+const name='${name}'
+const log=root+'/'+name+'.log'
+const count=fs.existsSync(log)?fs.readFileSync(log,'utf8').trim().split('\\n').length:0
+const flag=name==='claude'?'--json-schema':'--output-schema'
+const schema=args.includes(flag)?args[args.indexOf(flag)+1]:null
+const shape=schema?JSON.parse(name==='claude'?schema:fs.readFileSync(schema,'utf8')):null
+fs.appendFileSync(log, JSON.stringify({schema:shape?.required,strict:prompt.includes('STRICT JSON')})+'\\n')
+if(name==='codex'){
+ console.log(JSON.stringify({item:{type:'agent_message',text:'{"findings":[]}'}}))
+}else{
+ const messages=JSON.parse(fs.readFileSync(root+'/responses.json','utf8'))
+ const out=messages[Math.min(count,messages.length-1)]
+ console.log(typeof out==='string'?JSON.stringify({result:out,total_cost_usd:0.03,usage:{input_tokens:10}}):out.raw||JSON.stringify(out))
+}
+`,
+    { mode: 0o700 },
+  )
+}
+function invoke(...responses) {
+  for (const name of ['claude', 'codex']) fs.rmSync(path.join(home, name + '.log'), { force: true })
+  fs.writeFileSync(home + '/responses.json', JSON.stringify(responses))
+  const c = structuredClone(defaults)
+  c.providers.claude.enabled = true
+  c.review.reviewers = { engineering: 'always', architecture: 'always' }
+  c.routing.reviewers = {
+    engineering: { provider: 'claude', model: 'test-opus' },
+    architecture: { provider: 'codex' },
+  }
+  return review({ key: 'fixture', c }, '+change', 'PRIVATE_INTENT')
+}
+const calls = (name) =>
+  fs
+    .readFileSync(home + '/' + name + '.log', 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+
+test('trailing prose retries only the malformed reviewer and counts both calls', async () => {
+  const report = await invoke(incident, valid)
+  assert.equal(calls('codex').length, 1)
+  assert.deepEqual(calls('codex')[0].schema, ['findings'])
+  assert.deepEqual(
+    calls('claude').map((c) => c.strict),
+    [false, true],
+  )
+  assert.deepEqual(calls('claude')[0].schema, ['findings'])
+  assert.equal(report.metrics[0].cost, 0.06)
+  assert.equal(report.metrics[0].usage.input_tokens, 20)
+})
+test('accepts plain, fenced or native structured reviews', async () => {
+  for (const value of [
+    valid,
+    '  ```json\n' + valid + '\n```  ',
+    { structured_output: { findings: [] }, result: 'prose' },
+  ]) {
+    assert.deepEqual((await invoke(value)).findings, [])
+    assert.equal(calls('claude').length, 1)
+  }
+})
+test('rejects repeated ambiguous or truncated output with safe context', async () => {
+  for (const value of [
+    incident,
+    valid + valid,
+    '{"findings":[',
+    '```json\n' + valid + '\n```\nPRIVATE_RESPONSE',
+    'PRIVATE_RESPONSE',
+    '{"findings":[{}]}',
+  ]) {
+    await assert.rejects(invoke(value), (error) => {
+      assert.match(error.message, /engineering.*claude.*test-opus.*model-output/)
+      if (value === incident) assert.match(error.message, /4821/)
+      assert.doesNotMatch(error.message, /PRIVATE|xxxx|findings/)
+      return true
+    })
+    assert.equal(calls('claude').length, 2)
+    assert.equal(calls('codex').length, 1)
+  }
+})
+test('distinguishes malformed CLI envelope from model output', async () => {
+  await assert.rejects(invoke({ raw: 'PRIVATE_RESPONSE' }), /engineering.*claude.*test-opus.*envelope/)
+})
+
+test('diagnostic publication requires explicit opt-in and a private destination', async () => {
+  const { diagnose, OutputError } = await import('../diagnostics.js')
+  const { state, files } = await import('../store.js')
+  const destination = 'owner/archive'
+  const history = { enabled: true, storage: 'git' }
+  const ctx = { c: { history }, repo: 'secret/project', intent: 'PRIVATE_INTENT' }
+  const err = new OutputError(
+    'engineering',
+    { provider: 'claude', model: 'test-opus' },
+    'model-output',
+    4821,
+  )
+  err.details.secret = 'PRIVATE_RESPONSE'
+  const sent = home + '/sent'
+  fs.writeFileSync(
+    home + '/gh',
+    `#!/usr/bin/env node
+ const fs=require('node:fs'),root=process.env.PR_FLOW_HOME
+ if(process.argv.includes('PUT')){
+   const body=JSON.parse(fs.readFileSync(0,'utf8'))
+   fs.writeFileSync(root+'/sent',Buffer.from(body.content,'base64'))
+ }else console.log(JSON.stringify({full_name:'owner/archive',visibility:fs.readFileSync(root+'/visibility','utf8')}))
+ `,
+    { mode: 0o700 },
+  )
+  const count = () => files(state + '/diagnostics').length
+  const start = count()
+  fs.writeFileSync(home + '/visibility', 'private')
+  await diagnose(ctx, err, true, 2)
+  assert.equal(count(), start + 1)
+  assert.equal(fs.existsSync(sent), false)
+  history.diagnostics_repo = destination
+  fs.writeFileSync(home + '/visibility', 'public')
+  await diagnose(ctx, err, true, 2)
+  assert.equal(fs.existsSync(sent), false)
+  fs.writeFileSync(home + '/visibility', 'private')
+  await diagnose(ctx, err, true, 2)
+  const report = fs.readFileSync(sent, 'utf8')
+  assert.equal(JSON.parse(report).position, 4821)
+  assert.doesNotMatch(report, /PRIVATE|secret|project/)
+  history.enabled = false
+  await diagnose(ctx, err, false, 1)
+  assert.equal(count(), start + 3)
+  assert.equal(fs.readFileSync(sent, 'utf8'), report)
+})

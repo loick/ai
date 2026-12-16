@@ -72,7 +72,7 @@ async function configure(data, file) {
     data.history.enabled = storage !== 'disabled'
     if (storage === 'git') {
       console.log(
-        'La commande sync exportera les identifiants des repos et des PR. Aucun envoi maintenant.',
+        'Le watcher synchronisera automatiquement intentions, discussions observées, décisions et métriques dans le dépôt privé.',
       )
       const resolve = (value) => path.resolve(value.replace(/^~(?=\/)/, os.homedir()))
       data.history.directory = resolve(

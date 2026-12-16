@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs'
+import { renderBoard } from './board.js'
 import { planWork, begin, dropWork, workRows, stage } from './work.js'
 import { initialize } from './init.js'
 import { randomUUID } from 'node:crypto'
@@ -33,7 +34,7 @@ import {
 import { localReview, local, publish } from './publish.js'
 import { snapshot, fetchRefs } from './github.js'
 import { restack } from './corrections.js'
-import { sync, insights } from './history.js'
+import { sync, insights, recall, remember } from './history.js'
 const options = {}
 for (const key of 'repo org since base branch author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
   ' ',
@@ -74,6 +75,7 @@ function rows() {
     ...workRows(tracked, queue),
     watcher: running(),
     error: read(state + '/watcher-error.json'),
+    historyError: read(state + '/history-error.json'),
     prs: tracked.map((p) => ({
       initiative: p.initiative,
       position: p.position,
@@ -81,6 +83,19 @@ function rows() {
       url: p.url,
       title: p.snapshot?.title,
       status: p.status,
+      draft: p.snapshot?.draft,
+      reviewedCurrent: Boolean(
+        p.reviewed && p.reviewed === p.snapshot?.head && p.reviewBase === p.snapshot?.base,
+      ),
+      pendingAuthors: [
+        ...new Set(
+          (p.snapshot?.events || [])
+            .filter((e) => !p.seen.includes(e.id))
+            .map((e) => e.author)
+            .filter(Boolean),
+        ),
+      ],
+      threads: p.snapshot?.threads,
       ci: p.snapshot?.ciRunning ? 'PENDING' : p.snapshot?.ci,
       pendingFindings: p.findings?.length || 0,
       pendingComments: p.snapshot?.events?.filter((e) => !p.seen.includes(e.id)).length || 0,
@@ -94,107 +109,8 @@ function rows() {
     queue,
   }
 }
-function display() {
-  const { watcher, error, prs, queue, planned, development, batches } = rows()
-  const clean = (s) => String(s).replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
-  const lines = [
-    'PR Flow  ·  ' +
-      (watcher ? 'watcher ' + watcher : prs.length ? 'watcher offline' : 'watcher idle') +
-      '  ·  ' +
-      new Date().toLocaleTimeString(),
-  ]
-  if (error) lines.push('Last watcher error  ' + clean(error.message))
-  const assigned = new Set()
-  function showAgents(agents) {
-    for (const t of agents) {
-      assigned.add(t)
-      lines.push(
-        '    ' +
-          clean(t.name) +
-          ' · ' +
-          clean(t.model || t.provider) +
-          ' · ' +
-          (t.active ? 'running' : 'queued'),
-      )
-    }
-  }
-  for (const batch of batches) {
-    lines.push(
-      clean(batch.repo + ' / ' + batch.initiative) +
-        '  ' +
-        batch.published +
-        '/' +
-        batch.total +
-        ' published',
-    )
-  }
-  lines.push('', 'Planned  ' + planned.length)
-  for (const item of planned) {
-    lines.push(
-      clean(
-        '  ' +
-          item.id +
-          '  ' +
-          item.repo +
-          ' / ' +
-          item.initiative +
-          ' #' +
-          item.position +
-          '  ' +
-          item.title,
-      ),
-    )
-  }
-  lines.push('', 'Development  ' + development.length)
-  for (const item of development) {
-    const age = Math.max(0, Math.floor((Date.now() - item.updated) / 60000))
-    lines.push(
-      clean('  ' + item.id + '  ' + item.key + '  ' + item.title),
-      clean(
-        '    ' +
-          (item.author || 'agent') +
-          ' · ' +
-          (item.stale ? 'stale · last ' : '') +
-          item.status +
-          ' · updated ' +
-          age +
-          'm ago',
-      ),
-    )
-    showAgents(item.agents)
-  }
-  lines.push('', 'Tracked PRs  ' + prs.length)
-  for (const p of prs) {
-    lines.push(
-      '',
-      [
-        p.key,
-        clean(p.title || ''),
-        p.status,
-        p.mode,
-        'CI ' + p.ci,
-        'round ' + p.rounds,
-        p.updated || 'pending',
-      ].join('  '),
-      p.url,
-    )
-    showAgents(p.agents)
-    if (p.status === 'waiting-for-ci' || p.status === 'ci-delayed')
-      lines.push('  ' + p.pendingFindings + ' findings · ' + p.pendingComments + ' comments waiting')
-    if (p.parent) lines.push('  base ' + clean(p.parent))
-    if (p.block) lines.push('  ' + clean(p.block))
-  }
-  for (const t of queue.filter((t) => !assigned.has(t)))
-    lines.push(
-      clean(t.key) +
-        '  ' +
-        clean(t.name) +
-        ' · ' +
-        clean(t.model || t.provider) +
-        '  ' +
-        (t.active ? 'running' : 'queued'),
-    )
-  console.log(lines.join('\n'))
+function display(live = false) {
+  console.log(renderBoard(rows(), { live }))
 }
 async function control(key) {
   return locked(
@@ -288,7 +204,7 @@ async function main() {
     case 'board':
       for (;;) {
         if (process.stdout.isTTY && !opt.once) console.clear()
-        display()
+        display(process.stdout.isTTY && !opt.once)
         if (opt.once || !process.stdout.isTTY) return
         await sleep(3000)
       }
@@ -307,7 +223,10 @@ async function main() {
     case 'insights':
       return insights(opt)
     case 'sync':
-      return locked('sync', () => sync(opt.config))
+      return locked('sync', () => {
+        for (const p of list()) remember(p)
+        return sync(opt.config)
+      })
   }
   if (
     [
@@ -324,7 +243,7 @@ async function main() {
       'reconcile',
     ].includes(cmd)
   ) {
-    const key = /^\d+$/.test(arg) ? (await current()).repo + '#' + arg : arg
+    const key = /^\d+$/.test(arg) ? (await current()).repo + '#' + arg : arg?.toLowerCase()
     check(key, 'Provide PR key')
     if (cmd === 'request') {
       const pr = check(read(jobFile(key)), 'Unknown PR')
@@ -334,7 +253,7 @@ async function main() {
       if (config(pr.repo).watcher.auto_start) start()
       return pr.paused || pr.block ? 'queued until resumed' : 'queued'
     }
-    if (cmd === 'show') return check(read(jobFile(key)), 'Unknown PR')
+    if (cmd === 'show') return check(read(jobFile(key)) || recall(key), 'Unknown PR')
     return control(key)
   }
   const ctx = await current()
