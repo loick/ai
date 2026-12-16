@@ -1,0 +1,160 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { state, configDir, files, config, save, read, hash, check, git, gh } from './store.js'
+export function archive(p, c, closed) {
+  if (!c.history.enabled || c.history.storage === 'disabled') return
+  const id = hash(p.key)
+  const row = {
+    repo: p.repo,
+    number: p.number,
+    closed,
+    time: Date.now(),
+    metrics: p.metrics,
+    comparisons: p.comparisons,
+    rounds: p.metrics.filter((m) => m.name === 'correction').length,
+    comments: p.seen.length,
+    disagreement: !!p.disagreement,
+    outcomes: p.outcomes || {},
+  }
+  save(state + '/history/' + id + '.json', row)
+  if (c.history.storage === 'git') save(state + '/export/' + id + '.json', row)
+}
+export async function sync(includeConfig) {
+  const c = config()
+  const dir = path.resolve(
+    check(c.history.directory, 'Configure history.directory pointing to a dedicated private clone'),
+  )
+  check(
+    fs.realpathSync(dir) === (await git(dir, 'rev-parse', '--show-toplevel')),
+    'Use a dedicated clone',
+  )
+  const remote = await git(dir, 'remote', 'get-url', '--push', 'origin')
+  check(
+    (await git(dir, 'remote', 'get-url', '--push', '--all', 'origin')).split('\n').length === 1,
+    'One push destination required',
+  )
+  const match = check(
+    remote.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/),
+    'Use github\.com origin',
+  )
+  check(
+    (await gh(dir, 'repo', 'view', match[1], '--json', 'visibility', '--jq', '.visibility')) ===
+      'PRIVATE',
+    'Private repository required',
+  )
+  check(!(await git(dir, 'status', '--porcelain')), 'Archive clone must be clean')
+  await git(dir, 'pull', '--ff-only')
+  for (const entry of fs.readdirSync(dir, { recursive: true })) {
+    if (entry.split(path.sep)[0] === '.git') continue
+    check(!fs.lstatSync(path.join(dir, entry)).isSymbolicLink(), 'Archive cannot contain symlinks')
+  }
+  const entries = files(state + '/export').filter((f) => {
+    const settings = config(read(f).repo).history
+    return settings.enabled && settings.storage === 'git'
+  })
+  for (const file of entries) save(dir + '/history/' + path.basename(file), read(file))
+  if (includeConfig) {
+    for (const f of fs.readdirSync(configDir, { recursive: true })) {
+      if (!/\.(yaml|md)$/.test(f)) continue
+      const source = path.join(configDir, f)
+      check(fs.realpathSync(source) === source, 'Refusing config symlink')
+      const text = fs.readFileSync(source, 'utf8')
+      check(
+        !/^\s*(?:token|secret|password|api[_-]?key)\s*:/im.test(text),
+        'Possible secret in configuration',
+      )
+      save(dir + '/config/' + f, text)
+    }
+  }
+  if (await git(dir, 'status', '--porcelain')) {
+    await git(
+      dir,
+      'add',
+      '--',
+      ...(entries.length ? ['history'] : []),
+      ...(includeConfig ? ['config'] : []),
+    )
+    await git(dir, 'commit', '-m', 'Update PR review history')
+  }
+  await git(dir, 'push', 'origin', 'HEAD')
+  for (const f of entries) fs.unlinkSync(f)
+  return { exported: entries.length }
+}
+export function insights({ repo, org, since } = {}) {
+  const days = Number(since?.replace(/d$/, '') || 36500)
+  check(days > 0, 'Expected --since 30d')
+  const history = config().history
+  const sources = [state + '/history']
+  if (history.directory && history.storage === 'git')
+    sources.unshift(path.resolve(history.directory, 'history'))
+  const rows = [
+    ...new Map(sources.flatMap(files).map((f) => [path.basename(f), read(f)])).values(),
+  ].filter(
+    (x) =>
+      (!repo || x.repo === repo) &&
+      (!org || x.repo.startsWith(org + '/')) &&
+      Date.now() - x.time <= days * 86400000,
+  )
+  const reviewers = {},
+    recommendations = [],
+    misses = {},
+    comparisons = []
+  for (const row of rows) {
+    comparisons.push(...row.comparisons)
+    for (const m of row.metrics) {
+      const id = [m.name, m.provider, m.model || 'default', m.version].join('/')
+      const t = (reviewers[id] ??= {
+        runs: 0,
+        findings: 0,
+        severe: 0,
+        shared: 0,
+        empty: 0,
+        reportedUsd: 0,
+        unknownCost: 0,
+        tokens: 0,
+        ms: 0,
+      })
+      t.runs++
+      t.ms += m.ms
+      t.severe += m.severe || 0
+      t.shared += m.shared || 0
+      t.findings += m.count || 0
+      if (m.count === 0) t.empty++
+      if (typeof m.cost === 'number') t.reportedUsd += m.cost
+      else t.unknownCost++
+      t.tokens += (m.usage?.input_tokens || 0) + (m.usage?.output_tokens || 0)
+    }
+    for (const [name, count] of Object.entries(row.outcomes || {})) {
+      if (name.startsWith('miss:')) misses[name] = (misses[name] || 0) + count
+    }
+  }
+  for (const [name, t] of Object.entries(reviewers)) {
+    if (t.findings >= 5 && t.shared / t.findings > 0.6)
+      recommendations.push({
+        name,
+        evidence: [t.shared, t.findings],
+        suggestion: 'Compare overlapping specialist prompts and retain coverage for severe cases.',
+      })
+    if (t.runs >= 5 && t.empty / t.runs >= 0.8)
+      recommendations.push({
+        name,
+        evidence: [t.empty, t.runs],
+        suggestion:
+          'Compare narrower activation on a sample. Check rare severe findings before reducing coverage.',
+      })
+    if (t.runs >= 5 && t.reportedUsd > 0)
+      recommendations.push({
+        name,
+        evidence: { reportedUsd: t.reportedUsd, runs: t.runs },
+        suggestion: 'Compare a cheaper tier on matched diffs before changing routing.',
+      })
+  }
+  for (const [name, count] of Object.entries(misses))
+    if (count >= 2)
+      recommendations.push({
+        name,
+        count,
+        suggestion: 'Add a focused reviewer or regression criterion for repeated human misses.',
+      })
+  return { prs: rows.length, reviewers, comparisons, misses, recommendations }
+}

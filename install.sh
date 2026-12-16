@@ -89,6 +89,12 @@ for skill in "$SKILLS_SRC"/*; do
 done
 echo "✔ Custom skills symlinked for Claude Code and Codex"
 
+if command -v npm >/dev/null 2>&1 && node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)'; then
+  "$SCRIPT_DIR/tools/pr-flow/install.sh" --cli-only || echo "⚠ PR Flow CLI unavailable. See tools/pr-flow/README.md"
+else
+  echo "⚠ PR Flow CLI requires Node 22+ and npm"
+fi
+
 # Install CLI symlinks for any skill that ships a <name>.sh script
 mkdir -p "$HOME/bin"
 for skill in "$SKILLS_DST"/*; do

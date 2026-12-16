@@ -1,0 +1,10 @@
+---
+name: pr-board
+description: Show a live terminal dashboard or a linked snapshot of all watched GitHub PRs, agents, CI and blockers.
+---
+
+# PR board
+
+For a chat snapshot run `pr-flow status --json` once. Group by action needed, ready, in progress and waiting. Link every PR. Show CI, active agent roles, queued work, parent stack, last successful refresh and any stale or offline state. Prefer concrete next actions. Inspect a single PR with `pr-flow show OWNER/REPO#N`. Keep private details in the originating environment.
+
+For a live view run `pr-flow board` in a persistent interactive terminal if available. If only captured output is supported, show a snapshot and provide the live terminal command. Do not loop model calls or claim that old chat messages refresh. The board does not start a watcher.

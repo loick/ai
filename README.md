@@ -19,6 +19,8 @@ A mindset, not a rulebook. The principles are stable; the numbers and mechanics 
 
 ## The setup
 
+The [PR Flow toolkit](./tools/pr-flow/README.md) includes six skills, a terminal board and an on-demand watcher. Use `/pr` for reviewed publication or to draft the description alone. The watcher requires Node 22+, Git and an authenticated GitHub CLI. Installation alone does not start it.
+
 Portable AI coding-agent config, shared across machines and tools. `AGENTS.md` is the single source of truth for agent instructions; `CLAUDE.md` is a symlink to it, so Claude Code, Codex, and Cursor all read the same rules. `install.sh` links custom skills into `~/.claude/skills` for Claude Code and `~/.agents/skills` for Codex. Remote skills are installed for Claude Code, Codex, and Cursor. Global instructions, subagents, slash commands, output styles, settings, and MCP setup are configured for Claude Code.
 
 ### Prerequisites

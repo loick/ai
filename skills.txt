@@ -10,7 +10,6 @@ https://github.com/mattpocock/skills domain-modeling
 https://github.com/mattpocock/skills grilling
 https://github.com/mattpocock/skills improve-codebase-architecture
 https://github.com/mattpocock/skills loop-me
-https://github.com/mattpocock/skills pr
 https://github.com/mattpocock/skills prototype
 https://github.com/mattpocock/skills research
 https://github.com/mattpocock/skills retro

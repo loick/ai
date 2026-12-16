@@ -1,0 +1,274 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { createHash, randomUUID } from 'node:crypto'
+import { parse, stringify } from 'yaml'
+import { spawn } from 'node:child_process'
+
+import { setTimeout as sleep } from 'node:timers/promises'
+
+process.umask(0o077)
+export const home = process.env.PR_FLOW_HOME
+export const configDir = path.resolve(
+  home
+    ? home + '/config'
+    : path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'pr-flow'),
+)
+export const state = path.resolve(
+  home
+    ? home + '/state'
+    : path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local/state'), 'pr-flow'),
+)
+export const hash = (s) => createHash('sha256').update(s).digest('hex')
+export function check(value, message) {
+  if (!value) throw Error(message)
+  return value
+}
+export function read(file, fallback = null) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch (e) {
+    if (e.code === 'ENOENT') return fallback
+    throw e
+  }
+}
+export function files(dir) {
+  return fs.existsSync(dir)
+    ? fs
+        .readdirSync(dir)
+        .filter((x) => x.endsWith('.json'))
+        .map((x) => path.join(dir, x))
+    : []
+}
+export function save(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const temp = file + '.' + randomUUID()
+  fs.writeFileSync(temp, typeof data === 'string' ? data : JSON.stringify(data, null, 2), { flag: 'wx' })
+  fs.renameSync(temp, file)
+}
+export function alive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return e.code === 'EPERM'
+  }
+}
+export function claim(name) {
+  const target = state + '/locks/' + hash(name)
+  const claimFile = target + '.' + randomUUID()
+  save(claimFile, { pid: process.pid, id: claimFile })
+  try {
+    for (let i = 0; i < 2; i++) {
+      try {
+        fs.linkSync(claimFile, target)
+        return () => {
+          if (read(target)?.id === claimFile) fs.unlinkSync(target)
+        }
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e
+        const owner = read(target)
+        if (owner && alive(owner.pid)) return
+        if (owner) {
+          // Serialize reclamation so two contenders cannot unlink a fresh lock.
+          const guard = target + '.reclaim'
+          try {
+            fs.linkSync(claimFile, guard)
+          } catch {
+            return
+          }
+          try {
+            if (read(target)?.id === owner.id) fs.unlinkSync(target)
+          } finally {
+            fs.unlinkSync(guard)
+          }
+        }
+      }
+    }
+  } finally {
+    fs.unlinkSync(claimFile)
+  }
+}
+export async function locked(name, fn, wait = 0) {
+  const until = Date.now() + wait
+  do {
+    const release = claim(name)
+    if (release) {
+      try {
+        return await fn()
+      } finally {
+        release()
+      }
+    }
+    if (Date.now() >= until) throw Error('Busy: ' + name)
+    await sleep(100)
+  } while (true)
+}
+export function run(
+  bin,
+  args = [],
+  { cwd, input, timeout = 90000, env = process.env, raw = false } = {},
+) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { cwd, env, timeout, stdio: 'pipe', windowsHide: true })
+    let out = '',
+      err = ''
+    child.stdin.on('error', () => {})
+    child.stdin.end(input)
+    child.stdout.setEncoding('utf8').on('data', (s) => {
+      out += s
+      if (out.length > 16000000) child.kill()
+    })
+    child.stderr.setEncoding('utf8').on('data', (s) => (err = (err + s).slice(-2000)))
+    child.on('error', reject)
+    child.on('close', (code) =>
+      code === 0
+        ? resolve(raw ? out : out.trim())
+        : reject(Error(bin + ' failed (' + code + '): ' + err.slice(-600))),
+    )
+  })
+}
+export const git = (cwd, ...args) => run('git', args, { cwd })
+export const gh = (cwd, ...args) => run('gh', args, { cwd })
+export function yaml(file) {
+  return fs.existsSync(file) ? parse(fs.readFileSync(file, 'utf8'), { maxAliasCount: 50 }) : {}
+}
+export function safeName(s) {
+  return check(typeof s === 'string' && /^[\w-][\w.-]*$/.test(s) && s, 'Invalid name')
+}
+export function repoName(repo) {
+  check(typeof repo === 'string' && repo.split('/').length === 2, 'Use OWNER/REPO')
+  return repo.split('/').map(safeName).join('/').toLowerCase()
+}
+export async function current(cwd = process.cwd()) {
+  const root = await git(cwd, 'rev-parse', '--show-toplevel')
+  const remote = await git(root, 'remote', 'get-url', 'origin')
+  const m = remote.match(
+    /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+?)(?:\.git)?$/i,
+  )
+  return { root, repo: repoName(check(m, 'Expected a github.com origin')[1]) }
+}
+export const defaults = {
+  lifecycle: { mode: 'draft' },
+  watcher: { auto_start: true, auto_stop: true, discover_untracked_prs: false, interval: 60 },
+  concurrency: { max_agents: 5, max_agents_per_pr: 3 },
+  review: {
+    max_rounds: 3,
+    max_chars: 120000,
+    reviewers: {
+      engineering: 'always',
+      architecture: 'adaptive',
+      database: 'adaptive',
+      performance: 'adaptive',
+      security: 'adaptive',
+      'production-readiness': 'adaptive',
+      frontend: 'adaptive',
+      'second-opinion': 'adaptive',
+    },
+  },
+  routing: {
+    allowed_providers: ['codex', 'claude', 'mistral'],
+    allow_paid_fallback: false,
+    prefer_model_diversity: true,
+    strategy: 'balanced',
+  },
+  providers: {
+    codex: { enabled: true, billing: 'subscription', standard: null, deep: null },
+    claude: { enabled: false, billing: 'subscription', standard: 'sonnet', deep: 'opus' },
+    mistral: { enabled: false, billing: 'api' },
+  },
+  history: { enabled: true, storage: 'local' },
+  evaluation: { enabled: false, sample_rate: 0.05, max_runs: 5 },
+  linear: { enabled: false, strategy: 'create_subissues' },
+  notifications: { native: true },
+  out_of_scope: { corrective_pr: 'suggest' },
+}
+function merge(a, b) {
+  const result = { ...a }
+  for (const [k, v] of Object.entries(b || {})) {
+    check(!['__proto__', 'constructor', 'prototype'].includes(k), 'Unsafe config key')
+    result[k] = v && typeof v === 'object' && !Array.isArray(v) ? merge(a?.[k], v) : v
+  }
+  return result
+}
+export function config(repo) {
+  const layers = ['config', 'providers']
+  if (repo) {
+    const name = repoName(repo)
+    layers.push('organizations/' + name.split('/')[0], 'repositories/github.com/' + name)
+  }
+  let c = structuredClone(defaults)
+  function apply(layer) {
+    const previous = c.routing.allowed_providers
+    c = merge(c, layer)
+    c.routing.allowed_providers = previous.filter((p) => c.routing.allowed_providers.includes(p))
+  }
+  for (const name of layers) {
+    const layer = yaml(configDir + '/' + name + '.yaml')
+    if (name.startsWith('repositories/') || name.startsWith('organizations/')) {
+      check(!layer?.concurrency?.max_agents, 'Set max_agents globally')
+    }
+    if (layer?.profile) {
+      const file = configDir + '/profiles/' + safeName(layer.profile) + '.yaml'
+      check(fs.existsSync(file), 'Missing profile ' + layer.profile)
+      apply(yaml(file))
+    }
+    apply(layer)
+  }
+  for (const n of [
+    c.review.max_rounds,
+    c.review.max_chars,
+    c.concurrency.max_agents,
+    c.concurrency.max_agents_per_pr,
+    c.watcher.interval,
+    c.evaluation.max_runs,
+  ]) {
+    check(Number.isSafeInteger(n) && n > 0, 'Expected positive integer limits')
+  }
+  check(
+    typeof c.evaluation.sample_rate === 'number' &&
+      c.evaluation.sample_rate >= 0 &&
+      c.evaluation.sample_rate <= 1,
+    'Invalid sample rate',
+  )
+  check(
+    ['manual', 'create_subissues', 'reuse_parent'].includes(c.linear.strategy),
+    'Invalid Linear strategy',
+  )
+  check(['draft', 'ready', 'auto-merge'].includes(c.lifecycle.mode), 'Invalid lifecycle.mode')
+  check(['balanced', 'economy', 'thorough', 'manual'].includes(c.routing.strategy), 'Invalid strategy')
+  check(['suggest', 'automatic'].includes(c.out_of_scope.corrective_pr), 'Invalid corrective PR policy')
+  check(['local', 'git', 'disabled'].includes(c.history.storage), 'Invalid history storage')
+  for (const mode of Object.values(c.review.reviewers))
+    check(['always', 'adaptive', 'disabled'].includes(mode), 'Invalid reviewer activation')
+  for (const flag of [
+    c.providers.codex.enabled,
+    c.providers.claude.enabled,
+    c.providers.mistral.enabled,
+    c.linear.enabled,
+    c.evaluation.enabled,
+    c.routing.allow_paid_fallback,
+    c.history.enabled,
+    c.watcher.auto_start,
+    c.watcher.auto_stop,
+    c.watcher.discover_untracked_prs,
+    c.notifications.native,
+  ])
+    check(typeof flag === 'boolean', 'Expected boolean setting')
+  return c
+}
+export function setConfig(key, value) {
+  const file = configDir + '/config.yaml'
+  let data = yaml(file)
+  const parts = key.split('.').map(safeName)
+  let layer = parse(value)
+  for (const k of parts.reverse()) layer = { [k]: layer }
+  const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '{}'
+  save(file, stringify(merge(data, layer)))
+  try {
+    return config()
+  } catch (e) {
+    save(file, before)
+    throw e
+  }
+}

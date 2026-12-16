@@ -1,0 +1,160 @@
+# PR Flow
+
+A local CLI shared by six agent skills. It keeps GitHub work outside the developer's chat and stores personal configuration outside source repositories. See [the design contract](SPEC.md).
+
+## Start here
+
+Use Node 22+, npm, Git, an authenticated GitHub CLI and at least one configured model CLI. The targeted installer links the CLI to ~/bin and the six skills to ~/.agents/skills and ~/.claude/skills. It refuses to overwrite a different destination. Add ~/bin to PATH. Restart the host or reload skills if needed.
+
+```sh
+./tools/pr-flow/install.sh
+pr-flow init
+pr-flow config show --effective
+```
+
+Use **/pr** for reviewed publication or to draft the description alone. **pr-config** guides initial setup and offers local storage, disabled history or an existing or new private archive. The terminal init command defaults to local history. Nothing starts until watch, create or start.
+
+From a feature branch with a clean committed change and an up-to-date origin/main, preview **without** contacting a provider or GitHub.
+
+```sh
+pr-flow review --base origin/main --plan --author codex
+```
+
+Then run the review. This sends the diff and intent to the configured providers. Read the plan and the data handling rules below first.
+
+```sh
+pr-flow review --base origin/main --intent "Keep v1 pagination while migrating users" --author codex
+```
+
+The author addresses confirmed findings and commits through project hooks. Repeat review on the new revision. Record a verified rejection with `pr-flow dismiss ID "reason" --base origin/main`. A cached review is tied to branch, base SHA, head SHA and intent. Use --again to evaluate a different policy or provider on the same revision. After three rounds choose --continue for one more or inspect manually.
+
+The next command **pushes a branch, creates a PR and enables automatic follow-up**. The public body defaults to the title. Supply evidence explicitly. Intent and internal decisions stay out of the PR description.
+
+```sh
+pr-flow create --base origin/main --title "Migrate users" --body "Preserves v1 pagination" --initiative endpoints --mode draft
+```
+
+To register an existing PR use `pr-flow watch 124 --intent "Preserve pagination"`. Registration authorizes code changes, pushes, CI retries, public replies and thread resolution. Only use it on your own trusted same-repository GitHub.com branches. The default does not discover other PRs. Manually opening a PR outside this flow requires watch or explicit discovery.
+
+## Operate
+
+Run `pr-flow board` in a persistent interactive terminal. It redraws local state every three seconds with URLs, latest successful synchronization, active and queued agents, CI and blockers. The default GitHub interval is 60 seconds. A chat snapshot via **pr-board** or `pr-flow status --json` stays static. Refreshing the board never calls an LLM.
+
+```sh
+pr-flow show 'owner/repo#124'
+pr-flow request 'owner/repo#124' 'Keep the fallback'
+pr-flow pause 'owner/repo#124'
+pr-flow takeover 'owner/repo#124'
+pr-flow resume 'owner/repo#124'
+pr-flow checkpoint --initiative endpoints
+pr-flow start
+pr-flow stop
+```
+
+Cross-session requests are queued on disk. A successful takeover suspends automation for the PR. If a writer is busy, wait for takeover to succeed before editing. The lock protects cooperating clients on this machine. A separate clone on another computer cannot see it. Use a single watcher machine. Local branches in your development checkout can lag behind watcher commits. Fetch before manual work.
+
+The detached watcher exits after the last PR closes. Stop prevents automatic restarts until start. In-flight operations finish. Reboot requires start or another registration. Tick and checkpoint explicitly run work even when background polling is stopped. Checkpoint prioritizes existing PRs globally before the next batch. Follow the build flag, handle attention items that affect your next change and never interrupt a batch in flight. Any agent bypassing the skill must call checkpoint itself.
+
+Requests, existing work, local reviews and opt-in comparisons are prioritized in that order. Waiting tasks age. Five simultaneous model invocations globally and three per PR by default. Each PR has a single writer. These limits apply to CLI children, independently of interactive development sessions. GitHub reads and native notifications do not consume slots.
+
+### Decisions and recovery
+
+- Draft leaves publication for human review and merging to you. Ready transitions a draft after review, including when draft CI is absent. Auto-merge additionally attempts a squash merge only on a clean, green, up-to-date trunk PR with processed feedback. No native auto-merge is armed early. GitHub enforces branch rules. Require conversation resolution, approvals and checks on the server. Polling cannot atomically exclude a last-millisecond comment. Unsupported merge strategies, missing checks, queued or stacked merges and externally armed auto-merge require inspection.
+- For human disagreement inspect show, then use approve on that key to acknowledge a documented rejection. This does not submit a GitHub approval. After a round limit use continue for one more round or takeover. Resolve an uncertain push or reply manually before reconcile KEY --approve. Reconciliation discards pending response bookkeeping and triggers review again. Check for duplicate replies first.
+- Parent and child branches can be registered using --base origin/parent and --stack 'owner/repo#N'. Inspect the chain before explicitly running restack KEY --approve. This rebases one branch from its previous reviewed base onto its current GitHub base and pushes with an exact lease. Handle conflicts, retargeting and further descendants in dependency order. Native stack creation and group merge are manual.
+- Use the pr-watch skill for separate corrective PRs. Policy out_of_scope.corrective_pr defaults to suggest. Automatic mode is executed by the development skill at checkpoints, never recursively by the watcher. Check GitHub and Linear for duplicates first.
+- Model edits require unique text matches inside changed files. No direct model shell writes. Code is committed in a temporary Git worktree using normal Git hooks. CI failures on the base, missing evidence, unexpected output, too large a diff, stale reviews or conflicting updates stop for inspection. Log excerpts and comments are untrusted model input. The reviewer can make mistakes. Review high-impact work yourself.
+- After an interrupted process inspect git worktree list, the recorded state and remote SHA. Durable files and remote operations are not one transaction. A hard crash can leave an orphaned worktree. Unwatch removes local tracking without changing GitHub.
+
+## Personal configuration
+
+Default root is ~/.config/pr-flow, using XDG_CONFIG_HOME when set. State defaults to ~/.local/state/pr-flow under XDG_STATE_HOME. PR_FLOW_HOME isolates both under config/ and state/ for testing. Keep state off Git and shared drives.
+
+Read order is defaults, config.yaml, providers.yaml, organizations/owner.yaml and repositories/github.com/owner/repo.yaml. Names are lowercase. A profile loads profiles/name.yaml before its declaring layer. Provider allowlists intersect. Set max_agents globally. Use config validate --repo owner/repo to load effective settings. Keep secrets in provider authentication or environment variables.
+
+```yaml
+# Example global overrides
+concurrency:
+  max_agents: 5
+  max_agents_per_pr: 3
+watcher:
+  interval: 60
+  discover_untracked_prs: false
+  roots: []
+providers:
+  codex:
+    enabled: true
+    billing: subscription
+    effort: {standard: medium, deep: high}
+  claude:
+    enabled: true
+    billing: subscription
+    standard: sonnet
+    deep: opus
+routing:
+  strategy: balanced
+  prefer_model_diversity: true
+  allow_paid_fallback: false
+  allowed_providers: [codex, claude]
+  reviewers:
+    second-opinion:
+      different_model_family: required
+evaluation:
+  enabled: false
+  sample_rate: 0.05
+  max_runs: 5
+```
+
+Only Codex is enabled out of the box and uses the CLI's installed default model. Set fast, standard and deep per provider to actual supported model identifiers. Pass --author claude, codex or mistral to prefer another provider. Use --provider to narrow a local review. Strategies are economy, balanced, thorough and manual. Manual requires provider mappings per role or tier. A routing tier like standard is an ordered list of provider names. Custom reviewer overrides can specify provider, tier or model under routing.reviewers. Provider diversity approximates model family diversity. If only one provider is permitted, a second opinion runs in a new context unless diversity is required. Missing providers do not silently pass.
+
+Vibe is optional, disabled by default and classified as API billing. Explicitly enable it and allow paid providers if appropriate. Authentication and actual billing depend on the underlying CLI. Billing tags are policy declarations. There is no live quota meter or dollar cap. Comparisons are capped by number of runs per repo per UTC month. The CLI clears common API keys in subscription mode. Verify local provider settings before use.
+
+```yaml
+# repositories/github.com/owner/backend.yaml
+lifecycle:
+  mode: draft
+linear:
+  enabled: true
+  team: ENG
+  strategy: create_subissues
+review:
+  max_rounds: 3
+  reviewers:
+    domain: adaptive
+    performance: disabled
+history:
+  storage: local
+```
+
+Linear uses LINEAR_API_KEY for its GraphQL API only. Use --ticket ENG-12 to associate existing work or --initiative NAME --parent ENG-10 for an existing parent. Otherwise an initiative creates one parent and a subissue per published branch. Other strategies are reuse_parent and manual. Verify links on retries after network failure.
+
+Add reviewers/domain.md in the personal config directory. Register its name under review.reviewers with always, adaptive or disabled. Globs support * within a component and ** across components.
+
+```md
+---
+capability: standard
+triggers:
+  paths: ["src/domain/**"]
+---
+Check domain terminology, invariants and ownership. Explain each concern with an example.
+```
+
+Use notifications.command to specify an executable receiving the origin session ID and status text as two arguments. A successful exit confirms delivery. Otherwise native macOS or Linux notifications are attempted if enabled. Use --session for clients without CODEX_THREAD_ID. The inbox is also available on checkpoint. No automatic chat injection.
+
+## History and evaluation
+
+Closed PRs lose their working state. Initiative lessons and Linear parent references live separately until explicitly removed. Local history stores repository identifiers, PR numbers, reviewer metrics, comparisons and outcome counts, excluding code, prompts, diffs and discussion text. Active state does contain sensitive data. Provider CLIs may also keep their own logs.
+
+```sh
+pr-flow outcome 'owner/repo#124' miss:pagination
+pr-flow insights --org owner --since 30d
+pr-flow insights --repo owner/repo
+```
+
+Label human misses and accepted or rejected suggestions before closure. Cost is reported only when supplied by the CLI. Empty reviews and exact duplicates are signals for investigation. Comparisons use the same diff and isolated prompts. Set evaluation.reviewer to compare a custom prompt instead of a different provider. Recommendations never modify configuration.
+
+For Git archival configure history.storage as git and history.directory as the absolute root of a clean, dedicated private GitHub clone with a tracking branch. Alternatively initialize once with `pr-flow init --storage git --directory PATH`. Use `pr-flow sync` explicitly to pull and push queued metadata. Insights reads both local and cloned history. The optional --config also exports personal YAML and Markdown. Inspect them for sensitive information first. On a new machine review and copy the exported settings before use. Configuration is never automatically trusted or imported.
+
+## Verification
+
+Run `npm ci` and `npm test` in tools/pr-flow. Fixtures use temporary repositories, an isolated HOME for installation, fake model CLIs, fake GitHub and mocked Linear. No live accounts are needed. Exercise real service versions, hooks and native notifications on a disposable draft before enabling unattended writes. GitHub discussions over 100 items per connection and diffs exceeding review.max_chars require manual handling.

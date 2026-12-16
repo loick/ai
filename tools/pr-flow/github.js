@@ -1,0 +1,228 @@
+import { gh, git, check, files, state, hash } from './store.js'
+const comments = 'id body updatedAt author { login __typename }'
+const query = `query($owner:String!,$repo:String!,$number:Int!){
+ viewer{login}
+ repository(owner:$owner,name:$repo){pullRequest(number:$number){
+ id url title body state isDraft isCrossRepository author{login} headRefName headRefOid baseRefName baseRefOid
+ mergeable mergeStateStatus reviewDecision autoMergeRequest{enabledAt}
+ commits(last:1){nodes{commit{statusCheckRollup{state}}}}
+ comments(last:100){totalCount nodes{${comments}}}
+ reviews(last:100){totalCount nodes{${comments} state}}
+ reviewThreads(last:100){totalCount nodes{id isResolved path line comments(last:100){totalCount nodes{${comments}}}}}
+ }}}
+`
+export const marker = '🤖 PR Flow · '
+export async function snapshot(p) {
+  const [owner, repo] = p.repo.split('/')
+  const data = JSON.parse(
+    await gh(
+      p.root,
+      'api',
+      'graphql',
+      '-f',
+      'query=' + query,
+      '-f',
+      'owner=' + owner,
+      '-f',
+      'repo=' + repo,
+      '-F',
+      'number=' + p.number,
+    ),
+  ).data
+  const pr = check(data?.repository?.pullRequest, 'PR unavailable')
+  check(['OPEN', 'CLOSED', 'MERGED'].includes(pr.state), 'Unexpected GitHub state')
+  if (pr.state !== 'OPEN') return { closed: pr.state }
+  check(
+    pr.author?.login === data.viewer.login && !pr.isCrossRepository,
+    'Only your same-repository PRs are supported',
+  )
+  const events = []
+  function add(group, thread) {
+    check(
+      group.totalCount === group.nodes.length,
+      'Discussion exceeds pagination limit. Inspect manually.',
+    )
+    for (const c of group.nodes) {
+      const mine = c.author?.login === data.viewer.login
+      if (
+        (mine && c.body.startsWith(marker)) ||
+        !c.body.trim() ||
+        c.state === 'PENDING' ||
+        c.state === 'DISMISSED'
+      )
+        continue
+      events.push({
+        id: c.id + ':' + c.updatedAt,
+        body: c.body,
+        source: mine ? 'owner' : c.author?.__typename === 'Bot' ? 'bot' : 'human',
+        thread: thread?.id,
+        path: thread?.path,
+        line: thread?.line,
+      })
+    }
+  }
+  add(pr.comments)
+  add(pr.reviews)
+  check(pr.reviewThreads.nodes.length === pr.reviewThreads.totalCount, 'Too many threads')
+  const open = pr.reviewThreads.nodes.filter((t) => !t.isResolved)
+  for (const t of open) add(t.comments, t)
+  return {
+    url: pr.url,
+    title: pr.title,
+    description: pr.body,
+    head: pr.headRefOid,
+    branch: pr.headRefName,
+    base: pr.baseRefOid,
+    baseBranch: pr.baseRefName,
+    draft: pr.isDraft,
+    ci: pr.commits.nodes[0]?.commit.statusCheckRollup?.state || 'NONE',
+    conflict: pr.mergeable === 'CONFLICTING',
+    behind: pr.mergeStateStatus === 'BEHIND',
+    clean: pr.mergeStateStatus === 'CLEAN',
+    changes: pr.reviewDecision === 'CHANGES_REQUESTED',
+    armed: !!pr.autoMergeRequest,
+    threads: open.length,
+    events,
+  }
+}
+export const fingerprint = (s) =>
+  hash(
+    JSON.stringify([
+      s.head,
+      s.title,
+      s.description,
+      s.base,
+      s.branch,
+      s.baseBranch,
+      s.events,
+      s.threads,
+      s.ci,
+      s.changes,
+      s.draft,
+      s.armed,
+    ]),
+  )
+export async function fresh(p, s) {
+  const current = await snapshot(p)
+  check(
+    !current.closed && fingerprint(current) === fingerprint(s),
+    'PR changed during work. Refresh required.',
+  )
+  return current
+}
+export async function reply(p, event, body) {
+  const message = marker + body
+  if (!event.thread) {
+    await gh(p.root, 'pr', 'comment', String(p.number), '--body', message)
+    return
+  }
+  const mutation =
+    'mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}'
+  await gh(
+    p.root,
+    'api',
+    'graphql',
+    '-f',
+    'query=' + mutation,
+    '-f',
+    'id=' + event.thread,
+    '-f',
+    'body=' + message,
+  )
+}
+export async function resolve(p, id) {
+  await gh(
+    p.root,
+    'api',
+    'graphql',
+    '-f',
+    'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}',
+    '-f',
+    'id=' + id,
+  )
+}
+export async function ciEvidence(p, s) {
+  const runs = JSON.parse(
+    await gh(
+      p.root,
+      'run',
+      'list',
+      '--commit',
+      s.head,
+      '--json',
+      'databaseId,workflowName,conclusion',
+      '--limit',
+      '50',
+    ),
+  )
+  const failed = runs.find((x) => x.conclusion === 'failure')
+  if (!failed) return { reason: 'No GitHub Actions failure available' }
+  const base = JSON.parse(
+    await gh(
+      p.root,
+      'run',
+      'list',
+      '--commit',
+      s.base,
+      '--json',
+      'workflowName,conclusion',
+      '--limit',
+      '50',
+    ),
+  )
+  const logs = await gh(p.root, 'run', 'view', String(failed.databaseId), '--log-failed')
+  return {
+    run: failed.databaseId,
+    baseFailure: base.some((x) => x.workflowName === failed.workflowName && x.conclusion === 'failure'),
+    logs: logs.slice(-10000),
+  }
+}
+export async function fetchRefs(p, s) {
+  for (const branch of [s.branch, s.baseBranch])
+    await git(p.root, 'check-ref-format', 'refs/heads/' + branch)
+  await git(
+    p.root,
+    'fetch',
+    '--no-tags',
+    'origin',
+    'refs/heads/' + s.branch,
+    'refs/heads/' + s.baseBranch,
+  )
+  for (const sha of [s.base, s.head]) await git(p.root, 'cat-file', '-e', sha + '^{commit}')
+}
+export function ready(p, s) {
+  if (p.key && files(state + '/requests/' + hash(p.key)).length) return false
+  if (
+    p.block ||
+    p.disagreement ||
+    s.changes ||
+    s.threads ||
+    s.conflict ||
+    s.behind ||
+    s.armed ||
+    p.requests.length
+  )
+    return false
+  if (s.events.some((e) => !p.seen.includes(e.id)) || s.head !== p.reviewed || s.base !== p.reviewBase)
+    return false
+  return s.ci === 'SUCCESS' || (s.ci === 'NONE' && s.draft === true)
+}
+export async function advance(p, s) {
+  if (!ready(p, s)) return 'waiting'
+  if (p.mode === 'draft') return 'ready-for-you'
+  if (s.draft) {
+    await fresh(p, s)
+    await gh(p.root, 'pr', 'ready', String(p.number))
+    return 'waiting'
+  }
+  if (p.mode === 'ready') return 'ready-for-you'
+  check(!p.parent && s.baseBranch === p.trunk, 'Explicit group authorization required for stacks')
+  if (!s.clean || s.ci !== 'SUCCESS') return 'waiting'
+  const current = await fresh(p, s)
+  check(
+    current.clean && ready(p, current) && current.baseBranch === p.trunk && !current.draft,
+    'Merge blocked',
+  )
+  await gh(p.root, 'pr', 'merge', String(p.number), '--squash', '--match-head-commit', s.head)
+  return 'merge-requested'
+}
