@@ -5,7 +5,9 @@ const query = `query($owner:String!,$repo:String!,$number:Int!){
  repository(owner:$owner,name:$repo){pullRequest(number:$number){
  id url title body state isDraft isCrossRepository author{login} headRefName headRefOid baseRefName baseRefOid
  mergeable mergeStateStatus reviewDecision autoMergeRequest{enabledAt}
- commits(last:1){nodes{commit{statusCheckRollup{state}}}}
+ commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:1){
+   checkRunCountsByState{state count} statusContextCountsByState{state count}
+ } }}}}
  comments(last:100){totalCount nodes{${comments}}}
  reviews(last:100){totalCount nodes{${comments} state}}
  reviewThreads(last:100){totalCount nodes{id isResolved path line comments(last:100){totalCount nodes{${comments}}}}}
@@ -66,6 +68,16 @@ export async function snapshot(p) {
   check(pr.reviewThreads.nodes.length === pr.reviewThreads.totalCount, 'Too many threads')
   const open = pr.reviewThreads.nodes.filter((t) => !t.isResolved)
   for (const t of open) add(t.comments, t)
+  const rollup = pr.commits.nodes[0]?.commit.statusCheckRollup
+  const states = [
+    ...(rollup?.contexts?.checkRunCountsByState || []),
+    ...(rollup?.contexts?.statusContextCountsByState || []),
+  ]
+  const running = states.some(
+    ({ count, state }) =>
+      count > 0 &&
+      ['PENDING', 'QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'EXPECTED'].includes(state),
+  )
   return {
     url: pr.url,
     title: pr.title,
@@ -75,7 +87,8 @@ export async function snapshot(p) {
     base: pr.baseRefOid,
     baseBranch: pr.baseRefName,
     draft: pr.isDraft,
-    ci: pr.commits.nodes[0]?.commit.statusCheckRollup?.state || 'NONE',
+    ci: rollup?.state || 'NONE',
+    ciRunning: running,
     conflict: pr.mergeable === 'CONFLICTING',
     behind: pr.mergeStateStatus === 'BEHIND',
     clean: pr.mergeStateStatus === 'CLEAN',
@@ -97,6 +110,9 @@ export const fingerprint = (s) =>
       s.events,
       s.threads,
       s.ci,
+      s.ciRunning,
+      s.conflict,
+      s.behind,
       s.changes,
       s.draft,
       s.armed,
@@ -155,8 +171,8 @@ export async function ciEvidence(p, s) {
       '50',
     ),
   )
-  const failed = runs.find((x) => x.conclusion === 'failure')
-  if (!failed) return { reason: 'No GitHub Actions failure available' }
+  const failed = runs.filter((x) => x.conclusion === 'failure')
+  if (!failed.length) return { reason: 'No GitHub Actions failure available' }
   const base = JSON.parse(
     await gh(
       p.root,
@@ -170,11 +186,21 @@ export async function ciEvidence(p, s) {
       '50',
     ),
   )
-  const logs = await gh(p.root, 'run', 'view', String(failed.databaseId), '--log-failed')
+  const failures = []
+  for (const run of failed) {
+    const logs = await gh(p.root, 'run', 'view', String(run.databaseId), '--log-failed')
+    failures.push({
+      run: run.databaseId,
+      workflow: run.workflowName,
+      logs: logs.slice(-Math.floor(16000 / failed.length)),
+    })
+  }
   return {
-    run: failed.databaseId,
-    baseFailure: base.some((x) => x.workflowName === failed.workflowName && x.conclusion === 'failure'),
-    logs: logs.slice(-10000),
+    run: failed[0].databaseId,
+    failures,
+    baseFailure: base.some(
+      (x) => x.conclusion === 'failure' && failed.some((f) => f.workflowName === x.workflowName),
+    ),
   }
 }
 export async function fetchRefs(p, s) {
@@ -193,6 +219,7 @@ export async function fetchRefs(p, s) {
 export function ready(p, s) {
   if (p.key && files(state + '/requests/' + hash(p.key)).length) return false
   if (
+    s.ciRunning ||
     p.block ||
     p.disagreement ||
     s.changes ||

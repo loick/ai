@@ -40,7 +40,8 @@ mock(
   'codex',
   `
 const prompt=fs.readFileSync(0,'utf8')
-const result=prompt.includes('Evaluate every event')?read('response'):{findings:[]}
+if(prompt.includes('Evaluate every event'))fs.writeFileSync(dir+'/last-correction',prompt)
+const result=prompt.includes('Evaluate every event')?read('response'):fs.existsSync(dir+'/review-result.json')?read('review-result'):{findings:[]}
 log({item:{type:'agent_message',text:JSON.stringify(result)}})
 log({usage:{input_tokens:30,output_tokens:5}})
 `,
@@ -54,7 +55,7 @@ fs.appendFileSync(dir+'/calls',args.slice(0,2).join(' ')+'\\n')
 if(args[0]==='api'){
  if(args[3].startsWith('query=mutation')){log({data:{}})}
  else log({data:{viewer:{login:'me'},repository:{pullRequest:read('pr')}}})
-}else if(args[0]==='run'&&args[1]==='list')log([{databaseId:42,workflowName:'CI',conclusion:'failure'}])
+}else if(args[0]==='run'&&args[1]==='list')log(read('pr').greenBase===args[3]?[]:[{databaseId:42,workflowName:'CI',conclusion:'failure'}])
 else if(args[0]==='run'&&args[1]==='view')console.log('unrelated')
 else if(args[1]==='list')log([])
 else if(args[1]==='create')console.log('https://github.com/acme/demo/pull/42')
@@ -166,6 +167,19 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await git(root, 'update-ref', 'refs/remotes/origin/main', base)
   await git(root, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
   await git(root, 'switch', '-c', 'topic')
+  const titles = Array.from({ length: 10 }, (_, i) => 'Migration ' + (i + 1))
+  const batch = await json('plan', '--initiative', 'endpoints', ...titles)
+  assert.equal(batch.length, 10)
+  assert.deepEqual(await json('plan', '--initiative', 'endpoints', ...titles), batch)
+  const first = await json('begin', batch[0].id, '--author', 'codex', '--session', 'origin-session')
+  assert.equal(first.branch, 'topic')
+  await assert.rejects(cli('begin', batch[1].id))
+  const before = await json('status', '--json')
+  assert.equal(before.planned.length, 9)
+  assert.equal(before.development[0].status, 'implementing')
+  assert.equal(before.watcher, null)
+  assert.equal(before.prs.length, 0)
+  assert.match(await cli('board', '--once'), /Planned  9[\s\S]*Development  1[\s\S]*Tracked PRs  0/)
   const head = await commit('const value = 1')
   const pr = {
     author: { login: 'me' },
@@ -183,13 +197,24 @@ test('real local Git with fake GitHub and agents, from review through archival',
     commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
   }
   save(temp + '/pr.json', pr)
+  await cli('config', 'set', 'review.timing', 'before-publication')
+  await assert.rejects(cli('create', '--title', 'Blocked'), /Run review/)
   const report = await json('review', '--intent', 'Change value')
   assert.equal(report.head, head)
+  assert.equal((await json('status', '--json')).development[0].status, 'ready-to-publish')
   assert.equal(report.metrics.length, 1)
   await git(root, 'config', 'remote.origin.pushurl', remote)
   assert.match(await cli('create', '--title', 'Example'), /pull\/42/)
   await cli('watch', '42')
-  assert.equal((await json('status', '--json')).prs.length, 1)
+  const afterPublish = await json('status', '--json')
+  assert.equal(afterPublish.prs.length, 1)
+  assert.equal(afterPublish.prs[0].initiative, 'endpoints')
+  assert.equal(afterPublish.batches[0].published, 1)
+  assert.equal(afterPublish.development.length, 0)
+  assert.equal(afterPublish.planned.length, 9)
+  assert.match(await cli('board', '--once'), /1\/10 published/)
+  assert.equal((await json('show', key)).session, 'origin-session')
+  await assert.rejects(cli('begin', '--title', 'duplicate'))
   await cli('tick')
   assert.equal((await json('show', key)).status, 'ready-for-you')
   await cli('takeover', key)
@@ -207,13 +232,72 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await cli('tick')
   const active = await json('show', key)
   assert.equal(active.status, 'verifying', active.block)
-  const updated = await git(remote, 'rev-parse', 'topic')
+  let updated = await git(remote, 'rev-parse', 'topic')
   assert.notEqual(updated, head)
   assert.equal(await git(root, 'rev-parse', 'HEAD'), head)
+  pr.headRefOid = updated
+  const rollup = pr.commits.nodes[0].commit.statusCheckRollup
+  rollup.state = 'PENDING'
+  save(temp + '/review-result.json', {
+    findings: [{ file: 'code.js', line: 1, severity: 'low', issue: 'Use a safer default' }],
+  })
+  save(temp + '/pr.json', pr)
+  await cli('tick')
+  const waiting = await json('show', key)
+  assert.equal(waiting.status, 'waiting-for-ci', waiting.block)
+  assert.equal(waiting.findings.length, 1)
+  assert.equal(waiting.rounds, 1)
+  fs.unlinkSync(temp + '/review-result.json')
+  pr.comments = {
+    totalCount: 1,
+    nodes: [
+      {
+        id: 'later',
+        updatedAt: '2',
+        author: { login: 'peer', __typename: 'User' },
+        body: 'Adjust the fallback too',
+      },
+    ],
+  }
+  pr.greenBase = base
+  rollup.state = 'FAILURE'
+  rollup.contexts = { checkRunCountsByState: [{ state: 'IN_PROGRESS', count: 1 }] }
+  save(temp + '/pr.json', pr)
+  await cli('tick')
+  const stillWaiting = await json('show', key)
+  assert.equal(stillWaiting.status, 'waiting-for-ci')
+  assert.equal(stillWaiting.metrics.length, waiting.metrics.length)
+  assert.equal(await git(remote, 'rev-parse', 'topic'), updated)
+  rollup.contexts.checkRunCountsByState = []
+  save(temp + '/response.json', {
+    action: 'fix',
+    reason: 'Adjust fallback and fix failing check',
+    edits: [{ file: 'code.js', before: 'value = 2', after: 'value = 3' }],
+    responses: [{ id: 'later:2', decision: 'apply', body: 'Fallback updated' }],
+  })
+  save(temp + '/pr.json', pr)
+  await cli('tick')
+  const combined = await json('show', key)
+  assert.equal(combined.status, 'verifying', combined.block)
+  assert.equal(combined.rounds, 2)
+  const prompt = fs.readFileSync(temp + '/last-correction', 'utf8')
+  for (const text of ['Use a safer default', 'Adjust the fallback too', 'unrelated'])
+    assert.ok(prompt.includes(text))
+  assert.equal(await git(remote, 'rev-parse', 'topic^'), updated)
+  updated = await git(remote, 'rev-parse', 'topic')
+  pr.headRefOid = updated
+  delete pr.greenBase
+  rollup.state = 'PENDING'
+  save(temp + '/pr.json', pr)
+  await cli('tick')
+  assert.equal((await json('show', key)).status, 'waiting-for-ci')
+  assert.doesNotMatch(fs.readFileSync(temp + '/calls', 'utf8'), /pr comment/)
+  rollup.state = 'SUCCESS'
   pr.headRefOid = updated
   save(temp + '/pr.json', pr)
   await cli('tick')
   assert.equal((await json('show', key)).requests.length, 0)
+  assert.match(fs.readFileSync(temp + '/calls', 'utf8'), /pr comment/)
   pr.isDraft = false
   pr.comments = {
     totalCount: 1,
@@ -468,4 +552,60 @@ test('feedback sees later replies, recognizes owner and excludes own bot message
   pr.reviewThreads.totalCount = 101
   save(temp + '/pr.json', pr)
   await assert.rejects(snapshot(p), /threads/)
+})
+
+test('unpublished work reports phases, failures, staleness and cleanup without GitHub', async () => {
+  const { begin, workRows, dropWork, trackStage } = await import('../work.js')
+  const ctx = { root, repo: 'other/tools' }
+  const work = await begin(ctx, { title: 'Local task', branch: 'feature' }, null, () => [])
+  const row = (queue = [], now = Date.now()) =>
+    workRows([], queue, now).development.find((i) => i.id === work.id)
+  assert.equal(row([], work.updated + 3600000).stale, true)
+  assert.equal(row([{ key: work.key }], work.updated + 3600000).stale, false)
+  const local = { ...ctx, work }
+  await trackStage(local, 'reviewing', async () => {
+    assert.equal(row().status, 'reviewing')
+    return { findings: [{}] }
+  })
+  assert.equal(row().status, 'correcting')
+  await assert.rejects(
+    trackStage(local, 'publishing', async () => {
+      assert.equal(row().status, 'publishing')
+      throw Error('push failed')
+    }),
+    /push failed/,
+  )
+  assert.equal(row().status, 'needs-attention')
+  await dropWork(ctx.repo, work.id)
+  assert.equal(row(), undefined)
+})
+test('CI policy applies on every revision and never times out into a push', async () => {
+  const { awaitingCI } = await import('../watcher.js')
+  const policy = defaults.review
+  const p = {}
+  const snapshot = { head: 'a', ci: 'NONE' }
+  assert.ok(awaitingCI(p, snapshot, policy, 0))
+  assert.equal(awaitingCI(p, snapshot, policy, 60000), false)
+  snapshot.head = 'b'
+  assert.ok(awaitingCI(p, snapshot, policy, 60001))
+  snapshot.ci = 'PENDING'
+  assert.ok(awaitingCI(p, snapshot, policy, 2000000))
+  assert.equal(p.status, 'ci-delayed')
+  assert.equal(awaitingCI(p, snapshot, { ...policy, wait_for_ci: false }), false)
+  snapshot.ci = 'FAILURE'
+  assert.equal(awaitingCI(p, snapshot, policy), false)
+})
+test('default publication hands private intent to watcher before review', async () => {
+  const { publish } = await import('../publish.js')
+  const remote = temp + '/bare'
+  await git(root, 'switch', '-c', 'async-topic')
+  await commit('const value = 123')
+  const ctx = { root, repo: 'acme/demo', c: structuredClone(defaults) }
+  const result = await publish(
+    ctx,
+    { title: 'Example', intent: 'private constraints' },
+    async (_, n, opt, report) => ({ n, intent: opt.intent, report }),
+  )
+  assert.deepEqual(result, { n: 42, intent: 'private constraints', report: null })
+  assert.equal(await git(remote, 'rev-parse', 'async-topic'), await git(root, 'rev-parse', 'HEAD'))
 })

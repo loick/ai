@@ -1,4 +1,5 @@
 import { files, check, gh, git, hash, state, read, save, locked } from './store.js'
+import { localWork, trackStage } from './work.js'
 import { review, preview } from './review.js'
 export const record = (repo, branch) => state + '/local/' + hash(repo + ':' + branch) + '.json'
 export const initiative = (repo, name) => state + '/initiatives/' + hash(repo + ':' + name) + '.json'
@@ -18,54 +19,69 @@ export async function local(ctx, opt) {
     'Branch owned by watcher. Use request or takeover.',
   )
   const key = repo + ':' + branch
-  return { ...ctx, branch, base, baseSha, head, diff, key, file: record(repo, branch) }
+  const work = localWork(repo, branch)
+  return {
+    ...ctx,
+    work,
+    author: ctx.author || work?.author,
+    branch,
+    base,
+    baseSha,
+    head,
+    diff,
+    key,
+    file: record(repo, branch),
+  }
 }
 export async function localReview(ctx, opt) {
   const l = await local(ctx, opt)
-  return locked(l.key, async () => {
-    const previous = read(l.file)
-    const prior = previous?.baseSha === l.baseSha ? previous : null
-    const intent = opt.intent || prior?.intent || check(opt.plan && 'preview', 'Provide --intent')
-    if (opt.plan) return preview(l.diff, l.c, l.author)
-    if (prior?.head === l.head && prior.intent === intent && !opt.again) return prior
-    const rounds = (prior?.rounds || 0) + 1
-    check(
-      rounds <= l.c.review.max_rounds || opt.continue,
-      'Round limit. Choose --continue for one round or inspect manually.',
-    )
-    const incremental =
-      prior &&
-      prior.head !== l.head &&
-      !prior.findings.length &&
-      prior.intent === intent &&
-      (await git(l.root, 'merge-base', '--is-ancestor', prior.head, l.head).then(
-        () => true,
-        () => false,
-      ))
-    const diff = incremental
-      ? await git(l.root, 'diff', '--no-ext-diff', prior.head + '...' + l.head)
-      : l.diff
-    const report = await review(l, diff, {
-      intent,
-      previous: prior?.findings,
-      decisions: prior?.decisions,
-      lessons: opt.initiative ? read(initiative(l.repo, opt.initiative))?.lessons : [],
-    })
-    const data = {
-      ...report,
-      initiative: opt.initiative || prior?.initiative,
-      head: l.head,
-      baseSha: l.baseSha,
-      branch: l.branch,
-      intent,
-      rounds,
-      author: l.author,
-      decisions: prior?.decisions || [],
-      metrics: [...(prior?.metrics || []), ...report.metrics],
-    }
-    save(l.file, data)
-    return data
-  })
+  opt = { ...opt, initiative: opt.initiative || l.work?.initiative }
+  return locked(l.key, async () =>
+    trackStage(opt.plan ? {} : l, 'reviewing', async () => {
+      const previous = read(l.file)
+      const prior = previous?.baseSha === l.baseSha ? previous : null
+      const intent = opt.intent || prior?.intent || check(opt.plan && 'preview', 'Provide --intent')
+      if (opt.plan) return preview(l.diff, l.c, l.author)
+      if (prior?.head === l.head && prior.intent === intent && !opt.again) return prior
+      const rounds = (prior?.rounds || 0) + 1
+      check(
+        rounds <= l.c.review.max_rounds || opt.continue,
+        'Round limit. Choose --continue for one round or inspect manually.',
+      )
+      const incremental =
+        prior &&
+        prior.head !== l.head &&
+        !prior.findings.length &&
+        prior.intent === intent &&
+        (await git(l.root, 'merge-base', '--is-ancestor', prior.head, l.head).then(
+          () => true,
+          () => false,
+        ))
+      const diff = incremental
+        ? await git(l.root, 'diff', '--no-ext-diff', prior.head + '...' + l.head)
+        : l.diff
+      const report = await review(l, diff, {
+        intent,
+        previous: prior?.findings,
+        decisions: prior?.decisions,
+        lessons: opt.initiative ? read(initiative(l.repo, opt.initiative))?.lessons : [],
+      })
+      const data = {
+        ...report,
+        initiative: opt.initiative || prior?.initiative,
+        head: l.head,
+        baseSha: l.baseSha,
+        branch: l.branch,
+        intent,
+        rounds,
+        author: l.author,
+        decisions: prior?.decisions || [],
+        metrics: [...(prior?.metrics || []), ...report.metrics],
+      }
+      save(l.file, data)
+      return data
+    }),
+  )
 }
 async function linear(query, variables) {
   const auth = check(process.env.LINEAR_API_KEY, 'Set LINEAR_API_KEY')
@@ -127,46 +143,56 @@ export async function ticket(l, opt, title) {
 }
 export async function publish(ctx, opt, register) {
   const l = await local(ctx, opt)
-  return locked(l.key, async () => {
-    const review = read(l.file)
-    check(!opt.intent || review?.intent === opt.intent, 'Intent changed since review')
-    check(
-      review && review.head === l.head && review.baseSha === l.baseSha && !review.findings.length,
-      'Run review and address findings on this exact revision first',
-    )
-    const title = check(opt.title, 'Provide --title')
-    const mode = opt.mode || l.c.lifecycle.mode
-    check(['draft', 'ready', 'auto-merge'].includes(mode), 'Invalid mode')
-    const base = l.base.replace(/^origin\//, '')
-    check(l.branch !== base, 'Cannot publish base')
-    const existing = JSON.parse(await gh(l.root, 'pr', 'list', '--head', l.branch, '--json', 'number'))
-    check(!existing.length, 'PR already exists. Use watch.')
-    const issue = await ticket(l, { ...opt, initiative: opt.initiative || review.initiative }, title)
-    check((await git(l.root, 'branch', '--show-current')) === l.branch, 'Branch changed')
-    check(!(await git(l.root, 'status', '--porcelain')), 'Working tree changed')
-    check((await git(l.root, 'rev-parse', 'HEAD')) === l.head, 'Branch changed')
-    await git(l.root, 'push', 'origin', l.head + ':refs/heads/' + l.branch)
-    const body = [check(opt.body || title, 'Provide --body'), issue?.url].filter(Boolean).join('\n\n')
-    const url = await gh(
-      l.root,
-      'pr',
-      'create',
-      '--draft',
-      '--base',
-      base,
-      '--head',
-      l.branch,
-      '--title',
-      title,
-      '--body',
-      body,
-    )
-    const number = Number(check(url.match(/\/(\d+)$/), 'Unexpected GitHub URL')[1])
-    return register(
-      ctx,
-      number,
-      { ...opt, initiative: opt.initiative || review.initiative, mode },
-      review,
-    )
-  })
+  opt = { ...opt, initiative: opt.initiative || l.work?.initiative }
+  return locked(l.key, async () =>
+    trackStage(l, 'publishing', async () => {
+      const cached = read(l.file)
+      const review =
+        cached?.head === l.head &&
+        cached.baseSha === l.baseSha &&
+        (!opt.intent || cached.intent === opt.intent)
+          ? cached
+          : null
+      if (l.c.review.timing === 'before-publication') {
+        check(
+          review && !review.findings.length,
+          'Run review and address findings on this exact revision first',
+        )
+      }
+      const title = check(opt.title, 'Provide --title')
+      const mode = opt.mode || l.c.lifecycle.mode
+      check(['draft', 'ready', 'auto-merge'].includes(mode), 'Invalid mode')
+      const base = l.base.replace(/^origin\//, '')
+      check(l.branch !== base, 'Cannot publish base')
+      const existing = JSON.parse(await gh(l.root, 'pr', 'list', '--head', l.branch, '--json', 'number'))
+      check(!existing.length, 'PR already exists. Use watch.')
+      const issue = await ticket(l, { ...opt, initiative: opt.initiative || review?.initiative }, title)
+      check((await git(l.root, 'branch', '--show-current')) === l.branch, 'Branch changed')
+      check(!(await git(l.root, 'status', '--porcelain')), 'Working tree changed')
+      check((await git(l.root, 'rev-parse', 'HEAD')) === l.head, 'Branch changed')
+      await git(l.root, 'push', 'origin', l.head + ':refs/heads/' + l.branch)
+      const body = [check(opt.body || title, 'Provide --body'), issue?.url].filter(Boolean).join('\n\n')
+      const url = await gh(
+        l.root,
+        'pr',
+        'create',
+        '--draft',
+        '--base',
+        base,
+        '--head',
+        l.branch,
+        '--title',
+        title,
+        '--body',
+        body,
+      )
+      const number = Number(check(url.match(/\/(\d+)$/), 'Unexpected GitHub URL')[1])
+      return register(
+        { ...ctx, author: l.author },
+        number,
+        { ...opt, initiative: opt.initiative || review?.initiative, mode },
+        review,
+      )
+    }),
+  )
 }

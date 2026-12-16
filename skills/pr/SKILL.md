@@ -1,6 +1,6 @@
 ---
 name: pr
-description: Use when asked to open, create, or publish a pull request ("fais une PR", "ouvre une draft"), or write a PR description. Run PR Flow for publication only.
+description: Use when asked to open, create, or publish a pull request ("fais une PR", "ouvre une draft"), or write a PR description. For build-and-publish requests, register planned work before implementation. Use PR Flow only for publication workflows.
 ---
 
 # Create and hand off
@@ -9,12 +9,14 @@ For a writing-only request, use the description guidance below and return Markdo
 
 For publication, run from the target repository. Use `pr-flow config show --effective` to see the defaults. Clarify publication intent if missing. Honor draft by default. Only select ready or auto-merge on explicit instruction or configured policy. Do not start a parallel watcher.
 
-1. For a batch, run `pr-flow checkpoint` before starting each subsequent item. Inspect priority work globally. Finish pending corrections first, never duplicate work already claimed. Check lessons only for the current initiative. Surface recurring problems that change the migration strategy before proceeding. Waiting on CI or another human alone never stalls the batch.
-2. Implement the authorized change. Commit only intended files, respecting repository hooks. Leave routine lint and type checking to those hooks. Use a fresh branch or worktree per PR. A dependent branch uses its actual parent as base.
-3. Follow the pr-review skill locally. Include intent, acceptance criteria, constraints, rejected approaches and non-goals. Keep the same base throughout. Stop for unresolved decisions.
+Before coding, register the intended work on the local board. For a known series, run `pr-flow plan --initiative NAME "First title" "Second title"` once with all authorized batch titles in order. Keep the returned IDs. Use one stable, distinct name per batch. If the split is unknown, record only the current item. Planning never creates tickets, branches or PRs.
+
+1. For a batch, run `pr-flow checkpoint --initiative NAME` before starting each subsequent item. Inspect priority work globally. Finish pending corrections first, never duplicate work already claimed. Check lessons only for the current initiative. Surface recurring problems that change the migration strategy before proceeding. Waiting on CI or another human alone never stalls the batch.
+2. Immediately run `pr-flow begin ID --branch BRANCH --author PROVIDER` for the selected item. For a single PR replace ID with `--title "Short public-safe title"`. Use the intended feature branch, even if it has yet to be created, and pass `--session` when known. Work on that same branch. Implement the authorized change. Commit only intended files, respecting repository hooks. Leave routine lint and type checking to those hooks. Use a fresh branch or worktree per PR. A dependent branch uses its actual parent as base.
+3. Read the effective review.timing. With the default after-publication policy, publish the committed draft immediately without a local AI review. For before-publication or an explicit preflight request, follow the pr-review skill locally first. Prepare a private handoff covering intent, acceptance criteria, constraints, rejected approaches and non-goals. Keep the same base throughout. Stop for unresolved decisions.
 4. Resolve Linear work as described below, then write the public body using the description guidance.
-5. Run `pr-flow create --base origin/main --title TITLE --body BODY --mode draft` with the actual base and policy. Pass the entire Markdown body as one safely quoted argument, preserving line breaks and backticks. Pass `--session` if known and `--stack OWNER/REPO#N` for dependencies. Confirm registration with `pr-flow status --json`. If GitHub creation succeeded but registration failed, use watch on the existing PR.
-6. Return the URL. From now on route changes through `pr-flow request OWNER/REPO#N TEXT`. Take over only explicitly. Never continue editing this branch behind the watcher.
+5. Run `pr-flow create --base origin/main --title TITLE --body BODY --intent HANDOFF --author PROVIDER --mode draft` with the actual base and policy. Pass the entire Markdown body as one safely quoted argument, preserving line breaks and backticks. Pass `--session` if known and `--stack OWNER/REPO#N` for dependencies. Confirm registration with `pr-flow status --json`. If GitHub creation succeeded but registration failed, use watch on the existing PR.
+6. Return the URL without waiting for review or CI. Report a stopped watcher if status shows one. From now on route changes through `pr-flow request OWNER/REPO#N TEXT`. Take over only explicitly. Never continue editing this branch behind the watcher.
 
 At a checkpoint inspect any proposals for unrelated fixes. In automatic mode for the current trusted repository, check for duplicates in GitHub and Linear, confirm a reproducible cause on trunk and start a separate pr-flow-fix/ branch in an isolated worktree. Run the same review and publication flow for a draft. Link the original PR. Skip the automatic step when the original is already a corrective PR, an equivalent fix exists, the cause is uncertain or the change involves an architectural decision. Otherwise present the proposal for approval.
 

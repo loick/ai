@@ -20,21 +20,51 @@ From a feature branch with a clean committed change and an up-to-date origin/mai
 pr-flow review --base origin/main --plan --author codex
 ```
 
-Then run the review. This sends the diff and intent to the configured providers. Read the plan and the data handling rules below first.
+By default skip local review and create a draft directly. For an optional preflight run the review. This sends the diff and intent to the configured providers. Read the plan and the data handling rules below first.
 
 ```sh
 pr-flow review --base origin/main --intent "Keep v1 pagination while migrating users" --author codex
 ```
 
-The author addresses confirmed findings and commits through project hooks. Repeat review on the new revision. Record a verified rejection with `pr-flow dismiss ID "reason" --base origin/main`. A cached review is tied to branch, base SHA, head SHA and intent. Use --again to evaluate a different policy or provider on the same revision. After eight rounds by default, choose --continue for one more or inspect manually.
+In preflight mode the author addresses confirmed findings and commits through project hooks. Repeat review on the new revision. Record a verified rejection with `pr-flow dismiss ID "reason" --base origin/main`. A cached review is tied to branch, base SHA, head SHA and intent. Use --again to evaluate a different policy or provider on the same revision. After eight rounds by default, choose --continue for one more or inspect manually.
 
 The next command **pushes a branch, creates a PR and enables automatic follow-up**. The public body defaults to the title. Supply evidence explicitly. Intent and internal decisions stay out of the PR description.
 
 ```sh
-pr-flow create --base origin/main --title "Migrate users" --body "Preserves v1 pagination" --initiative endpoints --mode draft
+pr-flow create --base origin/main --intent "Keep v1 pagination" --author codex --title "Migrate users" --body "Preserves v1 pagination" --initiative endpoints --mode draft
 ```
 
 To register an existing PR use `pr-flow watch 124 --intent "Preserve pagination"`. Registration authorizes code changes, pushes, CI retries, public replies and thread resolution. Only use it on your own trusted same-repository GitHub.com branches. The default does not discover other PRs. Manually opening a PR outside this flow requires watch or explicit discovery.
+
+## Review timing
+
+By default the watcher reviews each new revision while CI runs. It checks GitHub again after reviewing and retains findings for that revision. On every push, including corrective pushes, the board shows waiting-for-ci until all running checks finish. Even a failed rollup may still have running jobs. This wait frees agent slots and does not consume a correction round. After CI settles, the watcher considers unresolved comments, findings and available failure logs together. It attempts one combined correction, or requests attention for conflicts, missing evidence or unrelated failures.
+
+If no checks appear for 60 seconds the watcher can proceed on drafts. If checks are still running after 30 minutes it reports ci-delayed and continues polling without pushing. The delay never authorizes a merge. To change the defaults use these keys globally or in an organization or repository override:
+
+```yaml
+review:
+  timing: after-publication
+  wait_for_ci: true
+  ci_start_grace_seconds: 60
+  ci_alert_seconds: 1800
+```
+
+Set timing to before-publication to require a clean local review before creation. Set wait_for_ci to false to allow corrections while checks run. The two options are independent. Restart an already-running watcher after updating the CLI.
+
+## Follow work before publication
+
+The /pr skill registers work before coding. For a single item run `pr-flow begin --title "Migrate users" --branch migrate/users --author codex`. For a known batch, from the target repository:
+
+```sh
+pr-flow plan --initiative endpoints "Users" "Billing" "Orders"
+pr-flow begin ID --branch migrate/users --author codex
+pr-flow board
+```
+
+Replace ID with the first returned ID. Use the same feature branch for review and creation. Planning and beginning only write local metadata. Neither starts agents, creates a branch or contacts GitHub. Repeat begin for the next ID after the global checkpoint. The batch name also serves as the Linear initiative when configured.
+
+Planned shows work awaiting a branch. Development shows the last reported phase and current review agents. After an hour without updates or live reviewer jobs an item shows as stale. Use `pr-flow begin ID --branch BRANCH` to resume work or `pr-flow drop ID` to forget an abandoned item in its repo. Registration transfers the item to Tracked PRs, including manual recovery with watch. Progress counts published PRs, including closed ones, against the remaining scope. Use a new initiative name for a new series. Existing unregistered sessions need begin to appear.
 
 ## Operate
 

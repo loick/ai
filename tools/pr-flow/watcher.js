@@ -17,6 +17,7 @@ import {
   current,
   alive,
 } from './store.js'
+import { localWork, published } from './work.js'
 import { review } from './review.js'
 import { snapshot, fetchRefs, advance } from './github.js'
 import { correct, stop, finishResponses } from './corrections.js'
@@ -56,6 +57,7 @@ export async function register(ctx, number, opt = {}, prior) {
   return locked(key, async () => {
     const existing = read(jobFile(key))
     if (existing) {
+      await published(existing)
       if (c.watcher.auto_start) start()
       return existing
     }
@@ -114,16 +116,26 @@ export async function register(ctx, number, opt = {}, prior) {
       [s.title, s.description].filter(Boolean).join('\n')
     p.author ??= cached?.author
     p.initiative ??= cached?.initiative
+    const work = localWork(repo, s.branch)
+    if (work) {
+      p.initiative ??= work.initiative
+      p.author ??= work.author
+      p.session = opt.session || work.session || p.session
+      p.position = work.position
+    }
     p.branch = s.branch
     p.parent = opt.stack || list().find((x) => x.repo === repo && x.branch === s.baseBranch)?.key
     p.snapshot = s
+    p.ciWait = { head: s.head, since: Date.now() }
     persist(p)
+    await published(p)
     if (c.watcher.auto_start) start()
     return p
   })
 }
 async function notify(p, c) {
-  if (!['needs-attention', 'ready-for-you'].includes(p.status) || p.notified === p.status) return
+  if (!['needs-attention', 'ready-for-you', 'ci-delayed'].includes(p.status) || p.notified === p.status)
+    return
   p.notified = p.status
   const text = p.key + ' ' + p.status + ' ' + p.url
   save(state + '/inbox/' + hash(p.key) + '.json', { session: p.session, text })
@@ -157,6 +169,19 @@ export async function unaffectedBase(p, s) {
     return false
   }
 }
+export function awaitingCI(p, s, policy, now = Date.now()) {
+  const pending = s.ciRunning || ['PENDING', 'EXPECTED'].includes(s.ci)
+  if (!policy.wait_for_ci || (!pending && s.ci !== 'NONE')) {
+    delete p.ciWait
+    return false
+  }
+  if (p.ciWait?.head !== s.head) p.ciWait = { head: s.head, since: now }
+  const elapsed = now - p.ciWait.since
+  if (!pending && elapsed >= policy.ci_start_grace_seconds * 1000) return false
+  p.status = elapsed >= policy.ci_alert_seconds * 1000 ? 'ci-delayed' : 'waiting-for-ci'
+  return true
+}
+
 export async function processSnapshot(p, s, c, saveNow) {
   if (s.closed) return
   check(!p.branch || p.branch === s.branch, 'Branch renamed. Check ownership before registering again.')
@@ -165,11 +190,8 @@ export async function processSnapshot(p, s, c, saveNow) {
   if (s.conflict || s.behind || (p.parent && p.snapshot?.base !== s.base))
     return stop(p, 'Review rebase or restack before proceeding')
   if (p.disagreement && !p.pending) return stop(p, 'Confirm disagreement manually')
-  const failed = ['FAILURE', 'ERROR'].includes(s.ci)
   const ctx = { ...p, c }
-  const events = s.events
-    .filter((e) => !p.seen.includes(e.id))
-    .sort((a, b) => Number(b.source === 'owner') - Number(a.source === 'owner'))
+  const started = Date.now()
   if (
     p.reviewed === s.head &&
     p.reviewBase !== s.base &&
@@ -204,22 +226,39 @@ export async function processSnapshot(p, s, c, saveNow) {
     p.reviewed = s.head
     p.reviewBase = s.base
     saveNow()
-  }
-  if (p.pending) {
-    if (p.findings.length) {
-      if (
-        s.events.some(
-          (e) => !p.pending.messages.some((m) => m.event.id === e.id) && !p.seen.includes(e.id),
-        )
-      )
-        return stop(p, 'New feedback while verifying')
-      await correct(ctx, p, s, events, failed, saveNow)
+
+    // A long review may have outlived its commit, comments or checks.
+    const latest = await snapshot(p)
+    if (latest.closed || latest.head !== s.head || latest.base !== s.base) {
+      p.status = 'refreshing'
       return
     }
-    await finishResponses(p, s, saveNow)
-    return
+    Object.assign(s, latest)
+    if (s.armed || s.conflict || s.behind || s.branch !== p.branch) {
+      return stop(p, 'PR changed during review. Inspect merge state before proceeding.')
+    }
+    if (p.ciWait?.head !== s.head) p.ciWait = { head: s.head, since: started }
   }
-
+  if (awaitingCI(p, s, c.review)) return
+  const failed = ['FAILURE', 'ERROR'].includes(s.ci)
+  const events = s.events
+    .filter((e) => !p.seen.includes(e.id))
+    .sort((a, b) => Number(b.source === 'owner') - Number(a.source === 'owner'))
+  if (p.pending) {
+    const previous = p.pending
+    if (previous.head !== s.head || previous.base !== s.base)
+      return stop(p, 'Revision changed before response')
+    const newFeedback = events.some((e) => !previous.messages.some((m) => m.event.id === e.id))
+    if (!p.findings.length && !failed && !newFeedback) {
+      await finishResponses(p, s, saveNow)
+      return
+    }
+    if (previous.messages.some((m) => p.seen.includes(m.event.id)))
+      return stop(p, 'Check partially submitted replies before continuing')
+    // Keep outstanding threads in the next consolidated decision, without repeating completed requests.
+    p.requests = p.requests.filter((r) => !previous.requests.includes(r))
+    delete p.pending
+  }
   if (failed && Date.now() - p.retryAt < 120000) {
     p.status = 'waiting'
     return
@@ -289,7 +328,7 @@ export async function tickOne(key, manual = false) {
       stop(p, e.message)
     }
     p.last = Date.now()
-    if (!['needs-attention', 'ready-for-you'].includes(p.status)) {
+    if (!['needs-attention', 'ready-for-you', 'ci-delayed'].includes(p.status)) {
       p.notified = null
       fs.rmSync(state + '/inbox/' + hash(key) + '.json', { force: true })
     }

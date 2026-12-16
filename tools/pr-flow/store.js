@@ -153,6 +153,10 @@ export const defaults = {
   watcher: { auto_start: true, auto_stop: true, discover_untracked_prs: false, interval: 60 },
   concurrency: { max_agents: 5, max_agents_per_pr: 3 },
   review: {
+    timing: 'after-publication',
+    wait_for_ci: true,
+    ci_start_grace_seconds: 60,
+    ci_alert_seconds: 1800,
     max_rounds: 8,
     max_chars: 120000,
     reviewers: {
@@ -217,6 +221,7 @@ export function config(repo) {
   }
   for (const n of [
     c.review.max_rounds,
+    c.review.ci_alert_seconds,
     c.review.max_chars,
     c.concurrency.max_agents,
     c.concurrency.max_agents_per_pr,
@@ -235,6 +240,11 @@ export function config(repo) {
     ['manual', 'create_subissues', 'reuse_parent'].includes(c.linear.strategy),
     'Invalid Linear strategy',
   )
+  check(['before-publication', 'after-publication'].includes(c.review.timing), 'Invalid review.timing')
+  check(
+    Number.isSafeInteger(c.review.ci_start_grace_seconds) && c.review.ci_start_grace_seconds >= 0,
+    'Invalid CI grace period',
+  )
   check(['draft', 'ready', 'auto-merge'].includes(c.lifecycle.mode), 'Invalid lifecycle.mode')
   check(['balanced', 'economy', 'thorough', 'manual'].includes(c.routing.strategy), 'Invalid strategy')
   check(['suggest', 'automatic'].includes(c.out_of_scope.corrective_pr), 'Invalid corrective PR policy')
@@ -242,6 +252,7 @@ export function config(repo) {
   for (const mode of Object.values(c.review.reviewers))
     check(['always', 'adaptive', 'disabled'].includes(mode), 'Invalid reviewer activation')
   for (const flag of [
+    c.review.wait_for_ci,
     c.providers.codex.enabled,
     c.providers.claude.enabled,
     c.providers.mistral.enabled,

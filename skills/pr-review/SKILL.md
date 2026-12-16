@@ -1,6 +1,6 @@
 ---
 name: pr-review
-description: Run independent adaptive reviews on local committed changes before publishing with /pr. Use for a strict preflight or a review plan without posting to GitHub.
+description: Run an explicitly requested local preflight or preview the review plan. Use before /pr publication only when requested or configured with before-publication.
 ---
 
 # Review a revision

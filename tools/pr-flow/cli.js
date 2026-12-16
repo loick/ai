@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs'
+import { planWork, begin, dropWork, workRows, stage } from './work.js'
 import { initialize } from './init.js'
 import { randomUUID } from 'node:crypto'
 import { parseArgs } from 'node:util'
@@ -34,7 +35,7 @@ import { snapshot, fetchRefs } from './github.js'
 import { restack } from './corrections.js'
 import { sync, insights } from './history.js'
 const options = {}
-for (const key of 'repo org since base author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
+for (const key of 'repo org since base branch author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
   ' ',
 ))
   options[key] = { type: 'string' }
@@ -49,10 +50,13 @@ const {
 const help = `pr-flow
   init [--interactive | --non-interactive] [--storage local|disabled|git --directory PRIVATE_CLONE]
   config show|validate [--repo owner/repo] | config set KEY YAML_VALUE
+  plan --initiative NAME TITLE [TITLE ...]
+  begin [ID | --title TITLE] [--branch BRANCH] [--author NAME] [--session ID]
+  drop ID
   review --intent TEXT [--base origin/main] [--author codex|claude|mistral]
          [--plan] [--again] [--continue] [--strategy balanced|economy|thorough] [--provider NAME]
   dismiss ID REASON [--base REF]
-  create --title TEXT [--body TEXT] [--mode draft|ready|auto-merge]
+  create --title TEXT [--body TEXT] [--intent TEXT] [--author NAME] [--mode draft|ready|auto-merge]
          [--initiative NAME] [--ticket ID] [--parent ID] [--base REF] [--stack owner/repo#N]
   watch NUMBER [--intent TEXT] [--session ID] [--mode MODE]
   start | stop | tick | checkpoint | status [--json] | board [--once]
@@ -65,15 +69,21 @@ function rows() {
   const queue = files(state + '/queue')
     .map((f) => read(f))
     .filter((t) => t && alive(t.pid))
+  const tracked = list()
   return {
+    ...workRows(tracked, queue),
     watcher: running(),
     error: read(state + '/watcher-error.json'),
-    prs: list().map((p) => ({
+    prs: tracked.map((p) => ({
+      initiative: p.initiative,
+      position: p.position,
       key: p.key,
       url: p.url,
       title: p.snapshot?.title,
       status: p.status,
-      ci: p.snapshot?.ci,
+      ci: p.snapshot?.ciRunning ? 'PENDING' : p.snapshot?.ci,
+      pendingFindings: p.findings?.length || 0,
+      pendingComments: p.snapshot?.events?.filter((e) => !p.seen.includes(e.id)).length || 0,
       rounds: p.rounds,
       mode: p.mode,
       block: p.block,
@@ -85,15 +95,75 @@ function rows() {
   }
 }
 function display() {
-  const { watcher, error, prs, queue } = rows()
+  const { watcher, error, prs, queue, planned, development, batches } = rows()
   const clean = (s) => String(s).replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
   const lines = [
     'PR Flow  ·  ' +
-      (watcher ? 'watcher ' + watcher : 'offline') +
+      (watcher ? 'watcher ' + watcher : prs.length ? 'watcher offline' : 'watcher idle') +
       '  ·  ' +
       new Date().toLocaleTimeString(),
   ]
   if (error) lines.push('Last watcher error  ' + clean(error.message))
+  const assigned = new Set()
+  function showAgents(agents) {
+    for (const t of agents) {
+      assigned.add(t)
+      lines.push(
+        '    ' +
+          clean(t.name) +
+          ' · ' +
+          clean(t.model || t.provider) +
+          ' · ' +
+          (t.active ? 'running' : 'queued'),
+      )
+    }
+  }
+  for (const batch of batches) {
+    lines.push(
+      clean(batch.repo + ' / ' + batch.initiative) +
+        '  ' +
+        batch.published +
+        '/' +
+        batch.total +
+        ' published',
+    )
+  }
+  lines.push('', 'Planned  ' + planned.length)
+  for (const item of planned) {
+    lines.push(
+      clean(
+        '  ' +
+          item.id +
+          '  ' +
+          item.repo +
+          ' / ' +
+          item.initiative +
+          ' #' +
+          item.position +
+          '  ' +
+          item.title,
+      ),
+    )
+  }
+  lines.push('', 'Development  ' + development.length)
+  for (const item of development) {
+    const age = Math.max(0, Math.floor((Date.now() - item.updated) / 60000))
+    lines.push(
+      clean('  ' + item.id + '  ' + item.key + '  ' + item.title),
+      clean(
+        '    ' +
+          (item.author || 'agent') +
+          ' · ' +
+          (item.stale ? 'stale · last ' : '') +
+          item.status +
+          ' · updated ' +
+          age +
+          'm ago',
+      ),
+    )
+    showAgents(item.agents)
+  }
+  lines.push('', 'Tracked PRs  ' + prs.length)
   for (const p of prs) {
     lines.push(
       '',
@@ -108,10 +178,13 @@ function display() {
       ].join('  '),
       p.url,
     )
+    showAgents(p.agents)
+    if (p.status === 'waiting-for-ci' || p.status === 'ci-delayed')
+      lines.push('  ' + p.pendingFindings + ' findings · ' + p.pendingComments + ' comments waiting')
     if (p.parent) lines.push('  base ' + clean(p.parent))
     if (p.block) lines.push('  ' + clean(p.block))
   }
-  for (const t of queue)
+  for (const t of queue.filter((t) => !assigned.has(t)))
     lines.push(
       clean(t.key) +
         '  ' +
@@ -274,11 +347,17 @@ async function main() {
   if (opt.provider)
     ctx.c.routing.allowed_providers = ctx.c.routing.allowed_providers.filter((p) => p === opt.provider)
   switch (cmd) {
+    case 'plan':
+      return planWork(ctx, opt, arg ? [arg, ...args] : [])
+    case 'begin':
+      return begin(ctx, opt, arg, list)
+    case 'drop':
+      return dropWork(ctx.repo, arg)
     case 'review':
       return localReview(ctx, opt)
     case 'dismiss': {
       const l = await local(ctx, opt)
-      return locked(l.key, () => {
+      return locked(l.key, async () => {
         const prior = check(read(l.file), 'No local review')
         check(
           prior.head === l.head && prior.findings.some((f) => f.id === arg),
@@ -287,6 +366,7 @@ async function main() {
         prior.decisions.push({ id: arg, reason: check(args.join(' '), 'Provide a reason') })
         prior.findings = prior.findings.filter((f) => f.id !== arg)
         save(l.file, prior)
+        await stage(l, prior.findings.length ? 'correcting' : 'ready-to-publish')
         return prior
       })
     }
