@@ -137,23 +137,6 @@ if [ -d "$COMMANDS_SRC" ]; then
 fi
 
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
-# Output Styles
-# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
-
-OUTPUT_STYLES_SRC="$SCRIPT_DIR/output-styles"
-OUTPUT_STYLES_DST="$HOME/.claude/output-styles"
-
-if [ -d "$OUTPUT_STYLES_SRC" ]; then
-  mkdir -p "$OUTPUT_STYLES_DST"
-  for style in "$OUTPUT_STYLES_SRC"/*.md; do
-    [ -e "$style" ] || continue
-    name="$(basename "$style")"
-    ln -Fs "$style" "$OUTPUT_STYLES_DST/$name"
-  done
-  echo "✔ Output styles symlinked"
-fi
-
-# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 # Remote Skills
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
@@ -206,22 +189,26 @@ fi
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
 SETTINGS_FILE="$HOME/.claude/settings.json"
-DEFAULT_OUTPUT_STYLE="Zero Trust Didactic"
 DEFAULT_PERMISSION_MODE="default"
 
 if [ ! -f "$SETTINGS_FILE" ]; then
-  printf '{"permissions":{"allow":["Read"],"defaultMode":"%s"},"outputStyle":"%s"}\n' "$DEFAULT_PERMISSION_MODE" "$DEFAULT_OUTPUT_STYLE" > "$SETTINGS_FILE"
+  printf '{"permissions":{"allow":["Read"],"defaultMode":"%s"}}\n' "$DEFAULT_PERMISSION_MODE" > "$SETTINGS_FILE"
 else
   if command -v jq > /dev/null 2>&1; then
     tmp=$(mktemp)
-    jq --arg style "$DEFAULT_OUTPUT_STYLE" --arg mode "$DEFAULT_PERMISSION_MODE" '
+    jq --arg mode "$DEFAULT_PERMISSION_MODE" '
       (if (.permissions.allow | index("Read")) == null then .permissions.allow += ["Read"] else . end)
       | .permissions.defaultMode = $mode
-      | .outputStyle = $style
+      | if .outputStyle == "Zero Trust Didactic" then del(.outputStyle) else . end
     ' "$SETTINGS_FILE" > "$tmp" && mv "$tmp" "$SETTINGS_FILE"
   else
     echo "⚠ jq not found — skipping settings.json merge (install jq to enable)"
   fi
+fi
+# Remove only the legacy link created by this checkout.
+legacy_style="$HOME/.claude/output-styles/zero-trust-didactic.md"
+if [ "$(readlink "$legacy_style" 2>/dev/null)" = "$SCRIPT_DIR/output-styles/zero-trust-didactic.md" ]; then
+  unlink "$legacy_style"
 fi
 echo "✔ Claude settings configured"
 

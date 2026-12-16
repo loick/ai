@@ -21,7 +21,7 @@ A mindset, not a rulebook. The principles are stable; the numbers and mechanics 
 
 The [PR Flow toolkit](./tools/pr-flow/README.md) includes six skills, a terminal board and an on-demand watcher. Use `/pr` for reviewed publication or to draft the description alone. The watcher requires Node 22+, Git and an authenticated GitHub CLI. Installation alone does not start it.
 
-Portable AI coding-agent config, shared across machines and tools. `install.sh` links `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to the same `AGENTS.md`, and exposes the shared `RTK.md` guide to both clients. Custom skills are linked into `~/.claude/skills` for Claude Code and `~/.agents/skills` for Codex. Remote skills are installed for Claude Code, Codex, and Cursor. Subagents, slash commands, output styles and MCP setup are configured for Claude Code.
+Portable AI coding-agent config, shared across machines and tools. `install.sh` links `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to the same `AGENTS.md`, and exposes the shared `RTK.md` guide to both clients. Custom skills are linked into `~/.claude/skills` for Claude Code and `~/.agents/skills` for Codex. Remote skills are installed for Claude Code, Codex, and Cursor. Subagents, slash commands and MCP setup are configured for Claude Code.
 
 ### Prerequisites
 
@@ -59,29 +59,13 @@ Invoke `$ux-council` in Codex or `/ux-council` in Claude Code. The skill uses La
 
 Use `/pr-feedback <GitHub PR URL>` to watch a PR until it merges and decide on feedback one item at a time: accept, correct and resolve; or reject with a previewed reply and resolve. Equivalent decisions are reused within that PR. Replies carry no model attribution. Progress lives outside the repo under `~/.local/state/ai/pr-feedback/`; a live agent session is required to keep listening.
 
-### Install as a plugin (shareable skills only)
-
-The shareable parts — skills, slash commands, and the output style — are also packaged as a Claude Code plugin, so others can use them without cloning. **In Claude Code** (these are prompt commands, not shell), run:
-
-```text
-/plugin marketplace add loick/ai
-/plugin install ai-config@loick-ai
-/reload-plugins
-```
-
-The skills load namespaced under `ai-config:` (e.g. `/ai-config:comment-audit`, `/ai-config:xp-reviewer`), and the output style becomes selectable. Publicly installable while the repo is public.
-
-It intentionally does **not** carry the global agent instructions, subagent catalog, or MCP setup — a plugin can't ship those; run `install.sh` for the full setup.
-
 ### Layout
 
 - `AGENTS.md`: global agent instructions (`CLAUDE.md` is a symlink)
 - `RTK.md`: rule file `@`-imported by `AGENTS.md`
-- `.claude-plugin/`: plugin + marketplace manifests, so the shareable skills/commands/output-style install via `/plugin`
 - `agents.txt`: subagents to pull from the upstream catalog
 - `skills/`: custom skills; `skills.txt`: remote skills to install
 - `commands/`: global slash commands
-- `output-styles/`: Claude Code output styles
 - `plugins.txt`: Claude Code plugins and their marketplaces
 - `setup-mcp.sh`: MCP server and permission configuration
 

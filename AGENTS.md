@@ -1,3 +1,9 @@
+## Replies
+
+- Lead with the answer. For simple questions, use 1–3 short sentences. Skip preambles, headings, and recaps.
+- Expand only when asked or when a detail changes the decision or next step.
+- Back claims about the codebase with inline `file:line` references. Explicitly flag unverified assumptions.
+
 ## Planning
 
 - Question blind spots and propose alternatives if the feature seems poorly thought out.
