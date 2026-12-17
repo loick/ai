@@ -25,6 +25,7 @@ import {
 import {
   list,
   register,
+  unregister,
   tick,
   serve,
   persist,
@@ -101,7 +102,7 @@ function rows() {
       key: p.key,
       url: p.url,
       title: p.snapshot?.title,
-      status: p.status,
+      status: p.missingSince && !p.block ? 'missing-worktree' : p.status,
       draft: p.snapshot?.draft,
       mergeQueue: p.snapshot?.mergeQueue ?? null,
       reviewedCurrent: Boolean(
@@ -177,9 +178,7 @@ async function control(key) {
       }
       switch (cmd) {
         case 'unwatch':
-          fs.unlinkSync(jobFile(key))
-          fs.rmSync(state + '/requests/' + hash(key), { recursive: true, force: true })
-          fs.rmSync(state + '/inbox/' + hash(key) + '.json', { force: true })
+          unregister(key)
           return 'unregistered'
 
         case 'pause':

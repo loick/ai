@@ -22,15 +22,15 @@ import {
 } from './store.js'
 
 const engineering =
-  'Check intent and edge cases, regressions, missing tests, conventions, domain language, comments, naming, duplication, unnecessary abstractions and coupling. Be demanding even about small actionable improvements. Give a concrete failure or simpler alternative for each claim.'
+  'Trace changed behavior to affected callers in the supplied context. For intentional breaks, flag only unintended fallout. Check feature gates, edge cases, regressions, missing tests, conventions, domain language, comments, naming, duplication, unnecessary abstractions and coupling. Be demanding even about small actionable improvements. Give a concrete failure or simpler alternative for each claim.'
 const specialists = {
   architecture: [
     /domain|application|interface |class |module|service/i,
-    'Check ownership, dependency direction, public contracts and cohesion. Challenge new state machines, duplicated cache logic, listeners and bespoke synchronization. Look for an existing library primitive or repository pattern. Trace concurrent behavior and cleanup. Propose a simpler design only if it preserves stated invariants and identify a regression test. Avoid speculative rewrites.',
+    'Check ownership, dependency direction, public contracts and cohesion. Trace changed contracts across packages to specific incompatible consumers. Challenge new state machines, duplicated cache logic, listeners and bespoke synchronization. Look for an existing library primitive or repository pattern. Trace concurrent behavior and cleanup. Propose a simpler design only if it preserves stated invariants and identify a regression test. Avoid speculative rewrites.',
   ],
   security: [
     /auth|permission|secret|token|payment|session|access.control/i,
-    'Check authorization boundaries, data exposure and input handling.',
+    'Check authorization boundaries, data exposure and input handling. Check for paths bypassing feature flags or internal-only guards.',
   ],
   database: [
     /migration|schema|\.sql|transaction|queryset/i,
@@ -42,7 +42,7 @@ const specialists = {
   ],
   'production-readiness': [
     /deploy|config|flag|queue|metric|retry|timeout/i,
-    'Check observability, rollout, failure handling and reversibility.',
+    'Check observability, rollout, failure handling and reversibility. Check whether changed environment variables, ports or scripts break existing local builds or startup.',
   ],
   frontend: [
     /\.(tsx|jsx|vue|svelte|css)\b/,

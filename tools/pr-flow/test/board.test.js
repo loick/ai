@@ -200,3 +200,10 @@ test('CI, merge queue and recently merged PRs have distinct colors', () => {
   assert.ok(queue.includes('\x1b[1;94mIn merge queue'))
   assert.ok(!queue.includes('Merged ·'))
 })
+
+test('header counts only cards ready for your review, including a zero count', () => {
+  const ready = { ...data.prs[0], status: 'ready-for-you', block: null }
+  const prs = [ready, { ...ready, recovery: true }, { ...ready, block: 'Paused' }, data.prs[0]]
+  assert.match(renderBoard({ ...data, prs }, { live: true }), /4 tracked PRs +\/ +1 ready for review/)
+  assert.match(renderBoard(data), /0 ready for review/)
+})

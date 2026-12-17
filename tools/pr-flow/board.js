@@ -94,6 +94,7 @@ export function renderBoard(
         /^(Human objection dismissed|Review rebase or restack|Confirm disagreement|Base also fails|No actionable CI)/.test(
           p.block,
         )))
+  const ready = prs.filter((p) => p.status === 'ready-for-you' && !p.block && !p.recovery).length
   const retries = prs.filter((p) => p.recovery && !p.block).length
   const decisions = prs.filter(decision).length
   const blocked = prs.filter((p) => p.block).length - decisions
@@ -116,6 +117,7 @@ export function renderBoard(
     row(
       [
         prs.length + ' tracked PRs',
+        ready + ' ready for review',
         development.length + ' in development',
         planned.length + ' not started',
         retries ? retries + ' recovering' : null,
@@ -146,6 +148,7 @@ export function renderBoard(
             ? 3
             : 4
   const labels = {
+    'missing-worktree': 'Worktree missing · checking again',
     'waiting-for-ci': 'Waiting for CI',
     'ci-delayed': 'CI delayed',
     'waiting-for-origin': 'Queued for original agent',
@@ -167,7 +170,7 @@ export function renderBoard(
       ? amber
       : p.block
         ? red
-        : p.recovery || manual
+        : p.recovery || manual || p.status === 'missing-worktree'
           ? amber
           : p.status === 'ready-for-you'
             ? green

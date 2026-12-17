@@ -27,6 +27,12 @@ import { stop, finishResponses } from './corrections.js'
 import { archive, remember, recall, flushHistory } from './history.js'
 import { record, initiative } from './publish.js'
 export const jobFile = (key) => state + '/prs/' + hash(key) + '.json'
+const detached = (key) => state + '/detached/' + hash(key) + '.json'
+export function unregister(key) {
+  fs.rmSync(state + '/requests/' + hash(key), { recursive: true, force: true })
+  fs.rmSync(state + '/inbox/' + hash(key) + '.json', { force: true })
+  fs.unlinkSync(jobFile(key))
+}
 export const list = () =>
   files(state + '/prs')
     .map((f) => read(f))
@@ -67,6 +73,7 @@ export async function register(ctx, number, opt = {}, prior) {
       if (c.watcher.auto_start) start()
       return existing
     }
+    if (opt.discovered && read(detached(key))) return
     const mode = opt.mode || c.lifecycle.mode
     check(['draft', 'ready', 'auto-merge'].includes(mode), 'Invalid mode')
     const trunk =
@@ -141,6 +148,7 @@ export async function register(ctx, number, opt = {}, prior) {
     resetBudget(p)
     progress(p, c, 'Tracking started')
     persist(p)
+    fs.rmSync(detached(key), { force: true })
     await published(p)
     if (c.watcher.auto_start) start()
     return p
@@ -417,6 +425,61 @@ export function upgradeRounds(p) {
   if (!p.paused) p.status = 'queued'
 }
 
+// A missing cwd also produces "spawn gh ENOENT". Check the directory itself
+// before invoking gh. A sleeping client or an absent session ID proves nothing.
+function missingCheckout(p, c) {
+  if (!p.root) return false
+  try {
+    fs.statSync(p.root)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    return handleMissingCheckout(p, c)
+  }
+  if (p.missingSince) {
+    delete p.missingSince
+    p.last = 0
+    persist(p)
+  }
+  return false
+}
+
+function handleMissingCheckout(p, c) {
+  if (!p.missingSince) {
+    if (p.block === 'spawn gh ENOENT') {
+      p.block = null
+      delete p.blockKind
+      p.error = null
+      if (!p.paused) p.status = 'queued'
+    }
+    p.missingSince = Date.now()
+    persist(p)
+    return true
+  }
+  if (Date.now() - p.missingSince < 60000) return true
+  const key = p.key
+  if (
+    p.task?.claimed ||
+    p.pendingPush ||
+    p.replyInProgress ||
+    p.publishing ||
+    p.pending?.messages?.length ||
+    p.requests.length ||
+    files(state + '/requests/' + hash(key)).length
+  ) {
+    const reason = 'Worktree missing. Inspect unfinished work before unwatching.'
+    if (!p.block || p.block === 'spawn gh ENOENT') {
+      stop(p, reason)
+      persist(p)
+    }
+    return true
+  }
+  progress(p, c, 'Tracking stopped · worktree missing for 60 seconds')
+  remember(p, 'unwatched')
+  save(detached(key), { time: Date.now() })
+  unregister(key)
+  return true
+}
+
 export function tickOne(key, manual = false) {
   return withRecovery(key, () => pollPR(key, manual))
 }
@@ -429,6 +492,7 @@ async function pollPR(key, manual) {
     upgradeRounds(p)
     if (!p.budget) resetBudget(p)
     const c = config(p.repo)
+    if (missingCheckout(p, c)) return
     if (
       !manual &&
       (p.paused || p.block || !files(state + '/requests/' + hash(key)).length) &&
@@ -481,6 +545,7 @@ async function pollPR(key, manual) {
       p.snapshot = s
       p.error = null
     } catch (e) {
+      if (e.code === 'ENOENT' && missingCheckout(p, c)) return
       await incident(e, 'watcher ' + (p.status || 'poll'), false, 1, key)
       p.error = e.message
       stop(p, e.message, 'error')

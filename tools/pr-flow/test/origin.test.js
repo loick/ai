@@ -315,3 +315,53 @@ test('expired queued work is skipped at claim time without interrupting an activ
     fs.unlinkSync(jobFile(expired.key))
   }
 })
+
+test('missing checkout stops tracking after a grace period, even after spawn gh ENOENT', async () => {
+  const { tickOne, register } = await import('../watcher.js')
+  const p = { ...make(95), root: home + '/gone', block: 'spawn gh ENOENT' }
+  persist(p)
+  await tickOne(p.key)
+  const pending = list().find(job => job.key === p.key)
+  assert.ok(pending.missingSince)
+  pending.missingSince -= 60000
+  persist(pending)
+  await tickOne(p.key)
+  assert.ok(!fs.existsSync(jobFile(p.key)))
+  assert.equal(await register({ repo: p.repo, c }, 95, { discovered: true }), undefined)
+})
+
+test('missing checkout preserves claimed work, requests and uncertain writes', async () => {
+  const { tickOne } = await import('../watcher.js')
+  for (const fields of [{ task: { claimed: 42 } }, { pendingPush: 'sha' }, { requests: ['fix'] },
+    { pending: { messages: [{}] } }, { publishing: {} }, { replyInProgress: 'id' }]) {
+    const p = { ...make(96), root: home + '/gone', missingSince: Date.now() - 60000, ...fields }
+    persist(p)
+    await tickOne(p.key)
+    const saved = list().find(job => job.key === p.key)
+    assert.equal(saved.blockKind, 'decision')
+    assert.match(saved.block, /Worktree missing/)
+    fs.unlinkSync(jobFile(p.key))
+  }
+})
+
+test('a checkout returning during the grace period stays registered', async () => {
+  const { tickOne } = await import('../watcher.js')
+  const root = home + '/returning'
+  const p = { ...make(97), root, missingSince: Date.now() - 30000 }
+  persist(p)
+  fs.mkdirSync(root)
+  const bin = home + '/stub-bin'
+  fs.mkdirSync(bin)
+  fs.writeFileSync(bin + '/gh', '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  const old = process.env.PATH
+  process.env.PATH = bin + path.delimiter + old
+  try {
+    await tickOne(p.key)
+    const saved = list().find(job => job.key === p.key)
+    assert.equal(saved.missingSince, undefined)
+    assert.equal(saved.blockKind, 'error')
+  } finally {
+    process.env.PATH = old
+    fs.unlinkSync(jobFile(p.key))
+  }
+})

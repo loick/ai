@@ -105,6 +105,8 @@ Cross-session requests are queued on disk. A successful takeover suspends automa
 
 While GitHub reports a merge queue entry, the board shows its position and queue checks separately from PR checks. The watcher continues polling and defers corrections and merge requests until the PR leaves the queue.
 
+When the registered worktree directory disappears, the watcher suspends polling for that PR. After 60 seconds of observed absence it stops tracking locally and skips automatic rediscovery. Explicitly watch from a fresh checkout to register again. Claimed corrections, queued requests, outstanding replies and uncertain writes require inspection first. Closing an agent window alone does not stop tracking.
+
 The detached watcher exits after the last PR closes. Stop prevents automatic restarts until start. In-flight operations finish. Reboot requires start or another registration. Tick explicitly runs work even when background polling is stopped. Checkpoint reads local state and prioritizes existing PRs in your session across repositories before the next batch. Follow the build flag, handle attention items that affect your next change and never interrupt a batch in flight. Any agent bypassing the skill must call checkpoint itself.
 
 Requests, existing work, local reviews and opt-in comparisons are prioritized in that order. Waiting tasks age. Five simultaneous model invocations globally and three per PR by default. Each PR has a single writer. These limits apply to CLI children, independently of interactive development sessions. GitHub reads and session updates do not consume slots.

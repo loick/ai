@@ -22,6 +22,7 @@ export function ordered(prs, session) {
       (p) =>
         p.session === session &&
         p.task &&
+        !p.missingSince &&
         !p.paused &&
         !p.block &&
         ['waiting-for-origin', 'with-origin'].includes(p.status),
