@@ -96,6 +96,7 @@ if(process.argv.some(arg=>arg.includes('mergeQueue(branch:'))){
  log({data:{resolveReviewThread:{thread:{isResolved:true}}}})
 }else if(process.argv.includes('POST')){
  const r=JSON.parse(input)
+ if(fs.existsSync(home+'/before-post')){console.error('unexpected end of JSON input');process.exit(1)}
  fs.appendFileSync(home+'/sent',input+'\\n')
  pr.reviews.nodes.push({body:r.body,author,state:'COMMENTED'})
  pr.reviews.totalCount++
@@ -105,6 +106,7 @@ if(process.argv.some(arg=>arg.includes('mergeQueue(branch:'))){
    pr.reviewThreads.totalCount++
  }
  fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
+ if(fs.existsSync(home+'/lost-response')){console.error('unexpected end of JSON input');process.exit(1)}
  if(fs.existsSync(home+'/disconnect')) process.exit(1)
  log({id:42})
 }else log({data:{viewer:author,repository:{pullRequest:pr}}})
@@ -193,11 +195,76 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   assert.equal(closed.events.length, 0)
   assert.equal(closed.flowFindings.length, 1)
   assert.equal(closed.flowReviews.length, 1)
+  // Independent review with the same diff. The server stores it but the CLI
+  // reports a truncated response. Reconcile from the markers without a retry.
+  fs.unlinkSync(home + '/disconnect')
+  save(home + '/lost-response', '1')
+  save(home + '/pr.json', data)
+  const fresh = {
+    ...p,
+    key: 'acme/demo#3',
+    number: 3,
+    reviewed: null,
+    reviewBase: null,
+    task: undefined,
+    metrics: [],
+    seen: [],
+  }
+  await processSnapshot(fresh, await snapshot(fresh), c, () => {})
+  assert.equal(fresh.publishing, undefined)
+  assert.equal(fresh.status, 'waiting-for-ci')
+  assert.equal(read(home + '/pr.json').reviews.totalCount, 1)
+  assert.equal(
+    fs
+      .readFileSync(home + '/sent', 'utf8')
+      .trim()
+      .split('\n').length,
+    2,
+  )
+  fs.unlinkSync(home + '/lost-response')
+  save(home + '/before-post', '1')
+  save(home + '/pr.json', data)
+  fresh.reviewed = null
+  const persist = () => save(home + '/checkpoint.json', fresh)
+  await assert.rejects(processSnapshot(fresh, await snapshot(fresh), c, persist), /unexpected end/)
+  const restored = read(home + '/checkpoint.json')
+  assert.ok(restored.publishing)
+  assert.ok(restored.reviewDraft.body.comments.length)
+  fs.unlinkSync(home + '/before-post')
+  await assert.rejects(
+    processSnapshot(restored, await snapshot(restored), c, () => {}),
+    /uncertain/,
+  )
+  // Simulate reconcile --approve after confirming no write.
+  delete restored.publishing
+  const changed = structuredClone(restored)
+  save(home + '/pr.json', { ...data, baseRefOid: 'different' })
+  await processSnapshot(changed, await snapshot(changed), c, () => {})
+  assert.equal(changed.reviewDraft, undefined)
+  assert.equal(read(home + '/pr.json').reviews.totalCount, 0)
+  save(home + '/pr.json', data)
+  const runs = restored.metrics.length
+  const expected = restored.reviewDraft.body
+  await processSnapshot(restored, await snapshot(restored), c, () => {})
+  await processSnapshot(restored, await snapshot(restored), c, () => {})
+  assert.equal(restored.reviewDraft, undefined)
+  assert.equal(restored.metrics.length, runs)
+  assert.equal(read(home + '/pr.json').reviews.totalCount, 1)
+  assert.deepEqual(
+    JSON.parse(
+      fs
+        .readFileSync(home + '/sent', 'utf8')
+        .trim()
+        .split('\n')
+        .at(-1),
+    ),
+    expected,
+  )
 })
 
 test('confirmed push closes staged threads before CI or another review, leaving new feedback open', async () => {
   const root = home + '/repo'
-  const author = { login: 'peer' }
+  const author = { login: 'bot', __typename: 'Bot' }
   const thread = (id) => ({
     id,
     isResolved: false,
@@ -478,7 +545,9 @@ test('moving main preserves replies only for disjoint changes', async () => {
         {
           id: 't',
           isResolved: false,
-          comments: group([{ id: 'x', body: 'check', updatedAt: 'now', author: { login: 'peer' } }]),
+          comments: group([
+            { id: 'x', body: 'check', updatedAt: 'now', author: { login: 'bot', __typename: 'Bot' } },
+          ]),
         },
       ]),
       commits: { nodes: [] },
@@ -507,4 +576,60 @@ test('moving main preserves replies only for disjoint changes', async () => {
     assert.equal(read(home + '/pr.json').reviewThreads.nodes[0].isResolved, file === 'notes')
     assert.equal(p.seen.length, file === 'notes' ? 1 : 0)
   }
+})
+
+test('human participation reserves the whole thread even after a bot reply was staged', async () => {
+  const p = {
+    root: home,
+    repo: 'acme/demo',
+    key: 'acme/demo#42',
+    number: 42,
+    branch: 'topic',
+    seen: [],
+    requests: [],
+    reviewed: 'new',
+    reviewBase: 'base',
+    findings: [],
+  }
+  const bot = { login: 'automation', __typename: 'Bot' }
+  const peer = { login: 'reviewer', __typename: 'User' }
+  const comment = (id, author) => ({ id, author, body: 'feedback ' + id, updatedAt: 'now' })
+  const thread = { id: 'mixed', isResolved: false, comments: group([comment('a', bot)]) }
+  const pr = {
+    state: 'OPEN',
+    author: { login: 'me' },
+    headRefOid: 'new',
+    baseRefOid: 'base',
+    headRefName: 'topic',
+    baseRefName: 'main',
+    reviews: group([{ ...comment('approve', peer), state: 'APPROVED', body: '' }]),
+    comments: group([]),
+    reviewThreads: group([thread]),
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+  }
+  save(home + '/pr.json', pr)
+  const first = await snapshot(p)
+  p.pending = {
+    head: 'new',
+    base: 'base',
+    requests: [],
+    messages: [{ event: first.events[0], body: 'staged' }],
+  }
+  thread.comments = group([comment('a', bot), comment('b', peer)])
+  pr.reviewThreads = group([
+    thread,
+    { id: 'bot', isResolved: false, comments: group([comment('c', bot)]) },
+  ])
+  save(home + '/pr.json', pr)
+  const current = await snapshot(p)
+  assert.deepEqual(current.approvals, ['reviewer'])
+  assert.deepEqual(current.manualThreads, ['mixed'])
+  assert.equal(current.reviewContext.length, 1)
+  await processSnapshot(p, current, config(), () => {})
+  assert.deepEqual(read(home + '/pr.json').reviewThreads.nodes[0], thread)
+  await processSnapshot(p, current, config(), () => {})
+  assert.deepEqual(
+    p.task.events.map((e) => e.thread),
+    ['bot'],
+  )
 })

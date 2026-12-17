@@ -1,4 +1,6 @@
-import { publishReview, reviewPolicy, revisionId } from './review-publication.js'
+import { incident } from './diagnostics.js'
+import { gh, withRecovery } from './recovery.js'
+import { sendDraft, publishReview, reviewPolicy, revisionId } from './review-publication.js'
 import { progress, originSession, summarize } from './progress.js'
 import fs from 'node:fs'
 import { spawn } from 'node:child_process'
@@ -13,14 +15,13 @@ import {
   claim,
   locked,
   git,
-  gh,
   config,
   current,
   alive,
 } from './store.js'
 import { localWork, published } from './work.js'
 import { review } from './review.js'
-import { snapshot, fetchRefs, advance } from './github.js'
+import { snapshot, fetchRefs, advance, manualFeedback, humanReview } from './github.js'
 import { enqueue, ordered } from './origin.js'
 import { stop, finishResponses } from './corrections.js'
 import { archive, remember, recall, flushHistory } from './history.js'
@@ -186,7 +187,7 @@ export function awaitingCI(p, s, policy, now = Date.now()) {
 
 function unseen(p, s) {
   return s.events
-    .filter((e) => !p.seen.includes(e.id))
+    .filter((e) => !manualFeedback(s, e) && !p.seen.includes(e.id))
     .sort((a, b) => Number(b.source === 'owner') - Number(a.source === 'owner'))
 }
 
@@ -218,7 +219,17 @@ export async function processSnapshot(p, s, c, saveNow) {
         p.publishing.ids.every((id) => s.flowFindings.includes(id)),
       'Review publication uncertain. Check GitHub before reconcile --approve.',
     )
+    delete p.reviewDraft
     delete p.publishing
+  }
+  if (p.reviewDraft) {
+    if (c.review.publish) {
+      const after = await sendDraft(p, c, saveNow)
+      if (after) Object.assign(s, after)
+      p.status = 'refreshing'
+      return
+    }
+    delete p.reviewDraft
   }
   if (c.review.publish && s.flowReviews?.includes(revisionId(s))) {
     p.reviewed = s.head
@@ -286,6 +297,8 @@ export async function processSnapshot(p, s, c, saveNow) {
   }
   if (p.reviewed !== s.head || p.reviewBase !== s.base) {
     delete p.task
+    const { round, levels } = reviewPolicy(p, s, c)
+    p.reviewRound = round
     p.status = 'reviewing'
     saveNow()
     await fetchRefs(p, s)
@@ -303,7 +316,6 @@ export async function processSnapshot(p, s, c, saveNow) {
       '--no-ext-diff',
       (incremental ? p.reviewed : s.base) + '...' + s.head,
     )
-    const { round, levels } = reviewPolicy(p, s, c)
     ctx.reviewRound = round
     ctx.reviewLevels = levels
     ctx.onReviewStart = (count) =>
@@ -329,6 +341,7 @@ export async function processSnapshot(p, s, c, saveNow) {
           p.publishing.ids.every((id) => latest.flowFindings.includes(id)),
         'Review publication uncertain. Check GitHub before resuming.',
       )
+      delete p.reviewDraft
       delete p.publishing
     }
     if (!c.review.publish) p.privateReviewRounds = round
@@ -378,7 +391,7 @@ export async function processSnapshot(p, s, c, saveNow) {
     return
   }
   delete p.task
-  if (s.threads || s.changes) {
+  if (humanReview(p, s).pending || s.threads || s.changes) {
     p.status = 'waiting-for-reviewer'
     return
   }
@@ -401,7 +414,10 @@ export function upgradeRounds(p) {
   if (!p.paused) p.status = 'queued'
 }
 
-export async function tickOne(key, manual = false) {
+export function tickOne(key, manual = false) {
+  return withRecovery(key, () => pollPR(key, manual))
+}
+async function pollPR(key, manual) {
   const release = claim(key)
   if (!release) return key
   try {
@@ -444,6 +460,8 @@ export async function tickOne(key, manual = false) {
           saveNow()
           fs.unlinkSync(file)
         }
+        // Drop unclaimed tasks from versions that handed human comments to AI.
+        if (!p.task?.claimed && p.task?.events.some((e) => manualFeedback(s, e))) delete p.task
         if (p.task?.claimed && !s.mergeQueue) {
           if (p.pendingPush) stop(p, 'Uncertain push. Inspect remote before reconcile')
           else p.status = 'with-origin'
@@ -452,6 +470,7 @@ export async function tickOne(key, manual = false) {
       p.snapshot = s
       p.error = null
     } catch (e) {
+      await incident(e, 'watcher ' + (p.status || 'poll'), false, 1, key)
       p.error = e.message
       stop(p, e.message, 'error')
     }
@@ -537,7 +556,10 @@ export async function serve() {
   let lastSync = 0
   let flushing
   const pending = new Map()
-  const report = (e) => save(state + '/watcher-error.json', { time: Date.now(), message: e.message })
+  const report = async (e) => {
+    await incident(e, 'daemon')
+    save(state + '/watcher-error.json', { time: Date.now(), message: e.message })
+  }
   try {
     while (!read(stopped)) {
       try {
@@ -567,7 +589,7 @@ export async function serve() {
           }
         }
       } catch (e) {
-        report(e)
+        await report(e)
       }
       await sleep(2000)
     }

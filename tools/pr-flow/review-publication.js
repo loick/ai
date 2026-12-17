@@ -1,3 +1,4 @@
+import { verifiedWrite } from './recovery.js'
 import { dependencies, splitDiff } from './review-context.js'
 import { fileURLToPath } from 'node:url'
 import { check, hash, run, git } from './store.js'
@@ -222,20 +223,6 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
       findings.push(...verified(candidates, result.output, lines, removed))
     }
   }
-  const latest = await snapshot(p)
-  if (
-    latest.closed ||
-    revisionId(latest) !== revision ||
-    latest.conflict ||
-    latest.behind ||
-    latest.armed ||
-    latest.mergeQueue ||
-    latest.branch !== s.branch
-  )
-    return null
-  if (latest.flowReviews.includes(revision)) return latest
-  if (JSON.stringify(latest.reviewContext) !== JSON.stringify(s.reviewContext)) return null
-  if (latest.flowReviews.length !== s.flowReviews.length) return null
   const { round, levels } = reviewPolicy(p, s, c)
   const body = payload(
     s,
@@ -254,13 +241,92 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
       .map((f) => f.id)
     metric.exclusiveIds = metric.publishedIds.filter((id) => exclusive.has(id))
   }
-  p.publishing = { revision, ids: findings.map((f) => f.id) }
+  p.reviewDraft = {
+    revision,
+    ids: findings.map((f) => f.id),
+    body,
+    round,
+    context: publicationContext(s, c),
+  }
   saveNow()
-  await run(
-    'gh',
-    ['api', '--method', 'POST', 'repos/' + p.repo + '/pulls/' + p.number + '/reviews', '--input', '-'],
-    { cwd: p.root, input: JSON.stringify(body) },
+  return sendDraft(p, c, saveNow)
+}
+
+// CI progress alone does not invalidate a verified review.
+function publicationContext(s, c) {
+  return hash(
+    JSON.stringify([
+      s.nodeId,
+      s.head,
+      s.base,
+      s.branch,
+      s.baseBranch,
+      s.title,
+      s.description,
+      s.reviewContext,
+      s.events,
+      s.flowReviews,
+      s.flowFindings,
+      reviewPolicy({}, s, c),
+    ]),
   )
-  progress(p, c, 'Review posted · round ' + round + ' · ' + findings.length + ' new threads')
+}
+
+export async function sendDraft(p, c, saveNow) {
+  const { revision, ids, body, round, context } = p.reviewDraft
+  const latest = await snapshot(p)
+  if (latest.closed) return null
+  if (latest.flowReviews.includes(revision)) {
+    check(
+      ids.every((id) => latest.flowFindings.includes(id)),
+      'Incomplete review on GitHub. Inspect before resuming.',
+    )
+    delete p.reviewDraft
+    return latest
+  }
+  check(
+    !latest.pendingReview && !ids.some((id) => latest.flowFindings.includes(id)),
+    'Possible partial publication. Inspect GitHub before resuming.',
+  )
+  if (
+    !c.review.publish ||
+    latest.conflict ||
+    latest.behind ||
+    latest.armed ||
+    latest.mergeQueue ||
+    latest.head !== body.commit_id ||
+    revisionId(latest) !== revision ||
+    publicationContext(latest, c) !== context
+  ) {
+    delete p.reviewDraft
+    return null
+  }
+  p.publishing = { revision, ids }
+  saveNow()
+  await verifiedWrite(
+    p,
+    'publish review',
+    () =>
+      run(
+        'gh',
+        [
+          'api',
+          '--method',
+          'POST',
+          'repos/' + p.repo + '/pulls/' + p.number + '/reviews',
+          '--input',
+          '-',
+        ],
+        { cwd: p.root, input: JSON.stringify(body) },
+      ),
+    async () => {
+      const after = await snapshot(p)
+      return (
+        after.flowReviews?.includes(revision) &&
+        p.publishing.ids.every((id) => after.flowFindings.includes(id))
+      )
+    },
+  )
+  progress(p, c, 'Review posted · round ' + round + ' · ' + ids.length + ' new threads')
   return snapshot(p)
 }

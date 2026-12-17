@@ -1,4 +1,5 @@
-import { files, check, gh, git, hash, state, read, save, locked } from './store.js'
+import { gh, verifiedWrite } from './recovery.js'
+import { files, check, git, hash, state, read, save, locked } from './store.js'
 import { localWork, trackStage } from './work.js'
 import { review, preview } from './review.js'
 export const record = (repo, branch) => state + '/local/' + hash(repo + ':' + branch) + '.json'
@@ -221,19 +222,45 @@ export async function publish(ctx, opt, register) {
       check((await git(l.root, 'rev-parse', 'HEAD')) === l.head, 'Branch changed')
       await git(l.root, 'push', 'origin', l.head + ':refs/heads/' + l.branch)
       const body = [check(opt.body || title, 'Provide --body'), issue?.url].filter(Boolean).join('\n\n')
-      const url = await gh(
-        l.root,
-        'pr',
-        'create',
-        '--draft',
-        '--base',
-        base,
-        '--head',
-        l.branch,
-        '--title',
-        title,
-        '--body',
-        body,
+      const url = await verifiedWrite(
+        l,
+        'create PR',
+        () =>
+          gh(
+            l.root,
+            'pr',
+            'create',
+            '--draft',
+            '--base',
+            base,
+            '--head',
+            l.branch,
+            '--title',
+            title,
+            '--body',
+            body,
+          ),
+        async () => {
+          const matches = JSON.parse(
+            await gh(
+              l.root,
+              'pr',
+              'list',
+              '--head',
+              l.branch,
+              '--base',
+              base,
+              '--json',
+              'headRefOid,isCrossRepository,url',
+            ),
+          )
+          if (
+            matches.length === 1 &&
+            matches[0].headRefOid === l.head &&
+            matches[0].isCrossRepository === false
+          )
+            return matches[0].url
+        },
       )
       const number = Number(check(url.match(/\/(\d+)$/), 'Unexpected GitHub URL')[1])
       return register(

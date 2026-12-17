@@ -1,6 +1,8 @@
+import { incident } from './diagnostics.js'
+import { gh } from './recovery.js'
 import fs from 'node:fs'
 import path from 'node:path'
-import { state, configDir, files, config, save, read, locked, hash, check, git, gh } from './store.js'
+import { state, configDir, files, config, save, read, locked, hash, check, git } from './store.js'
 import { readMemory, writeMemory, migrateMemory } from './memory.js'
 
 export function recall(key) {
@@ -54,11 +56,18 @@ export function remember(p, closed) {
 export async function flushHistory() {
   const h = config().history
   if (!h.enabled || h.storage !== 'git' || !h.directory) return
-  if (!files(state + '/pending-memory').length && !files(state + '/export').length) return
+  if (
+    !files(state + '/pending-diagnostics').length &&
+    !files(state + '/pending-memory').length &&
+    !files(state + '/export').length
+  )
+    return
   try {
     await locked('sync', () => sync(false))
   } catch (error) {
     if (error.message !== 'Busy: sync') {
+      if (read(state + '/history-error.json')?.message !== error.message)
+        await incident(error, 'history sync')
       save(state + '/history-error.json', { time: Date.now(), message: error.message })
       console.error('History sync deferred. Run pr-flow sync to retry.')
     }
@@ -161,6 +170,8 @@ export async function sync(includeConfig, migrate = false) {
     const settings = config(read(f).repo).history
     return settings.enabled && settings.storage === 'git'
   }
+  const diagnostics =
+    c.history.enabled && c.history.storage === 'git' ? files(state + '/pending-diagnostics') : []
   const entries = files(state + '/export').filter(eligible)
   const memories = files(state + '/pending-memory')
     .filter(eligible)
@@ -171,6 +182,7 @@ export async function sync(includeConfig, migrate = false) {
   }
   const migrated = migrate ? migrateMemory(dir) : 0
   for (const [, entry] of memories) writeMemory(dir, entry)
+  for (const file of diagnostics) save(dir + '/diagnostics/' + path.basename(file), read(file))
   for (const file of entries) save(dir + '/history/' + path.basename(file), read(file))
   if (includeConfig) {
     for (const f of fs.readdirSync(configDir, { recursive: true })) {
@@ -192,12 +204,13 @@ export async function sync(includeConfig, migrate = false) {
       '--',
       ...(memories.length || migrated ? ['memory'] : []),
       ...(entries.length ? ['history'] : []),
+      ...(diagnostics.length ? ['diagnostics'] : []),
       ...(includeConfig ? ['config'] : []),
     )
     await git(dir, 'commit', '-m', 'Update PR review history')
   }
   await git(dir, 'push', 'origin', 'HEAD')
-  for (const f of entries) fs.unlinkSync(f)
+  for (const f of [...entries, ...diagnostics]) fs.unlinkSync(f)
   for (const [file, entry] of memories) {
     if (JSON.stringify(read(file)) === JSON.stringify(entry)) fs.unlinkSync(file)
   }

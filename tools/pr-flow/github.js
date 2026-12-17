@@ -1,4 +1,5 @@
-import { gh, git, check, files, state, hash } from './store.js'
+import { gh, verifiedWrite } from './recovery.js'
+import { git, check, files, state, hash } from './store.js'
 const comments = 'id body updatedAt author { login __typename }'
 const query = `query($owner:String!,$repo:String!,$number:Int!){
  viewer{login}
@@ -14,7 +15,7 @@ const query = `query($owner:String!,$repo:String!,$number:Int!){
  }}}
 `
 export const marker = '🤖 PR Flow · '
-export async function snapshot(p) {
+export async function snapshot(p, verify) {
   const [owner, repo] = p.repo.split('/')
   const data = JSON.parse(
     await gh(
@@ -33,25 +34,40 @@ export async function snapshot(p) {
   ).data
   const pr = check(data?.repository?.pullRequest, 'PR unavailable')
   check(['OPEN', 'CLOSED', 'MERGED'].includes(pr.state), 'Unexpected GitHub state')
-  if (pr.state !== 'OPEN') return { closed: pr.state, closedAt: pr.closedAt, createdAt: pr.createdAt }
+  if (pr.state !== 'OPEN')
+    return verify ? false : { closed: pr.state, closedAt: pr.closedAt, createdAt: pr.createdAt }
   check(
     pr.author?.login === data.viewer.login && !pr.isCrossRepository,
     'Only your same-repository PRs are supported',
   )
+  if (verify) return verify(pr, data.viewer.login)
   const events = []
   const flowReviews = [],
     flowFindings = [],
     reviewContext = []
   const mine = (c) => c.author?.login === data.viewer.login
+  const human = (c) => !mine(c) && c.author?.__typename !== 'Bot'
+  const approvals = new Set(),
+    requested = new Set()
   for (const review of pr.reviews.nodes) {
+    if (human(review) && review.state === 'APPROVED') {
+      approvals.add(review.author?.login || 'unknown')
+      requested.delete(review.author?.login || 'unknown')
+    }
+    if (human(review) && review.state === 'CHANGES_REQUESTED') {
+      approvals.delete(review.author?.login || 'unknown')
+      requested.add(review.author?.login || 'unknown')
+    }
     const id = review.body.match(/<!-- pr-flow-review:([a-f0-9]{64}) -->/)?.[1]
-    if (id && mine(review) && review.body.startsWith(marker)) flowReviews.push(id)
+    if (id && mine(review) && review.state !== 'PENDING' && review.body.startsWith(marker))
+      flowReviews.push(id)
   }
   for (const thread of pr.reviewThreads.nodes) {
     const root = thread.comments.nodes[0]
     if (!root) continue
     const id = root.body.match(/<!-- pr-flow-finding:([a-f0-9]{16}) -->/)?.[1]
     if (id && mine(root) && root.body.startsWith(marker)) flowFindings.push(id)
+    if (thread.comments.nodes.some(human)) continue
     reviewContext.push({
       file: thread.path,
       line: thread.line,
@@ -96,6 +112,7 @@ export async function snapshot(p) {
   check(pr.reviewThreads.nodes.length === pr.reviewThreads.totalCount, 'Too many threads')
   const open = pr.reviewThreads.nodes.filter((t) => !t.isResolved)
   for (const t of open) add(t.comments, t)
+  const manualThreads = [...new Set(open.filter((t) => t.comments.nodes.some(human)).map((t) => t.id))]
   const rollup = pr.commits.nodes[0]?.commit.statusCheckRollup
   const states = [
     ...(rollup?.contexts?.checkRunCountsByState || []),
@@ -108,6 +125,10 @@ export async function snapshot(p) {
   )
   return {
     nodeId: pr.id,
+    pendingReview: pr.reviews.nodes.some((r) => mine(r) && r.state === 'PENDING'),
+    manualThreads,
+    approvals: [...approvals],
+    requested: pr.reviewDecision === 'CHANGES_REQUESTED' ? [...requested] : [],
     flowReviews,
     flowFindings,
     reviewContext,
@@ -132,6 +153,32 @@ export async function snapshot(p) {
     events,
   }
 }
+export function manualFeedback(s, event) {
+  return (
+    event.source === 'human' ||
+    Boolean(
+      event.thread &&
+      (s?.manualThreads?.includes(event.thread) ||
+        s?.events?.some((e) => e.thread === event.thread && e.source === 'human')),
+    )
+  )
+}
+export function humanReview(p, s = p.snapshot) {
+  const items = (s?.events || []).filter(
+    (e) => e.source === 'human' && (e.thread || !p.seen?.includes(e.id)),
+  )
+  const standalone = items.filter((e) => !e.thread).map((e) => e.id)
+  const threads =
+    s?.manualThreads?.length ?? new Set(items.filter((e) => e.thread).map((e) => e.thread)).size
+  return {
+    authors: [...new Set([...items.map((e) => e.author || 'unknown'), ...(s?.requested || [])])],
+    standalone,
+    threads,
+    changes: Boolean(s?.requested?.length),
+    approvals: s?.approvals || [],
+    pending: Boolean(threads || standalone.length || s?.requested?.length),
+  }
+}
 export const fingerprint = (s) =>
   hash(
     JSON.stringify([
@@ -142,6 +189,7 @@ export const fingerprint = (s) =>
       s.branch,
       s.baseBranch,
       s.events,
+      ...(s.manualThreads?.length ? [s.manualThreads] : []),
       s.threads,
       s.ci,
       s.ciRunning,
@@ -164,35 +212,61 @@ export function needsReply(event) {
   return event.source !== 'bot' || Boolean(event.thread)
 }
 export async function reply(p, event, body) {
+  check(!manualFeedback(p.snapshot, event), 'Human review requires manual handling')
   check(needsReply(event), 'Standalone bot reports are internal only')
-  const message = marker + body
+  const token = '<!-- pr-flow-response:' + hash(JSON.stringify([event.id, body])).slice(0, 24) + ' -->'
+  const message = marker + body + '\n\n' + token
+  const confirm = () =>
+    snapshot(p, (pr, login) => {
+      const comments = event.thread
+        ? pr.reviewThreads.nodes.find((t) => t.id === event.thread)?.comments
+        : pr.comments
+      return comments?.nodes.some((c) => c.author?.login === login && c.body?.endsWith(token))
+    })
   if (!event.thread) {
-    await gh(p.root, 'pr', 'comment', String(p.number), '--body', message)
+    await verifiedWrite(
+      p,
+      'comment',
+      () => gh(p.root, 'pr', 'comment', String(p.number), '--body', message),
+      confirm,
+    )
     return
   }
   const mutation =
     'mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}'
-  await gh(
-    p.root,
-    'api',
-    'graphql',
-    '-f',
-    'query=' + mutation,
-    '-f',
-    'id=' + event.thread,
-    '-f',
-    'body=' + message,
+  await verifiedWrite(
+    p,
+    'thread reply',
+    () =>
+      gh(
+        p.root,
+        'api',
+        'graphql',
+        '-f',
+        'query=' + mutation,
+        '-f',
+        'id=' + event.thread,
+        '-f',
+        'body=' + message,
+      ),
+    confirm,
   )
 }
 export async function resolve(p, id) {
-  await gh(
-    p.root,
-    'api',
-    'graphql',
-    '-f',
-    'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}',
-    '-f',
-    'id=' + id,
+  await verifiedWrite(
+    p,
+    'resolve thread',
+    () =>
+      gh(
+        p.root,
+        'api',
+        'graphql',
+        '-f',
+        'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}',
+        '-f',
+        'id=' + id,
+      ),
+    () => snapshot(p, (pr) => pr.reviewThreads.nodes.some((t) => t.id === id && t.isResolved)),
   )
 }
 export async function ciEvidence(p, s) {
@@ -257,6 +331,7 @@ export async function fetchRefs(p, s) {
 export function ready(p, s) {
   if (p.key && files(state + '/requests/' + hash(p.key)).length) return false
   if (
+    humanReview(p, s).pending ||
     s.ciRunning ||
     p.task ||
     p.block ||
@@ -279,7 +354,15 @@ export async function advance(p, s) {
   if (p.mode === 'draft') return 'ready-for-you'
   if (s.draft) {
     await fresh(p, s)
-    await gh(p.root, 'pr', 'ready', String(p.number))
+    await verifiedWrite(
+      p,
+      'ready',
+      () => gh(p.root, 'pr', 'ready', String(p.number)),
+      async () => {
+        const after = await snapshot(p)
+        return after.head === s.head && after.draft === false
+      },
+    )
     return 'waiting'
   }
   if (p.mode === 'ready') return 'ready-for-you'
@@ -316,18 +399,28 @@ export async function advance(p, s) {
   )
   if (repository.mergeQueue) {
     check(current.nodeId && current.nodeId === s.nodeId, 'PR identity changed')
-    const result = JSON.parse(
-      await gh(
-        p.root,
-        'api',
-        'graphql',
-        '-f',
-        'query=mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{position state enqueuedAt}}}',
-        '-f',
-        'id=' + current.nodeId,
-        '-f',
-        'head=' + current.head,
-      ),
+    const result = await verifiedWrite(
+      p,
+      'enqueue',
+      async () =>
+        JSON.parse(
+          await gh(
+            p.root,
+            'api',
+            'graphql',
+            '-f',
+            'query=mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{position state enqueuedAt}}}',
+            '-f',
+            'id=' + current.nodeId,
+            '-f',
+            'head=' + current.head,
+          ),
+        ),
+      async () => {
+        const after = await snapshot(p)
+        if (after.head === s.head && after.mergeQueue)
+          return { data: { enqueuePullRequest: { mergeQueueEntry: after.mergeQueue } } }
+      },
     )
     check(
       !result.errors && result.data?.enqueuePullRequest?.mergeQueueEntry,
@@ -336,6 +429,11 @@ export async function advance(p, s) {
     s.mergeQueue = result.data.enqueuePullRequest.mergeQueueEntry
     return 'in-merge-queue'
   }
-  await gh(p.root, 'pr', 'merge', String(p.number), '--squash', '--match-head-commit', s.head)
+  await verifiedWrite(
+    p,
+    'merge',
+    () => gh(p.root, 'pr', 'merge', String(p.number), '--squash', '--match-head-commit', s.head),
+    async () => (await snapshot(p)).closed === 'MERGED',
+  )
   return 'merge-requested'
 }

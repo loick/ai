@@ -94,6 +94,7 @@ export function renderBoard(
         /^(Human objection dismissed|Review rebase or restack|Confirm disagreement|Base also fails|No actionable CI)/.test(
           p.block,
         )))
+  const retries = prs.filter((p) => p.recovery && !p.block).length
   const decisions = prs.filter(decision).length
   const blocked = prs.filter((p) => p.block).length - decisions
   card(blue, (row) => {
@@ -117,12 +118,13 @@ export function renderBoard(
         prs.length + ' tracked PRs',
         development.length + ' in development',
         planned.length + ' not started',
+        retries ? retries + ' recovering' : null,
         decisions ? decisions + ' decisions' : null,
         blocked ? blocked + ' errors' : null,
       ]
         .filter(Boolean)
         .join('   /   '),
-      blocked ? red : decisions ? amber : '1',
+      blocked ? red : decisions || retries ? amber : '1',
     )
     if (!watcher && prs.length) row('Start watching · pr-flow start', amber)
     if (!live) row('Live view · pr-flow board')
@@ -158,15 +160,20 @@ export function renderBoard(
   }
   for (const p of [...prs].sort((a, b) => priority(a) - priority(b))) {
     const waiting = decision(p)
+    const manual = p.status === 'waiting-for-reviewer' && p.humanReview?.pending
     const accent = waiting
       ? amber
       : p.block
         ? red
-        : p.status === 'ready-for-you'
-          ? green
-          : ['waiting-for-ci', 'ci-delayed', 'waiting-for-reviewer', 'in-merge-queue'].includes(p.status)
-            ? '1;95'
-            : blue
+        : p.recovery || manual
+          ? amber
+          : p.status === 'ready-for-you'
+            ? green
+            : ['waiting-for-ci', 'ci-delayed', 'waiting-for-reviewer', 'in-merge-queue'].includes(
+                  p.status,
+                )
+              ? '1;95'
+              : blue
     const link = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(p.url) ? p.url : null
     card(accent, (row) => {
       row(
@@ -175,7 +182,11 @@ export function renderBoard(
             ? 'DECISION NEEDED'
             : p.block
               ? '! BLOCKED'
-              : labels[p.status] || p.status.replaceAll('-', ' '),
+              : p.recovery
+                ? 'RECOVERING'
+                : manual
+                  ? 'Your turn'
+                  : labels[p.status] || p.status.replaceAll('-', ' '),
           p.key,
           p.draft ? 'Draft' : null,
           p.mergeQueue
@@ -188,8 +199,35 @@ export function renderBoard(
           .join('  ·  '),
         accent,
       )
+      if (p.recovery && !p.block)
+        row(
+          p.recovery.operation +
+            ' · ' +
+            (p.recovery.attempt
+              ? 'Attempt ' + p.recovery.attempt + '/3'
+              : 'Checking GitHub before continuing'),
+          amber,
+        )
       row(p.title, '1')
       row(p.url, '4;96', link)
+      const human = p.humanReview
+      if (human?.pending) {
+        row(
+          'Human review · ' +
+            human.authors.map((a) => '@' + a).join(', ') +
+            ' · ' +
+            human.threads +
+            ' open threads · ' +
+            human.standalone.length +
+            ' comments' +
+            (human.changes ? ' · Changes requested' : '') +
+            ' · Manual only',
+          amber,
+        )
+        if (human.standalone.length) row('Mark comments read · pr-flow ack-human ' + p.key, amber)
+      }
+      if (human?.approvals.length)
+        row('Human approval · ' + human.approvals.map((a) => '@' + a).join(', '), green)
       if (p.mergeQueue) {
         const state =
           p.mergeQueue.state === 'AWAITING_CHECKS'
@@ -230,11 +268,9 @@ export function renderBoard(
       }
       row(
         (p.mergeQueue ? 'PR checks ' : 'CI ') +
-          (p.ci || 'unknown') +
-          '   /   Review ' +
-          (p.reviewedCurrent ? 'current' : p.status === 'reviewing' ? 'running' : 'unconfirmed') +
-          '   /   Corrections ' +
-          p.rounds,
+          (p.ci === 'NONE' ? 'AWAITING STATUS' : p.ci || 'unknown') +
+          '   /   Review round ' +
+          (p.reviewRound || 0),
         ['FAILURE', 'ERROR'].includes(p.ci) ? amber : undefined,
       )
       const pending = [

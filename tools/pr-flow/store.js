@@ -129,7 +129,6 @@ export function run(
   })
 }
 export const git = (cwd, ...args) => run('git', args, { cwd })
-export const gh = (cwd, ...args) => run('gh', args, { cwd })
 export function yaml(file) {
   return fs.existsSync(file) ? parse(fs.readFileSync(file, 'utf8'), { maxAliasCount: 50 }) : {}
 }

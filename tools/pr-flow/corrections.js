@@ -1,9 +1,10 @@
+import { incident } from './diagnostics.js'
 import { progress, summarize } from './progress.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { state, check, git, read, save, locked } from './store.js'
-import { snapshot, reply, resolve, needsReply } from './github.js'
+import { snapshot, reply, resolve, needsReply, manualFeedback } from './github.js'
 import { initiative } from './publish.js'
 
 export async function worktree(p, s, fn) {
@@ -17,6 +18,7 @@ export async function worktree(p, s, fn) {
       await git(p.root, 'worktree', 'remove', '--force', dir)
     } catch (error) {
       // The operation may already have pushed. Cleanup must not change its result.
+      await incident(error, 'worktree cleanup', false, 1, p.key)
       p.cleanupWarning = 'Inspect temporary worktree ' + dir + ' · ' + error.message
       console.error(p.cleanupWarning)
     }
@@ -96,6 +98,7 @@ export async function finishResponses(p, s, checkpoint, c, threadsOnly = false) 
   const threads = new Set()
   const published = []
   for (const { event, body } of messages) {
+    if (manualFeedback(before, event)) continue
     // A reviewer may have resolved the thread independently after the push.
     if (event.thread && !before.events.some((e) => e.thread === event.thread)) continue
     if (event.thread) threads.add(event.thread)
@@ -122,7 +125,7 @@ export async function finishResponses(p, s, checkpoint, c, threadsOnly = false) 
   if (!current) return
   for (const thread of threads) {
     const open = current.events.filter((e) => e.thread === thread)
-    if (open.length && open.every((e) => p.seen.includes(e.id))) {
+    if (open.length && open.every((e) => !manualFeedback(current, e) && p.seen.includes(e.id))) {
       await resolve(p, thread)
       if (c)
         progress(

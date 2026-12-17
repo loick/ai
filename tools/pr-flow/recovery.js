@@ -1,0 +1,121 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { setTimeout as sleep } from 'node:timers/promises'
+import fs from 'node:fs'
+import { state, save, hash, run, read, alive } from './store.js'
+import { incident } from './diagnostics.js'
+
+const context = new AsyncLocalStorage()
+export const withRecovery = (key, fn) => context.run(key, fn)
+export const recoveryFile = (key) => state + '/recovering/' + hash(key) + '.json'
+export function recovering(key) {
+  const item = read(recoveryFile(key))
+  return item && alive(item.pid) && Date.now() < item.until ? item : null
+}
+
+function show(operation, attempt) {
+  const key = context.getStore()
+  if (!key) return () => {}
+  const file = recoveryFile(key)
+  try {
+    save(file, { operation, attempt, pid: process.pid, until: Date.now() + 120000 })
+  } catch {
+    return () => {}
+  }
+  return () => {
+    try {
+      fs.rmSync(file, { force: true })
+    } catch {}
+  }
+}
+
+export function failureKind(error) {
+  const text = error.message || ''
+  if (/HTTP (401|403|404|422)|rate limit|bad credentials|permission denied/i.test(text))
+    return 'request-rejected'
+  if (/unexpected end of JSON|unterminated string|unexpected EOF/i.test(text))
+    return 'incomplete-response'
+  if (
+    /HTTP (408|50[0234])\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|i\/o timeout|timed? out|connection reset|TLS handshake timeout|^gh failed \(null\)|\bEOF\b/i.test(
+      text,
+    )
+  )
+    return 'transport'
+  return 'failure'
+}
+
+// Only explicitly classified, side-effect-free operations enter this loop.
+export async function readWithRetry(operation, fn, delay = sleep) {
+  let clear = () => {},
+    kind
+  try {
+    for (let attempt = 1; ; attempt++) {
+      let value
+      try {
+        value = await fn()
+      } catch (error) {
+        kind = failureKind(error)
+        if (attempt === 3 || !['transport', 'incomplete-response'].includes(kind)) {
+          await incident(error, operation, false, attempt, context.getStore(), kind)
+          throw error
+        }
+        clear()
+        clear = show(operation, attempt + 1)
+        await delay(attempt === 1 ? 1500 : 3500)
+        continue
+      }
+      if (attempt > 1) await incident(null, operation, true, attempt, context.getStore(), kind)
+      return value
+    }
+  } finally {
+    clear()
+  }
+}
+
+export function gh(cwd, ...args) {
+  const command = args.slice(0, 2).join(' ')
+  const query = args.find((a) => a.startsWith('query='))
+  const graphql = command === 'api graphql' && query?.startsWith('query=query')
+  const safe =
+    graphql || ['pr view', 'pr list', 'pr diff', 'run list', 'run view', 'repo view'].includes(command)
+  const invoke = () => run('gh', args, { cwd })
+  if (!safe) return invoke()
+  const name = graphql
+    ? query.includes('mergeQueue(branch:')
+      ? 'merge queue lookup'
+      : 'PR snapshot'
+    : command
+  return readWithRetry(name, async () => {
+    const raw = await invoke()
+    if (graphql || (args.includes('--json') && !args.includes('--jq'))) {
+      try {
+        JSON.parse(raw)
+      } catch {
+        throw Error('Unexpected end of JSON or malformed GitHub response')
+      }
+    }
+    return raw
+  })
+}
+
+// An ambiguous mutation is never blindly re-issued. Only positive evidence
+// from an independent read can turn the failure into a successful operation.
+export async function verifiedWrite(p, operation, write, confirm) {
+  try {
+    return await write()
+  } catch (error) {
+    const kind = failureKind(error)
+    let confirmed
+    if (kind === 'transport' || kind === 'incomplete-response') {
+      const clear = show(operation, null)
+      try {
+        confirmed = await confirm()
+      } catch {
+      } finally {
+        clear()
+      }
+    }
+    await incident(error, operation, Boolean(confirmed), 1, p.key, kind)
+    if (confirmed) return confirmed
+    throw error
+  }
+}

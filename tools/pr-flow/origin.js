@@ -1,6 +1,7 @@
+import { gh, verifiedWrite } from './recovery.js'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { check, config, files, git, gh, hash, locked, read, state } from './store.js'
-import { ciEvidence, fingerprint, fresh, fetchRefs, needsReply } from './github.js'
+import { check, config, files, git, hash, locked, read, state } from './store.js'
+import { manualFeedback, ciEvidence, fingerprint, fresh, fetchRefs, needsReply } from './github.js'
 import { originSession, progress, summarize } from './progress.js'
 import { stop, learn } from './corrections.js'
 
@@ -147,6 +148,10 @@ export function nextTask(list, jobFile, persist, session) {
           const p = check(read(jobFile(first.key)), 'PR closed')
           check(ordered([p], session).length, 'Task changed. Run pr-flow next again')
           const task = p.task
+          check(
+            !task.events.some((e) => manualFeedback(p.snapshot, e)),
+            'Human feedback entered this task. Preserve changes, release and refresh.',
+          )
           check(task.revision === fingerprint(p.snapshot), 'Revision changed. Release and refresh')
           if (task.integration && !task.claimed) await fetchRefs(p, p.snapshot)
           const evidence = task.failed
@@ -170,11 +175,13 @@ export function nextTask(list, jobFile, persist, session) {
             base: task.base,
             baseBranch: p.snapshot.baseBranch,
             integration: task.integration,
-            previousReplies: p.pending?.messages.map((m) => ({
-              id: m.event.id,
-              decision: m.decision,
-              body: m.body,
-            })),
+            previousReplies: p.pending?.messages
+              .filter((m) => !manualFeedback(p.snapshot, m.event))
+              .map((m) => ({
+                id: m.event.id,
+                decision: m.decision,
+                body: m.body,
+              })),
             mode: p.mode,
             url: p.url,
             intent: p.intent,
@@ -208,6 +215,10 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
     persist(p)
     return 'Released for refresh'
   }
+  check(
+    !t.events.some((e) => manualFeedback(p.snapshot, e)),
+    'Human feedback entered this task. Preserve changes, release and refresh.',
+  )
   check(t.claimed && !p.paused && !p.block, 'Claim work with pr-flow next first')
   if (cmd === 'decide') {
     const [number, decision, ...words] = args
@@ -280,7 +291,17 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
     )
     p.retries.push(evidence.run)
     persist(p)
-    await gh(p.root, 'run', 'rerun', String(evidence.run), '--failed')
+    await verifiedWrite(
+      p,
+      'rerun CI',
+      () => gh(p.root, 'run', 'rerun', String(evidence.run), '--failed'),
+      async () => {
+        const run = JSON.parse(
+          await gh(p.root, 'run', 'view', String(evidence.run), '--json', 'headSha,status'),
+        )
+        return run.headSha === s.head && ['queued', 'in_progress'].includes(run.status)
+      },
+    )
     p.retryAt = Date.now()
   } else {
     const fix = result !== 'answer'

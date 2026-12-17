@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { check, state, save, run, repoName } from './store.js'
+import { check, state, save, run, repoName, config, hash } from './store.js'
 
 export class OutputError extends Error {
   constructor(role, target, stage, position) {
@@ -60,7 +60,7 @@ async function publishDiagnostic(repository, name, entry) {
       '-',
     ],
     {
-      input: JSON.stringify({ message: 'Record PR Flow reviewer diagnostic', content }),
+      input: JSON.stringify({ message: 'Record PR Flow diagnostic', content }),
       timeout: 15000,
     },
   )
@@ -76,6 +76,7 @@ export async function diagnose(ctx, error, recovered, attempts) {
     time,
     node: process.version,
     type: 'review-output',
+    pr: ctx.key ? hash(ctx.key).slice(0, 16) : undefined,
     role,
     provider,
     model,
@@ -84,10 +85,49 @@ export async function diagnose(ctx, error, recovered, attempts) {
     attempts,
     recovered,
   }
+  await record(history, name, entry)
+}
+
+const recorded = new WeakSet()
+export async function incident(
+  error,
+  operation,
+  recovered = false,
+  attempts = 1,
+  key,
+  kind = 'failure',
+) {
+  if (error instanceof OutputError || (error && recorded.has(error))) return
+  if (error instanceof Error) recorded.add(error)
+  try {
+    const history = config(key?.split('#')[0]).history
+    if (!history.enabled || history.storage === 'disabled') return
+    const time = new Date().toISOString()
+    const name = time.slice(0, 10) + '-' + randomUUID() + '.json'
+    const fingerprint = error?.message ? hash(error.message).slice(0, 16) : undefined
+    await record(history, name, {
+      time,
+      node: process.version,
+      type: 'technical',
+      operation,
+      kind,
+      attempts,
+      recovered,
+      fingerprint,
+      pr: key ? hash(key).slice(0, 16) : undefined,
+    })
+  } catch {
+    console.error('PR Flow diagnostic unavailable')
+  }
+}
+
+async function record(history, name, entry) {
   try {
     save(state + '/diagnostics/' + name, entry)
     if (history.storage === 'git' && history.diagnostics_repo) {
       await publishDiagnostic(history.diagnostics_repo, name, entry)
+    } else if (history.storage === 'git' && history.directory) {
+      save(state + '/pending-diagnostics/' + name, entry)
     }
   } catch {
     console.error(

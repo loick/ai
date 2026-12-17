@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs'
+import { incident } from './diagnostics.js'
+import { recovering, withRecovery } from './recovery.js'
 import { handleTask, nextTask, sessionFor, waitForWork } from './origin.js'
 import { renderBoard } from './board.js'
 import { planWork, begin, dropWork, workRows, stage } from './work.js'
@@ -33,7 +35,7 @@ import {
   jobFile,
 } from './watcher.js'
 import { localReview, publishedReview, local, publish } from './publish.js'
-import { snapshot, fetchRefs } from './github.js'
+import { snapshot, fetchRefs, humanReview, manualFeedback } from './github.js'
 import { restack } from './corrections.js'
 import { migrateMemory } from './memory.js'
 import { sync, insights, recall, remember } from './history.js'
@@ -73,6 +75,7 @@ const help = `pr-flow
          [--initiative NAME] [--ticket ID] [--parent ID] [--base REF] [--stack owner/repo#N]
   watch NUMBER [--intent TEXT] [--session ID] [--mode MODE]
   start | stop | tick | checkpoint
+  ack-human OWNER/REPO#N    Mark displayed standalone human comments as read locally
   show | pause | takeover | resume | unwatch | approve | restack | reconcile  OWNER/REPO#N
   request OWNER/REPO#N INSTRUCTION
   outcome OWNER/REPO#N miss:CATEGORY|accepted|rejected
@@ -90,6 +93,8 @@ function rows() {
     error: read(state + '/watcher-error.json'),
     historyError: read(state + '/history-error.json'),
     prs: tracked.map((p) => ({
+      recovery: recovering(p.key),
+      humanReview: humanReview(p),
       initiative: p.initiative,
       position: p.position,
       key: p.key,
@@ -110,7 +115,7 @@ function rows() {
       pendingAuthors: [
         ...new Set(
           (p.snapshot?.events || [])
-            .filter((e) => !p.seen.includes(e.id))
+            .filter((e) => !manualFeedback(p.snapshot, e) && !p.seen.includes(e.id))
             .map((e) => e.author)
             .filter(Boolean),
         ),
@@ -119,13 +124,27 @@ function rows() {
       ci: p.snapshot?.ciRunning ? 'PENDING' : p.snapshot?.ci,
       pendingFindings: p.findings?.length || 0,
       pendingStandalone:
-        p.snapshot?.events?.filter((e) => !e.thread && e.source !== 'bot' && !p.seen.includes(e.id))
-          .length || 0,
+        p.snapshot?.events?.filter(
+          (e) =>
+            !e.thread &&
+            e.source === 'owner' &&
+            !manualFeedback(p.snapshot, e) &&
+            !p.seen.includes(e.id),
+        ).length || 0,
       pendingReports:
-        p.snapshot?.events?.filter((e) => !e.thread && e.source === 'bot' && !p.seen.includes(e.id))
+        p.snapshot?.events?.filter(
+          (e) =>
+            !e.thread && e.source === 'bot' && !manualFeedback(p.snapshot, e) && !p.seen.includes(e.id),
+        ).length || 0,
+      pendingComments:
+        p.snapshot?.events?.filter((e) => !manualFeedback(p.snapshot, e) && !p.seen.includes(e.id))
           .length || 0,
-      pendingComments: p.snapshot?.events?.filter((e) => !p.seen.includes(e.id)).length || 0,
       rounds: p.rounds,
+      reviewRound: Math.max(
+        p.reviewRound || 0,
+        p.snapshot?.flowReviews?.length || 0,
+        p.privateReviewRounds || 0,
+      ),
       blockKind: p.block ? p.blockKind : null,
       mode: p.mode,
       block: p.block,
@@ -166,6 +185,16 @@ async function control(key) {
           p.paused = true
           p.status = cmd
           break
+        case 'ack-human': {
+          const ids = humanReview(p).standalone
+          check(ids.length, 'No standalone human feedback to acknowledge')
+          p.seen.push(...ids)
+          p.last = 0
+          if (!p.block && !p.paused && !p.task && p.status === 'waiting-for-reviewer')
+            p.status = 'queued'
+          persist(p)
+          return 'Acknowledged locally. GitHub threads and review decisions unchanged.'
+        }
         case 'approve':
           check(p.disagreement, 'No disagreement pending')
           p.disagreement = false
@@ -287,6 +316,7 @@ async function main() {
       'resume',
       'unwatch',
       'request',
+      'ack-human',
       'approve',
       'restack',
       'outcome',
@@ -312,7 +342,7 @@ async function main() {
       )
     }
     if (cmd === 'show') return check(read(jobFile(key)) || recall(key), 'Unknown PR')
-    return control(key)
+    return withRecovery(key, () => control(key))
   }
   const ctx = await current()
   ctx.c = config(ctx.repo)
@@ -365,6 +395,13 @@ try {
   if (output !== undefined)
     console.log(typeof output === 'string' ? output : JSON.stringify(output, null, 2))
 } catch (e) {
+  if (
+    e.code ||
+    e instanceof SyntaxError ||
+    e instanceof TypeError ||
+    /failed \(|unexpected end of JSON/i.test(e.message)
+  )
+    await incident(e, 'CLI ' + (/^[a-z-]{1,24}$/.test(cmd) ? cmd : 'command'))
   console.error(e.message)
   process.exitCode = 1
 }

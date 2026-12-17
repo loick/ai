@@ -37,8 +37,7 @@ test('live board exposes actionable errors and explicit terminal links', () => {
     'pr-flow resume stocklineapp/website#9415',
     '7 comments',
     'cubic-dev-ai',
-    'Review unconfirmed',
-    'Corrections 0',
+    'Review round 0',
     '\x1b[1;91m',
     '\x1b]8;;' + url,
   ])
@@ -71,12 +70,15 @@ test('legacy missing response requires a retry, not a human reply', () => {
 test('human disagreements are decisions and handoff is a normal wait', () => {
   const draw = (p) =>
     renderBoard(
-      { ...data, prs: [{ ...data.prs[0], rounds: 4, limit: 4, ...p }] },
+      { ...data, prs: [{ ...data.prs[0], rounds: 4, reviewRound: 2, ...p }] },
       { tty: true, color: true, columns: 140 },
     )
   const limit = draw({ block: 'Human objection dismissed. Explicit approval required.' })
   assert.match(limit, /DECISION NEEDED/)
-  assert.match(limit, /Corrections 4(?!\/)/)
+  assert.match(limit, /Review round 2/)
+  assert.doesNotMatch(limit, /Corrections/)
+  assert.match(draw({ ci: 'NONE' }), /CI AWAITING STATUS/)
+  assert.match(draw({ ci: 'PENDING' }), /CI PENDING/)
   assert.match(limit, /pr-flow approve/)
   assert.ok(limit.includes('\x1b[1;93m'))
   assert.ok(!limit.includes('\x1b[1;91m'))
@@ -163,4 +165,25 @@ test('keyboard navigation, resize and exit restore the terminal', async () => {
   await running
   assert.equal(input.isRaw, false)
   assert.ok(frames.at(-1).includes('\x1b[?1049l'))
+})
+
+test('retry stays amber without adding a blocked PR', () => {
+  const text = renderBoard(
+    {
+      ...data,
+      prs: [
+        {
+          ...data.prs[0],
+          status: 'reviewing',
+          block: null,
+          recovery: { operation: 'PR snapshot', attempt: 2 },
+        },
+      ],
+    },
+    { tty: true, color: true, columns: 120 },
+  )
+  assert.match(text, /RECOVERING/)
+  assert.match(text, /PR snapshot · Attempt 2\/3/)
+  assert.match(text, /\x1b\[1;93m/)
+  assert.doesNotMatch(text, /BLOCKED|\x1b\[1;91m/)
 })

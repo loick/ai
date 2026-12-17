@@ -286,7 +286,7 @@ test('real local Git with fake GitHub and agents, from review through archival',
       {
         id: 'later',
         updatedAt: '2',
-        author: { login: 'peer', __typename: 'User' },
+        author: { login: 'me', __typename: 'User' },
         body: 'Adjust the fallback too',
       },
     ],
@@ -397,18 +397,23 @@ test('real local Git with fake GitHub and agents, from review through archival',
   p.mode = 'auto-merge'
   save(jobFile(key), p)
   await cli('tick')
-  await cli('next')
-  await cli('decide', key, '1', 'reject', 'Value is required.')
-  await cli('done', key, 'answer', 'Not appropriate')
-  await cli('tick')
-  assert.equal((await json('show', key)).disagreement, true)
-  const activity = await cli('activity', key)
-  assert.match(activity, /Rejected · @peer/)
-  assert.match(activity, /Replies published · @peer/)
+  assert.equal((await json('next')).task, null)
+  assert.equal((await json('show', key)).status, 'waiting-for-reviewer')
+  const humanBoard = await cli('board', '--once')
+  assert.match(humanBoard, /Human review · @peer/)
+  assert.match(humanBoard, /ack-human/)
+  assert.doesNotMatch(humanBoard, /Maybe use zero/)
   const calls = () => fs.readFileSync(temp + '/calls', 'utf8')
   assert.doesNotMatch(calls(), /pr merge/)
-  await cli('approve', key)
+  const beforeHuman = published()
+  await cli('ack-human', key)
+  pr.comments.nodes[0].updatedAt = '2'
+  save(temp + '/pr.json', pr)
   await cli('tick')
+  assert.doesNotMatch(calls(), /pr merge/)
+  await cli('ack-human', key)
+  await cli('tick')
+  assert.equal(published(), beforeHuman)
   assert.match(calls(), /pr merge/)
   const merges = calls().match(/pr merge/g).length
   pr.mergeQueueEntry = { position: 1, state: 'AWAITING_CHECKS', enqueuedAt: '2026-12-17T10:45:58Z' }
