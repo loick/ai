@@ -67,3 +67,56 @@ test('legacy notification scripts are ignored and routine updates stay local', a
   assert.equal(hook('origin', 'Stop'), '')
   assert.equal(fs.existsSync(home + '/unexpected'), false)
 })
+
+test('after a side conversation, resume one live session wait or prioritize a claimed task', () => {
+  const file = state + '/prs/active.json'
+  const job = { key: 'owner/app#2', session: 'side', status: 'waiting-for-ci' }
+  save(file, job)
+  assert.equal(hook('side', 'Stop'), '')
+  save(state + '/daemon.json', { pid: process.pid })
+  for (const status of [
+    'waiting-for-ci',
+    'ci-delayed',
+    'verifying',
+    'reviewing',
+    'refreshing',
+    'queued',
+    'waiting',
+  ]) {
+    save(file, { ...job, status })
+    const result = JSON.parse(hook('side', 'Stop'))
+    assert.equal(result.decision, 'block')
+    assert.match(result.reason, /pr-flow wait/)
+  }
+  assert.equal(hook('other', 'Stop'), '')
+  assert.equal(hook('side', 'Stop', true), '')
+  assert.match(hook('side', 'UserPromptSubmit'), /pr-flow wait/)
+  for (const overrides of [
+    { paused: true },
+    { block: 'inspect' },
+    ...[
+      'ready-for-you',
+      'waiting-for-reviewer',
+      'merge-requested',
+      'in-merge-queue',
+      'needs-attention',
+    ].map((status) => ({ status })),
+  ]) {
+    save(file, { ...job, ...overrides })
+    assert.equal(hook('side', 'Stop'), '')
+  }
+  save(file, job)
+  save(state + '/prs/claimed.json', {
+    ...job,
+    key: 'owner/app#3',
+    status: 'with-origin',
+    task: { claimed: 1 },
+  })
+  const result = JSON.parse(hook('side', 'Stop'))
+  assert.match(result.reason, /pr-flow next/)
+  assert.doesNotMatch(result.reason, /pr-flow wait/)
+  save(state + '/stopped.json', { time: Date.now() })
+  assert.equal(hook('side', 'Stop'), '')
+  save(file, { ...job, session: 'queued', status: 'waiting-for-origin', task: { created: 1 } })
+  assert.equal(hook('queued', 'Stop'), '')
+})

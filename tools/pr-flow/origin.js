@@ -74,6 +74,14 @@ export async function enqueue(p, s, c, events, failed) {
   )
 }
 
+export function activeVerification(p) {
+  return (
+    !p.block &&
+    !p.paused &&
+    ['waiting-for-ci', 'ci-delayed', 'reviewing', 'verifying', 'refreshing'].includes(p.status)
+  )
+}
+
 export function waitForWork(list, running, session, seconds) {
   return locked('wait:' + session, () => waitForSession(list, running, session, seconds))
 }
@@ -90,14 +98,7 @@ async function waitForSession(list, running, session, seconds) {
     if (task) return { key: task.key, status: task.status, command: 'pr-flow next' }
     // A caller-supplied deadline is strict. The default wait stays attached
     // through long checks without waking the model or polling GitHub.
-    const followActive =
-      seconds === undefined &&
-      mine.some(
-        (p) =>
-          !p.block &&
-          !p.paused &&
-          ['waiting-for-ci', 'ci-delayed', 'reviewing', 'verifying', 'refreshing'].includes(p.status),
-      )
+    const followActive = seconds === undefined && mine.some(activeVerification)
     if (
       !mine.length ||
       !running() ||

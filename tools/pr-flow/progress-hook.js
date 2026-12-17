@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { consume } from './progress.js'
-import { ordered } from './origin.js'
+import { running } from './watcher.js'
+import { activeVerification, ordered } from './origin.js'
 import { files, read, state } from './store.js'
 
 try {
@@ -12,10 +13,23 @@ try {
       .filter(Boolean)
     const result = consume(session, jobs) || {}
     const p = ordered(jobs, session)[0]
-    if (p && !p.task.claimed) {
+    const waiting = jobs.some(
+      (job) =>
+        job.session === session &&
+        !job.block &&
+        !job.paused &&
+        (activeVerification(job) || ['queued', 'waiting'].includes(job.status)),
+    )
+    const resume = (waiting || p?.status === 'with-origin') && running()
+    if (((p && !p.task.claimed) || resume) && !read(state + '/stopped.json')) {
       // Only fixed instructions cross the hook boundary. GitHub text stays in the task.
       const instruction =
-        'PR Flow has pending work for this session. At the next safe checkpoint use the pr-watch skill and run pr-flow next. Respect the current user instructions, including any stop or pause request.'
+        'Respect stop, pause, takeover and explicit time limits. Answer the current request first. ' +
+        'At the next safe checkpoint follow pr-watch in this session. ' +
+        (p
+          ? 'Use pr-flow next to resume pending work. Preserve staged changes and check prior writes before continuing.'
+          : 'Resume the existing foreground pr-flow wait or start one without a timeout if none is running. ' +
+            'Use pr-flow next when work is actionable. Do not duplicate waits or restart a stopped watcher.')
       if (event === 'Stop' && !input.stop_hook_active) {
         result.decision = 'block'
         result.reason = instruction
