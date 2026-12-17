@@ -398,7 +398,7 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
       job,
       job.instructions +
         (parts > 1
-          ? '\nThis is one part of a larger diff. Missing context is not evidence of a defect. Cite exact new line numbers in this part.'
+          ? '\nThis is one part of a larger diff. Missing context is not evidence of a defect. Cite original line numbers for deletions and new line numbers for additions.'
           : '') +
         (ctx.reviewLevels
           ? '\nReport only these severities: ' +

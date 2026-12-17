@@ -330,3 +330,47 @@ test('two oversized file batches publish a single recap and retain reviewer attr
   assert.match(sent.body, /2 new inline threads/)
   assert.equal(report.metrics[0].publishedIds.length, 2)
 })
+
+test('deletion-only review uses original lines, including a fully removed file', async () => {
+  const { triageBatches } = await import('../review-publication.js')
+  const diff = [
+    'diff --git a/one.js b/one.js',
+    '--- a/one.js',
+    '+++ b/one.js',
+    '@@ -9,7 +9,6 @@',
+    ' a',
+    ' b',
+    ' c',
+    '-old',
+    ' d',
+    ' e',
+    ' f',
+    '@@ -55,16 +54,13 @@',
+    ' a',
+    ' b',
+    ' c',
+    '-comment',
+    ' d',
+    ' e',
+    ' f',
+    ' g',
+    ' h',
+    ' i',
+    ' j',
+    '-comment',
+    '-old',
+    ' k',
+    ' l',
+    ' m',
+  ].join('\n')
+  for (const patch of [diff, diff.replace('+++ b/one.js', '+++ /dev/null')]) {
+    const [batch] = triageBatches(patch, [candidate], 120000)
+    assert.deepEqual([...batch.removed.get('one.js')], [12, 58, 66, 67])
+    const verify = (side) =>
+      verified([candidate], { decisions: [{ ...decision, line: 58, side }] }, batch.lines, batch.removed)
+    assert.throws(() => verify('RIGHT'), /anchor/)
+    const body = payload({ head: 'abc' }, verify('LEFT'), ['engineering'], 1, 'rev', false)
+    assert.equal(body.comments[0].side, 'LEFT')
+    assert.equal(body.comments[0].line, 58)
+  }
+})

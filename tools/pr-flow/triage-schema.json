@@ -8,11 +8,12 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "verdict", "line", "issue", "evidence", "fix"],
+        "required": ["id", "verdict", "line", "side", "issue", "evidence", "fix"],
         "properties": {
           "id": { "type": "string" },
           "verdict": { "type": "string", "enum": ["publish", "duplicate", "unsupported"] },
           "line": { "type": "integer" },
+          "side": { "type": "string", "enum": ["LEFT", "RIGHT"] },
           "issue": { "type": "string" },
           "evidence": { "type": "string" },
           "fix": { "type": "string" }
