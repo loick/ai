@@ -228,6 +228,8 @@ async function providerOutput(job, target, options, metric, structured) {
         throw new OutputError(job.name, target, 'envelope', null)
       if (event.item?.type === 'agent_message') result = event.item.text
       if (event.usage) metric.usage = event.usage
+      const modelId = event.model ?? event.response?.model ?? event.usage?.model
+      if (typeof modelId === 'string' && modelId) metric.reportedModel = modelId
     }
   } else if (provider === 'claude') {
     if (structured)
@@ -242,6 +244,9 @@ async function providerOutput(job, target, options, metric, structured) {
       structured && Object.hasOwn(response, 'structured_output')
         ? response.structured_output
         : response.result
+    const models = Object.keys(response.modelUsage || {})
+    if (models.length === 1) metric.reportedModel = models[0]
+    else if (typeof response.model === 'string') metric.reportedModel = response.model
     metric.usage = response.usage
     metric.cost = response.total_cost_usd
   } else {
@@ -321,6 +326,12 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
         await diagnose(ctx, incident, false, metric.attempts)
         throw incident
       } finally {
+        if (attempt.reportedModel) metric.reportedModel = attempt.reportedModel
+        if (
+          !Number.isFinite(attempt.usage?.input_tokens) ||
+          !Number.isFinite(attempt.usage?.output_tokens)
+        )
+          metric.incompleteUsage = true
         if (Number.isFinite(attempt.cost)) metric.cost = (metric.cost || 0) + attempt.cost
         if (attempt.usage) {
           if (!metric.usage) metric.usage = { ...attempt.usage }

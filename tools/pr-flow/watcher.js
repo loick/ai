@@ -163,9 +163,9 @@ async function notify(p, c) {
 export async function unaffectedBase(p, s) {
   try {
     await git(p.root, 'merge-base', '--is-ancestor', p.reviewBase, s.base)
-    const changed = await git(p.root, 'diff', '--name-only', '-z', p.reviewBase, s.base)
+    const changed = await git(p.root, 'diff', '--no-renames', '--name-only', '-z', p.reviewBase, s.base)
     const touched = new Set(changed.split('\0').filter(Boolean))
-    const files = await git(p.root, 'diff', '--name-only', '-z', s.base + '...' + s.head)
+    const files = await git(p.root, 'diff', '--no-renames', '--name-only', '-z', s.base + '...' + s.head)
     return !files.split('\0').some((file) => touched.has(file))
   } catch {
     return false
@@ -224,6 +224,44 @@ export async function processSnapshot(p, s, c, saveNow) {
     p.reviewed = s.head
     p.reviewBase = s.base
     p.findings = []
+  }
+  const pending = p.pending
+  if (pending) {
+    check(
+      (!pending.branch || pending.branch === s.branch) &&
+        (!pending.baseBranch || pending.baseBranch === s.baseBranch),
+      'Target branch changed before response',
+    )
+    if (pending.head !== s.head) {
+      if (pending.previousHead === s.head && Date.now() - pending.pushedAt < 60000) {
+        p.status = 'verifying'
+        return
+      }
+      throw Error('Revision changed before response: unexpected PR head')
+    }
+    if (!p.parent && !s.conflict && !s.behind && pending.base !== s.base) {
+      check(
+        pending.baseBranch === s.baseBranch,
+        'Verify the target branch before resuming legacy replies',
+      )
+      await fetchRefs(p, s)
+      if (await unaffectedBase({ ...p, reviewBase: pending.base }, s)) {
+        pending.base = s.base
+        progress(p, c, 'Base advanced outside PR files · rechecking replies')
+      } else {
+        // Never replay stale answers. Unseen open threads return to the
+        // origin after review and CI. Already delivered replies stay seen.
+        check(
+          !pending.messages.some((m) => p.seen.includes(m.event.id)),
+          'Inspect partially delivered replies after overlapping base changes',
+        )
+        p.requests = p.requests.filter((r) => !pending.requests.includes(r))
+        delete p.pending
+        progress(p, c, 'Base overlaps PR files · reassessing open feedback')
+        p.status = 'refreshing'
+        return
+      }
+    }
   }
   if (p.parent && (s.conflict || s.behind || p.snapshot?.base !== s.base))
     return stop(p, 'Review rebase or restack before proceeding')

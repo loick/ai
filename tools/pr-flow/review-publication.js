@@ -246,11 +246,13 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
     incremental,
     levels,
   )
+  const exclusive = new Set(findings.filter((f) => f.reviewers.length === 1).map((f) => f.id))
   for (const metric of report.metrics) {
     if (metric.name === 'comparison') continue
     metric.publishedIds = findings
       .filter((f) => f.reviewers.includes(metric.name) && metric.candidateIds?.includes(f.id))
       .map((f) => f.id)
+    metric.exclusiveIds = metric.publishedIds.filter((id) => exclusive.has(id))
   }
   p.publishing = { revision, ids: findings.map((f) => f.id) }
   saveNow()

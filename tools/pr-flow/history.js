@@ -72,10 +72,12 @@ export function outcomeMetrics(p) {
     for (const answer of decision.responses || [])
       if (answer.findingId) answers.set(answer.findingId, answer)
   }
-  return p.metrics.map(({ candidateIds, publishedIds, ...m }) => {
+  return p.metrics.map(({ candidateIds, publishedIds, exclusiveIds, ...m }) => {
     if (!publishedIds) return m
     const quality = {
       published: publishedIds.length,
+      rejectionReasons: {},
+      ...(exclusiveIds ? { exclusivePublished: exclusiveIds.length, exclusiveAccepted: 0 } : {}),
       accepted: 0,
       rejected: 0,
       answered: 0,
@@ -85,12 +87,26 @@ export function outcomeMetrics(p) {
       const answer = answers.get(id)
       if (answer?.decision === 'apply') {
         quality.accepted++
+        if (exclusiveIds?.includes(id)) quality.exclusiveAccepted++
         if (answer.reproduction) quality.reproduced++
-      } else if (answer?.decision === 'reject') quality.rejected++
-      else if (answer?.decision === 'answer') quality.answered++
+      } else if (answer?.decision === 'reject') {
+        quality.rejected++
+        const reason = answer.rejection || 'unknown'
+        quality.rejectionReasons[reason] = (quality.rejectionReasons[reason] || 0) + 1
+      } else if (answer?.decision === 'answer') quality.answered++
     }
     return { ...m, quality }
   })
+}
+export function externalMisses(decisions = []) {
+  const misses = new Map()
+  for (const d of decisions)
+    for (const r of d.responses || []) {
+      if (r.decision !== 'apply' || !r.miss || r.findingId) continue
+      const source = r.source === 'bot' ? 'bot/' + (r.author || 'unknown') : r.source
+      misses.set(r.id, { source, topic: r.miss })
+    }
+  return [...misses.values()]
 }
 export function archive(p, c, closed) {
   if (!c.history.enabled || c.history.storage === 'disabled') return
@@ -102,6 +118,7 @@ export function archive(p, c, closed) {
     closed,
     time: Date.now(),
     metrics: outcomeMetrics(p),
+    externalMisses: externalMisses(p.decisions),
     comparisons: p.comparisons,
     rounds: (p.originRounds || 0) + p.metrics.filter((m) => m.name === 'correction').length,
     comments: p.seen.length,
@@ -211,11 +228,18 @@ export function insights({ repo, org, company, since } = {}) {
   const reviewers = {},
     recommendations = [],
     misses = {},
+    missesBySource = {},
     comparisons = []
   for (const row of rows) {
     comparisons.push(...row.comparisons)
+    for (const { source, topic } of row.externalMisses || []) {
+      const key = 'miss:' + topic
+      misses[key] = (misses[key] || 0) + 1
+      const label = source + '/' + topic
+      missesBySource[label] = (missesBySource[label] || 0) + 1
+    }
     for (const m of row.metrics) {
-      const id = [m.name, m.provider, m.model || 'default', m.version].join('/')
+      const id = [m.name, m.provider, m.reportedModel || m.model || 'default', m.version].join('/')
       const t = (reviewers[id] ??= {
         runs: 0,
         findings: 0,
@@ -225,10 +249,23 @@ export function insights({ repo, org, company, since } = {}) {
         reportedUsd: 0,
         unknownCost: 0,
         tokens: 0,
+        unknownModelRuns: 0,
+        incompleteUsageRuns: 0,
         ms: 0,
       })
       if (m.quality) {
         const q = (t.quality ??= { published: 0, accepted: 0, rejected: 0, answered: 0, reproduced: 0 })
+        q.runs = (q.runs || 0) + 1
+        if (m.quality.exclusivePublished !== undefined) {
+          q.exclusiveRuns = (q.exclusiveRuns || 0) + 1
+          q.exclusivePublished = (q.exclusivePublished || 0) + m.quality.exclusivePublished
+          q.exclusiveAccepted = (q.exclusiveAccepted || 0) + m.quality.exclusiveAccepted
+        }
+        q.rejectionReasons ??= {}
+        for (const [reason, count] of Object.entries(
+          m.quality.rejectionReasons || { unknown: m.quality.rejected || 0 },
+        ))
+          if (count) q.rejectionReasons[reason] = (q.rejectionReasons[reason] || 0) + count
         for (const key of ['published', 'accepted', 'rejected', 'answered', 'reproduced'])
           q[key] += m.quality[key] || 0
       }
@@ -240,7 +277,16 @@ export function insights({ repo, org, company, since } = {}) {
       if (m.count === 0) t.empty++
       if (typeof m.cost === 'number') t.reportedUsd += m.cost
       else t.unknownCost++
+      if (!m.reportedModel) t.unknownModelRuns++
+      if (
+        m.incompleteUsage ||
+        !Number.isFinite(m.usage?.input_tokens) ||
+        !Number.isFinite(m.usage?.output_tokens)
+      )
+        t.incompleteUsageRuns++
       t.tokens += (m.usage?.input_tokens || 0) + (m.usage?.output_tokens || 0)
+      if (m.provider === 'claude')
+        t.tokens += (m.usage?.cache_creation_input_tokens || 0) + (m.usage?.cache_read_input_tokens || 0)
     }
     for (const [name, count] of Object.entries(row.outcomes || {})) {
       if (name.startsWith('miss:')) misses[name] = (misses[name] || 0) + count
@@ -251,6 +297,12 @@ export function insights({ repo, org, company, since } = {}) {
       const q = t.quality
       const decided = q.accepted + q.rejected + q.answered
       q.unanswered = q.published - decided
+      const complete = !t.incompleteUsageRuns && q.runs === t.runs
+      q.tokensPerAccepted = complete && q.accepted ? t.tokens / q.accepted : null
+      q.tokensPerExclusiveAccepted =
+        complete && q.exclusiveRuns === t.runs && q.exclusiveAccepted
+          ? t.tokens / q.exclusiveAccepted
+          : null
       q.acceptanceRate = decided ? q.accepted / decided : null
       q.rejectionRate = decided ? q.rejected / decided : null
       q.documentedReproductionRate = q.accepted ? q.reproduced / q.accepted : null
@@ -287,7 +339,7 @@ export function insights({ repo, org, company, since } = {}) {
       recommendations.push({
         name,
         count,
-        suggestion: 'Add a focused reviewer or regression criterion for repeated human misses.',
+        suggestion: 'Add a focused reviewer or regression criterion for repeated external misses.',
       })
-  return { prs: rows.length, reviewers, comparisons, misses, recommendations }
+  return { prs: rows.length, reviewers, comparisons, misses, missesBySource, recommendations }
 }

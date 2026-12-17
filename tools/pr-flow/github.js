@@ -107,6 +107,7 @@ export async function snapshot(p) {
       ['PENDING', 'QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'EXPECTED'].includes(state),
   )
   return {
+    nodeId: pr.id,
     flowReviews,
     flowFindings,
     reviewContext,
@@ -282,13 +283,59 @@ export async function advance(p, s) {
     return 'waiting'
   }
   if (p.mode === 'ready') return 'ready-for-you'
+  check(p.mode === 'auto-merge', 'Merge requires explicit auto-merge mode')
   check(!p.parent && s.baseBranch === p.trunk, 'Explicit group authorization required for stacks')
   if (!s.clean || s.ci !== 'SUCCESS') return 'waiting'
+  // Ask about the actual target branch. A missing queue entry only means
+  // this PR is not currently queued.
+  const [owner, repo] = p.repo.split('/')
+  const info = JSON.parse(
+    await gh(
+      p.root,
+      'api',
+      'graphql',
+      '-f',
+      'query=query($owner:String!,$repo:String!,$branch:String!){repository(owner:$owner,name:$repo){mergeQueue(branch:$branch){id}}}',
+      '-f',
+      'owner=' + owner,
+      '-f',
+      'repo=' + repo,
+      '-f',
+      'branch=' + s.baseBranch,
+    ),
+  )
+  const repository = info.data?.repository
+  check(
+    !info.errors && repository && (repository.mergeQueue === null || repository.mergeQueue?.id),
+    'Unable to determine merge queue',
+  )
   const current = await fresh(p, s)
   check(
     current.clean && ready(p, current) && current.baseBranch === p.trunk && !current.draft,
     'Merge blocked',
   )
+  if (repository.mergeQueue) {
+    check(current.nodeId && current.nodeId === s.nodeId, 'PR identity changed')
+    const result = JSON.parse(
+      await gh(
+        p.root,
+        'api',
+        'graphql',
+        '-f',
+        'query=mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{position state enqueuedAt}}}',
+        '-f',
+        'id=' + current.nodeId,
+        '-f',
+        'head=' + current.head,
+      ),
+    )
+    check(
+      !result.errors && result.data?.enqueuePullRequest?.mergeQueueEntry,
+      'Queue entry unconfirmed. Inspect GitHub before retrying.',
+    )
+    s.mergeQueue = result.data.enqueuePullRequest.mergeQueueEntry
+    return 'in-merge-queue'
+  }
   await gh(p.root, 'pr', 'merge', String(p.number), '--squash', '--match-head-commit', s.head)
   return 'merge-requested'
 }

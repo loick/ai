@@ -55,7 +55,7 @@ mock(
 fs.appendFileSync(dir+'/calls',args.slice(0,2).join(' ')+'\\n')
 if(args[0]==='api'){
  if(args[3].startsWith('query=mutation')){log({data:{}})}
- else log({data:{viewer:{login:'me'},repository:{pullRequest:read('pr')}}})
+ else log({data:{viewer:{login:'me'},repository:{mergeQueue:null,pullRequest:read('pr')}}})
 }else if(args[0]==='run'&&args[1]==='list')log(read('pr').greenBase===args[3]?[]:[{databaseId:42,workflowName:'CI',conclusion:'failure'}])
 else if(args[0]==='run'&&args[1]==='view')console.log('unrelated')
 else if(args[1]==='view')log(read('pr'))

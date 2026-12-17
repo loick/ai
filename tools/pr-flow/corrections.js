@@ -59,6 +59,20 @@ export async function learn(p, text) {
 // CI and unrelated discussions can change while a batch of replies is in flight.
 async function responseSnapshot(p, s) {
   const current = await snapshot(p)
+  // GitHub replicas can disagree briefly after a push. Re-enter the
+  // watcher's guarded verification path, never retry a mutation here.
+  if (
+    !current.closed &&
+    !current.mergeQueue &&
+    !current.armed &&
+    current.branch === s.branch &&
+    current.baseBranch === s.baseBranch &&
+    ((current.head === p.pending.previousHead && Date.now() - p.pending.pushedAt < 60000) ||
+      (current.head === s.head && current.base !== s.base))
+  ) {
+    p.status = 'verifying'
+    return null
+  }
   check(
     !current.closed &&
       !current.mergeQueue &&
@@ -77,6 +91,7 @@ export async function finishResponses(p, s, checkpoint, c, threadsOnly = false) 
   if (!pending) return
   check(s.head === pending.head && s.base === pending.base, 'Revision changed before response')
   const before = await responseSnapshot(p, s)
+  if (!before) return
   const messages = pending.messages.filter((m) => !threadsOnly || m.event.thread)
   const threads = new Set()
   const published = []
@@ -104,6 +119,7 @@ export async function finishResponses(p, s, checkpoint, c, threadsOnly = false) 
   }
   if (c && published.length) progress(p, c, 'Replies published · ' + summarize(published))
   const current = await responseSnapshot(p, s)
+  if (!current) return
   for (const thread of threads) {
     const open = current.events.filter((e) => e.thread === thread)
     if (open.length && open.every((e) => p.seen.includes(e.id))) {

@@ -8,7 +8,7 @@ after(() => fs.rmSync(home, { recursive: true, force: true }))
 process.env.PR_FLOW_HOME = home
 process.env.PATH = home + path.delimiter + process.env.PATH
 const { addedLines, verified, payload, reviewPolicy } = await import('../review-publication.js')
-const { snapshot } = await import('../github.js')
+const { snapshot, advance } = await import('../github.js')
 const { processSnapshot } = await import('../watcher.js')
 const { config, save, read, git } = await import('../store.js')
 const group = (nodes) => ({ nodes, totalCount: nodes.length })
@@ -67,6 +67,7 @@ fake(
   `
 const candidates=input.includes('Verify each candidate')?JSON.parse(input.trim().split('\\n').at(-1)).candidates:null
 const result=candidates?{decisions:candidates.map(f=>({...f,verdict:'publish',evidence:'Throws on null',fix:'Guard the input'}))}:{findings:[{file:'one.js',line:1,issue:'Missing guard',severity:'high'}]}
+log({type:'thread.started',model:'test-codex-actual'})
 log({item:{type:'agent_message',text:JSON.stringify(result)}})
 `,
 )
@@ -74,7 +75,14 @@ fake(
   'gh',
   `
 const pr=JSON.parse(fs.readFileSync(home+'/pr.json')),author={login:'me'}
-if(process.argv.some(arg=>arg.includes('addPullRequestReviewThreadReply'))){
+if(process.argv.some(arg=>arg.includes('mergeQueue(branch:'))){
+ log({data:{repository:{mergeQueue:pr.queue}}})
+}else if(process.argv.some(arg=>arg.includes('enqueuePullRequest'))){
+ if(!process.argv.includes('id=PR42')||!process.argv.includes('head=new')||pr.rejectQueue)process.exit(1)
+ log({data:{enqueuePullRequest:{mergeQueueEntry:{position:3,state:'QUEUED'}}}})
+}else if(process.argv[2]==='pr'&&process.argv[3]==='merge'){
+ fs.writeFileSync(home+'/merge',JSON.stringify(process.argv))
+}else if(process.argv.some(arg=>arg.includes('addPullRequestReviewThreadReply'))){
  const thread=pr.reviewThreads.nodes.find(t=>process.argv.includes('id='+t.id))
  thread.comments.nodes.push({author,id:'reply',body:process.argv.find(a=>a.startsWith('body=')).slice(5)})
  thread.comments.totalCount++
@@ -82,6 +90,7 @@ if(process.argv.some(arg=>arg.includes('addPullRequestReviewThreadReply'))){
  log({data:{}})
 }else if(process.argv.some(arg=>arg.includes('resolveReviewThread'))){
  const thread=pr.reviewThreads.nodes.find(t=>process.argv.includes('id='+t.id))
+ if(thread.isResolved) throw Error("Thread already resolved")
  thread.isResolved=true
  fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
  log({data:{resolveReviewThread:{thread:{isResolved:true}}}})
@@ -151,6 +160,8 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   save(home + '/disconnect', '1')
   await assert.rejects(tick(), /gh failed/)
   assert.ok(p.publishing)
+  assert.ok(p.metrics.some((m) => m.reportedModel === 'test-codex-actual'))
+  assert.ok(p.metrics.some((m) => m.exclusiveIds?.length === 1))
   await tick()
   assert.equal(p.status, 'waiting-for-ci')
   assert.equal(p.task, undefined)
@@ -201,7 +212,7 @@ test('confirmed push closes staged threads before CI or another review, leaving 
     baseRefName: 'main',
     reviews: group([]),
     comments: group([]),
-    reviewThreads: group([thread('first'), thread('second')]),
+    reviewThreads: group([thread('first'), thread('second'), thread('already-resolved')]),
     commits: { nodes: [{ commit: { statusCheckRollup: { state: 'PENDING' } } }] },
   }
   save(home + '/pr.json', pr)
@@ -224,6 +235,10 @@ test('confirmed push closes staged threads before CI or another review, leaving 
     requests: [],
     messages: s.events.map((event) => ({ event, body: 'Fixed in new' })),
   }
+  const resolved = pr.reviewThreads.nodes[2]
+  resolved.isResolved = true
+  resolved.comments.nodes[0].body = 'Addressed in new'
+  resolved.comments.nodes[0].updatedAt = 'later'
   pr.reviewThreads.nodes.push(thread('third'))
   pr.reviewThreads.totalCount++
   const comments = pr.reviewThreads.nodes[1].comments
@@ -231,6 +246,16 @@ test('confirmed push closes staged threads before CI or another review, leaving 
   comments.totalCount++
   save(home + '/pr.json', pr)
   const tick = async () => processSnapshot(p, await snapshot(p), config(), () => {})
+  p.pending.previousHead = 'old'
+  p.pending.pushedAt = Date.now()
+  await processSnapshot(p, { ...s, head: 'old' }, config(), () => {})
+  assert.equal(p.status, 'verifying')
+  assert.ok(p.pending)
+  p.pending.pushedAt -= 61000
+  await assert.rejects(
+    processSnapshot(p, { ...s, head: 'old' }, config(), () => {}),
+    /unexpected PR head/,
+  )
   p.pending.head = 'wrong'
   await assert.rejects(tick(), /Revision changed/)
   assert.equal(read(home + '/pr.json').reviewThreads.nodes[0].comments.totalCount, 1)
@@ -242,6 +267,7 @@ test('confirmed push closes staged threads before CI or another review, leaving 
     [
       [true, 2],
       [false, 3],
+      [true, 1],
       [false, 1],
     ],
   )
@@ -372,5 +398,113 @@ test('deletion-only review uses original lines, including a fully removed file',
     const body = payload({ head: 'abc' }, verify('LEFT'), ['engineering'], 1, 'rev', false)
     assert.equal(body.comments[0].side, 'LEFT')
     assert.equal(body.comments[0].line, 58)
+  }
+})
+
+test('auto mode uses a guarded queue entry and never falls back on a queue failure', async () => {
+  const p = {
+    root: home,
+    repo: 'acme/demo',
+    number: 42,
+    mode: 'auto-merge',
+    trunk: 'main',
+    reviewed: 'new',
+    reviewBase: 'base',
+    requests: [],
+    seen: [],
+  }
+  const pr = {
+    id: 'PR42',
+    state: 'OPEN',
+    author: { login: 'me' },
+    headRefOid: 'new',
+    baseRefOid: 'base',
+    headRefName: 'topic',
+    baseRefName: 'main',
+    mergeStateStatus: 'CLEAN',
+    reviews: group([]),
+    comments: group([]),
+    reviewThreads: group([]),
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+    queue: { id: 'q' },
+  }
+  const run = async () => {
+    save(home + '/pr.json', pr)
+    return advance(p, await snapshot(p))
+  }
+  assert.equal(await run(), 'in-merge-queue')
+  pr.rejectQueue = true
+  await assert.rejects(run(), /gh failed/)
+  delete pr.queue
+  await assert.rejects(run(), /determine merge queue/)
+  assert.equal(fs.existsSync(home + '/merge'), false)
+  pr.queue = null
+  assert.equal(await run(), 'merge-requested')
+  assert.ok(read(home + '/merge').includes('--match-head-commit'))
+})
+
+test('moving main preserves replies only for disjoint changes', async () => {
+  const root = home + '/moving'
+  fs.mkdirSync(root)
+  const run = (...args) => git(root, ...args)
+  await run('init', '-b', 'main')
+  await run('config', 'user.email', 'test@example.org')
+  await run('config', 'user.name', 'test')
+  await run('config', 'commit.gpgsign', 'false')
+  await run('commit', '--allow-empty', '-m', 'base')
+  await run('remote', 'add', 'origin', root)
+  const base = await run('rev-parse', 'HEAD')
+  async function change(file, value) {
+    save(root + '/' + file, value)
+    await run('add', file)
+    await run('commit', '-m', value)
+    return run('rev-parse', 'HEAD')
+  }
+  await run('switch', '-c', 'topic')
+  const head = await change('code', 'feature')
+  await run('switch', 'main')
+  for (const file of ['notes', 'code']) {
+    const baseRefOid = await change(file, 'trunk-' + file)
+    const pr = {
+      state: 'OPEN',
+      author: { login: 'me' },
+      headRefOid: head,
+      baseRefOid,
+      headRefName: 'topic',
+      baseRefName: 'main',
+      reviews: group([]),
+      comments: group([]),
+      reviewThreads: group([
+        {
+          id: 't',
+          isResolved: false,
+          comments: group([{ id: 'x', body: 'check', updatedAt: 'now', author: { login: 'peer' } }]),
+        },
+      ]),
+      commits: { nodes: [] },
+    }
+    save(home + '/pr.json', pr)
+    const p = {
+      root,
+      repo: 'acme/demo',
+      key: 'acme/demo#42',
+      number: 42,
+      branch: 'topic',
+      requests: [],
+      seen: [],
+    }
+    const s = await snapshot(p)
+    p.pending = {
+      head,
+      base,
+      baseBranch: 'main',
+      requests: [],
+      messages: [{ event: s.events[0], body: 'fixed' }],
+    }
+    await processSnapshot(p, s, config(), () => {})
+    assert.equal(p.status, 'refreshing')
+    assert.equal(p.pending, undefined)
+    assert.equal(read(home + '/pr.json').reviewThreads.nodes[0].isResolved, file === 'notes')
+    assert.equal(p.seen.length, file === 'notes' ? 1 : 0)
   }
 })

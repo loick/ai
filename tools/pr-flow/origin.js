@@ -223,7 +223,23 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
         evidence && decision === 'apply' && t.events[index].flowFinding,
         'Use --reproduced with evidence for an applied PR Flow finding',
       )
+    if (opt?.rejection !== undefined)
+      check(
+        decision === 'reject' &&
+          ['false-positive', 'duplicate', 'out-of-scope', 'preference', 'other'].includes(opt.rejection),
+        'Invalid rejection category',
+      )
+    if (opt?.miss !== undefined)
+      check(
+        decision === 'apply' &&
+          !t.events[index].flowFinding &&
+          ['human', 'bot', 'owner'].includes(t.events[index].source) &&
+          /^[a-z][a-z0-9-]{0,47}$/.test(opt.miss),
+        'Use --miss TOPIC for an applied external finding',
+      )
     t.answers[index] = {
+      ...(opt?.rejection ? { rejection: opt.rejection } : {}),
+      ...(opt?.miss ? { miss: opt.miss } : {}),
       decision,
       body: words.join(' '),
       ...(evidence ? { reproduction: evidence } : {}),
@@ -320,6 +336,9 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
       messages: messages.filter((m) => needsReply(m.event)),
       requests: t.requests,
       head: fix ? result : s.head,
+      branch: s.branch,
+      baseBranch: s.baseBranch,
+      ...(fix ? { previousHead: s.head, pushedAt: Date.now() } : {}),
       base: s.base,
     }
     p.findings = []
@@ -346,6 +365,7 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
         ? event.body.match(/<!-- pr-flow-finding:([a-f0-9]{16}) -->/)?.[1]
         : undefined,
       author: event.author,
+      source: event.source,
       path: event.path,
       line: event.line,
       delivery: needsReply(event) ? 'github' : 'internal',

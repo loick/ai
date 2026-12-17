@@ -162,3 +162,67 @@ test('explicit evidence stays separate from public text and rates use only attri
   assert.equal(q.documentedReproductionRate, 0.5)
   assert.ok(!JSON.stringify(metrics).includes('regression test'))
 })
+
+test('external misses and exclusive yield use explicit labels and complete usage', async () => {
+  const { externalMisses } = await import('../history.js')
+  const p = {
+    session: 'me',
+    task: {
+      claimed: true,
+      answers: [],
+      events: [
+        { flowFinding: true, thread: 't', source: 'bot' },
+        { source: 'bot', author: 'cubic', thread: 'extra' },
+      ],
+    },
+  }
+  const decide = (i, action, opt) => handleTask(p, 'me', 'decide', [i, action, 'text'], () => {}, opt)
+  await assert.rejects(decide('1', 'apply', { miss: 'cache' }))
+  await assert.rejects(decide('1', 'reject', { rejection: 'invalid' }))
+  await decide('1', 'reject', { rejection: 'duplicate' })
+  await decide('2', 'apply', { miss: 'cache' })
+  const decisions = [
+    {
+      responses: [
+        { findingId: 'a', ...p.task.answers[0] },
+        { findingId: 'b', decision: 'apply' },
+        { id: 'ext', ...p.task.events[1], ...p.task.answers[1] },
+      ],
+    },
+  ]
+  const metrics = outcomeMetrics({
+    decisions,
+    metrics: [
+      {
+        provider: 'codex',
+        name: 'test',
+        version: 'v',
+        reportedModel: 'actual',
+        publishedIds: ['a', 'b'],
+        exclusiveIds: ['b'],
+        usage: { input_tokens: 100, cached_input_tokens: 10, output_tokens: 20 },
+        ms: 100,
+      },
+    ],
+  })
+  const row = {
+    metrics,
+    externalMisses: externalMisses(decisions),
+    comparisons: [],
+    time: Date.now(),
+    repo: 'org/two',
+  }
+  save(state + '/history/two.json', row)
+  const stats = insights({ repo: row.repo })
+  const q = stats.reviewers['test/codex/actual/v'].quality
+  assert.equal(q.rejectionReasons.duplicate, 1)
+  assert.equal(q.tokensPerExclusiveAccepted, 120)
+  assert.equal(q.exclusiveAccepted, 1)
+  assert.equal(stats.missesBySource['bot/cubic/cache'], 1)
+  metrics[0].incompleteUsage = true
+  save(state + '/history/two.json', row)
+  assert.equal(
+    insights({ repo: row.repo }).reviewers['test/codex/actual/v'].quality.tokensPerAccepted,
+    null,
+  )
+})

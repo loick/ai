@@ -38,7 +38,7 @@ import { restack } from './corrections.js'
 import { migrateMemory } from './memory.js'
 import { sync, insights, recall, remember } from './history.js'
 const options = {}
-for (const key of 'pr timeout lesson reproduced repo org company since base branch author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
+for (const key of 'pr timeout lesson reproduced rejection miss repo org company since base branch author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
   ' ',
 ))
   options[key] = { type: 'string' }
@@ -56,6 +56,7 @@ const help = `pr-flow
   next | wait [--timeout SECONDS]    One queue per original session
   bind OWNER/REPO#N | release OWNER/REPO#N
   decide OWNER/REPO#N NUMBER apply|answer|reject "Reply or internal note" [--reproduced "Test or trace"]
+    [--rejection false-positive|duplicate|out-of-scope|preference|other] [--miss TOPIC]
   done OWNER/REPO#N SHA|answer|retry "Reason" [--lesson TEXT]
   activity OWNER/REPO#N    Recent progress and comment decisions
 
