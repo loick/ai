@@ -238,3 +238,80 @@ test('long CI keeps the session attached until a task arrives, respecting explic
   assert.equal(result.key, p.key)
   assert.equal(result.command, 'pr-flow next')
 })
+
+test('loop detection counts completed fixes and ignores polls, bot reports and new owner requests', async () => {
+  const p = make(85)
+  delete p.task
+  const event = { source: 'bot', path: 'x.ts', line: 9, thread: 't', body: 'Wrong count' }
+  const s = { head: 'a', base: 'b', events: [event] }
+  for (let i = 0; i < 3; i++) {
+    await enqueue(p, s, c, s.events, false)
+    assert.equal(Boolean(p.task.rootCause), i > 0)
+    await enqueue(p, s, c, s.events, false)
+    assert.equal(p.attempts?.length || 0, i)
+    p.attempts = [...(p.attempts || []), p.task.signals]
+    delete p.task
+    s.head += 'a'
+  }
+  await enqueue(p, s, c, [event, { source: 'bot', body: 'status' }], false)
+  assert.equal(p.status, 'needs-attention')
+  assert.equal(p.blockKind, 'decision')
+  assert.equal(p.task, undefined)
+  p.block = null
+  p.requests = ['try another approach']
+  await enqueue(p, s, c, s.events, false)
+  assert.equal(p.status, 'waiting-for-origin')
+  assert.ok(p.task.rootCause.repeatedIssue)
+})
+test('detect alternating issues and timestamped CI errors without blocking on shared paths alone', async () => {
+  const { signals, recurrence } = await import('../recurrence.js')
+  const finding = (issue) => signals([], [{ file: 'x.ts', line: 3, issue }])
+  const a = finding('A'),
+    b = finding('B')
+  assert.ok(recurrence([a, b, a], b).reason)
+  assert.equal(recurrence([a, b, a], finding('C')).reason, undefined)
+  assert.deepEqual(recurrence([a], b).hint.areas, ['x.ts'])
+  const failure = (i) =>
+    signals([], [], [{ workflow: 'test', logs: '2026-01-01T10:00:0' + i + '.000Z Error: bad count' }])
+  assert.ok(recurrence([failure(1), failure(2), failure(3)], failure(4)).reason)
+  const empty = signals([], [])
+  assert.equal(recurrence([empty, empty, empty], empty).reason, undefined)
+})
+
+test('per-PR limits stop at the first threshold and resume preserves lifetime counters', async () => {
+  const { budgetReached, resetBudget } = await import('../origin.js')
+  const p = { ...make(91), originRounds: 9 }
+  assert.equal(c.review.max_corrections, 10)
+  assert.equal(c.review.max_minutes, 180)
+  assert.equal(budgetReached(p, c), false)
+  p.originRounds++
+  await enqueue(p, {}, c, [], false)
+  assert.equal(p.blockKind, 'decision')
+  assert.match(p.block, /10 corrections/)
+  assert.equal(p.task, undefined)
+  resetBudget(p)
+  p.block = null
+  assert.equal(p.originRounds, 10)
+  assert.equal(budgetReached(p, c), false)
+  p.budget.started -= 180 * 60000
+  assert.equal(budgetReached(p, { review: { max_minutes: 0, max_corrections: 0 } }), false)
+  assert.equal(budgetReached(p, c), true)
+  assert.match(p.block, /180 minutes/)
+})
+
+test('expired queued work is skipped at claim time without interrupting an active correction', async () => {
+  const { nextTask, budgetReached } = await import('../origin.js')
+  const expired = { ...make(93), budget: { started: Date.now() - 10800000, baseline: 0 } }
+  expired.task.claimed = Date.now()
+  assert.equal(budgetReached(expired, c), false)
+  delete expired.task.claimed
+  const other = make(94)
+  persist(expired)
+  try {
+    const result = await nextTask(() => [expired], jobFile, persist, 'owner')
+    assert.ok(result.attention[0].commands.includes('pr-flow resume ' + expired.key))
+    assert.deepEqual(ordered([...list(), other], 'owner').map(p => p.key), [other.key])
+  } finally {
+    fs.unlinkSync(jobFile(expired.key))
+  }
+})

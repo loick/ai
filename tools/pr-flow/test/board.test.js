@@ -187,3 +187,16 @@ test('retry stays amber without adding a blocked PR', () => {
   assert.match(text, /\x1b\[1;93m/)
   assert.doesNotMatch(text, /BLOCKED|\x1b\[1;91m/)
 })
+
+test('CI, merge queue and recently merged PRs have distinct colors', () => {
+  const pr = { ...data.prs[0], block: null }
+  const draw = (status, time) => renderBoard({
+    ...data, prs: [{ ...pr, status }], lastMerge: { key: 'org/repo#2', time },
+  }, { color: true })
+  const ci = draw('waiting-for-ci', Date.now())
+  assert.ok(ci.includes('\x1b[1;95mWaiting for CI'))
+  assert.ok(ci.includes('\x1b[1;92mMerged · org/repo#2'))
+  const queue = draw('in-merge-queue', Date.now() - 300_000)
+  assert.ok(queue.includes('\x1b[1;94mIn merge queue'))
+  assert.ok(!queue.includes('Merged ·'))
+})

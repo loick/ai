@@ -157,6 +157,8 @@ export const defaults = {
     publish: true,
     reduce_reviewers: true,
     minimum_severity_by_round: ['nit', 'nit', 'medium', 'medium', 'high'],
+    max_corrections: 10,
+    max_minutes: 180,
     wait_for_ci: true,
     ci_start_grace_seconds: 60,
     ci_alert_seconds: 1800,
@@ -222,6 +224,8 @@ export function config(repo) {
     apply(layer)
   }
   delete c.review.max_rounds // Ignore legacy limits in existing profiles.
+  for (const key of ['max_corrections', 'max_minutes'])
+    check(Number.isSafeInteger(c.review[key]) && c.review[key] >= 0, 'Invalid review.' + key)
   if (c.company !== null) safeName(c.company)
   for (const n of [
     c.review.ci_alert_seconds,
@@ -289,7 +293,7 @@ export function setConfig(key, value, repo) {
   const file =
     configDir + (repo ? '/repositories/github.com/' + repoName(repo) + '.yaml' : '/config.yaml')
   let data = yaml(file)
-  check(key !== 'review.max_rounds', 'Round counts are informational. Use pause to stop watching.')
+  check(key !== 'review.max_rounds', 'Use review.max_corrections instead.')
   const parts = key.split('.').map(safeName)
   let layer = parse(value)
   for (const k of parts.reverse()) layer = { [k]: layer }

@@ -527,7 +527,7 @@ test('Linear creates one parent and reuses a child across retries', async () => 
     delete process.env.LINEAR_API_KEY
   }
 })
-test('rounds are uncapped while external auto-merge and stack conflicts remain hard stops', async () => {
+test('legacy display counts do not trigger correction limits and external auto-merge and stack conflicts remain hard stops', async () => {
   const { enqueue } = await import('../origin.js')
   const { processSnapshot } = await import('../watcher.js')
   const p = { key: 'acme/demo#92', rounds: 99, limit: 8, requests: [] }

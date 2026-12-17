@@ -1,3 +1,4 @@
+import { recurrence, signals } from './recurrence.js'
 import { gh, verifiedWrite } from './recovery.js'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { check, config, files, git, hash, locked, read, state } from './store.js'
@@ -36,7 +37,30 @@ export function ordered(prs, session) {
     )
 }
 
+export function resetBudget(p) {
+  p.budget = { started: Date.now(), baseline: p.originRounds || 0 }
+  delete p.budgetReached
+}
+
+export function budgetReached(p, c) {
+  if (p.task?.claimed) return false
+  const { max_corrections: rounds, max_minutes: minutes } = c.review
+  const used = (p.originRounds || 0) - (p.budget?.baseline || 0)
+  const elapsed = Date.now() - (p.budget?.started ?? Date.now())
+  const reason = rounds && used >= rounds
+    ? rounds + ' corrections completed'
+    : minutes && elapsed >= minutes * 60000
+      ? minutes + ' minutes elapsed'
+      : null
+  if (!reason) return false
+  delete p.task
+  p.budgetReached = true
+  stop(p, 'PR limit reached · ' + reason)
+  return true
+}
+
 export async function enqueue(p, s, c, events, failed) {
+  if (budgetReached(p, c)) return
   const signature = hash(JSON.stringify([fingerprint(s), p.requests, p.findings]))
   if (p.task?.signature === signature) {
     p.status = 'waiting-for-origin'
@@ -51,7 +75,17 @@ export async function enqueue(p, s, c, events, failed) {
     p.proposal = 'Investigate failing workflow on base before opening a separate fix.'
     return stop(p, 'Base also fails. Inspect and consider a separate PR.')
   }
+  const current = signals(events, p.findings, evidence?.failures)
+  const { hint, reason } = recurrence(p.attempts || [], current)
+  const freshRequest = integration || p.requests.length || events.some((e) => e.source === 'owner')
+  if (reason && !freshRequest && !p.resumeLoop) {
+    p.loopReason = reason
+    progress(p, c, 'Repeated work · ' + reason)
+    return stop(p, reason)
+  }
   p.task = {
+    signals: current,
+    rootCause: hint,
     signature,
     integration,
     created: Date.now(),
@@ -123,83 +157,90 @@ export function nextTask(list, jobFile, persist, session) {
     'origin:' + session,
     async () => {
       const active = list()
-      const first = ordered(active, session)[0]
-      if (!first) {
-        const attention = active
-          .filter((p) => p.session === session && (p.block || p.paused))
-          .map((p) => {
-            const actions = ['show']
-            if (p.paused) actions.push('resume')
-            if (!p.paused) actions.push('takeover', 'pause')
+      for (const first of ordered(active, session)) {
+        const result = await locked(
+          first.key,
+          async () => {
+            const p = check(read(jobFile(first.key)), 'PR closed')
+            check(ordered([p], session).length, 'Task changed. Run pr-flow next again')
+            if (budgetReached(p, config(p.repo))) {
+              persist(p)
+              Object.assign(first, p)
+              return null
+            }
+            const task = p.task
+            check(
+              !task.events.some((e) => manualFeedback(p.snapshot, e)),
+              'Human feedback entered this task. Preserve changes, release and refresh.',
+            )
+            check(task.revision === fingerprint(p.snapshot), 'Revision changed. Release and refresh')
+            if (task.integration && !task.claimed) await fetchRefs(p, p.snapshot)
+            const evidence = task.failed
+              ? await ciEvidence(p, p.snapshot).catch((error) => {
+                  if (!task.integration) throw error
+                  return { reason: 'CI evidence unavailable. Check again after integration.' }
+                })
+              : null
+            if (!task.claimed) {
+              await fresh(p, p.snapshot)
+              task.claimed = Date.now()
+              p.status = 'with-origin'
+              progress(p, config(p.repo), 'Original agent claimed correction')
+              persist(p)
+            }
             return {
               key: p.key,
-              status: p.status,
-              reason: p.block,
-              rounds: p.rounds,
-              findings: p.findings?.length,
-              commands: actions.map((action) => 'pr-flow ' + action + ' ' + p.key),
+              root: p.root,
+              branch: p.branch,
+              head: task.head,
+              base: task.base,
+              baseBranch: p.snapshot.baseBranch,
+              integration: task.integration,
+              previousReplies: p.pending?.messages
+                .filter((m) => !manualFeedback(p.snapshot, m.event))
+                .map((m) => ({
+                  id: m.event.id,
+                  decision: m.decision,
+                  body: m.body,
+                })),
+              mode: p.mode,
+              url: p.url,
+              intent: p.intent,
+              decisions: p.decisions.slice(-20),
+              requests: task.requests,
+              findings: p.findings,
+              ci: evidence,
+              rootCause: task.rootCause,
+              publicRepliesRequired: task.events.filter(needsReply).length,
+              comments: task.events.map((event, i) => ({
+                number: i + 1,
+                ...event,
+                delivery: needsReply(event) ? 'github' : 'internal',
+                staged: task.answers[i],
+              })),
             }
-          })
-        return { task: null, attention }
+          },
+          5000,
+        )
+        if (result) return result
       }
-      return locked(
-        first.key,
-        async () => {
-          const p = check(read(jobFile(first.key)), 'PR closed')
-          check(ordered([p], session).length, 'Task changed. Run pr-flow next again')
-          const task = p.task
-          check(
-            !task.events.some((e) => manualFeedback(p.snapshot, e)),
-            'Human feedback entered this task. Preserve changes, release and refresh.',
-          )
-          check(task.revision === fingerprint(p.snapshot), 'Revision changed. Release and refresh')
-          if (task.integration && !task.claimed) await fetchRefs(p, p.snapshot)
-          const evidence = task.failed
-            ? await ciEvidence(p, p.snapshot).catch((error) => {
-                if (!task.integration) throw error
-                return { reason: 'CI evidence unavailable. Check again after integration.' }
-              })
-            : null
-          if (!task.claimed) {
-            await fresh(p, p.snapshot)
-            task.claimed = Date.now()
-            p.status = 'with-origin'
-            progress(p, config(p.repo), 'Original agent claimed correction')
-            persist(p)
-          }
+      const attention = active
+        .filter((p) => p.session === session && (p.block || p.paused))
+        .map((p) => {
+          const actions = ['show']
+          if (p.loopReason || p.budgetReached) actions.push('resume')
+          if (p.paused) actions.push('resume')
+          if (!p.paused) actions.push('takeover', 'pause')
           return {
             key: p.key,
-            root: p.root,
-            branch: p.branch,
-            head: task.head,
-            base: task.base,
-            baseBranch: p.snapshot.baseBranch,
-            integration: task.integration,
-            previousReplies: p.pending?.messages
-              .filter((m) => !manualFeedback(p.snapshot, m.event))
-              .map((m) => ({
-                id: m.event.id,
-                decision: m.decision,
-                body: m.body,
-              })),
-            mode: p.mode,
-            url: p.url,
-            intent: p.intent,
-            decisions: p.decisions.slice(-20),
-            requests: task.requests,
-            findings: p.findings,
-            ci: evidence,
-            publicRepliesRequired: task.events.filter(needsReply).length,
-            comments: task.events.map((event, i) => ({
-              number: i + 1,
-              ...event,
-              delivery: needsReply(event) ? 'github' : 'internal',
-              staged: task.answers[i],
-            })),
+            status: p.status,
+            reason: p.block,
+            rounds: p.rounds,
+            findings: p.findings?.length,
+            commands: actions.map((action) => 'pr-flow ' + action + ' ' + p.key),
           }
-        },
-        5000,
-      )
+        })
+      return { task: null, attention }
     },
     5000,
   )
@@ -395,6 +436,9 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
     })),
   })
   if (!reportsOnly) {
+    if (t.signals) p.attempts = [...(p.attempts || []), t.signals].slice(-3)
+    delete p.resumeLoop
+    delete p.loopReason
     p.originRounds = (p.originRounds || 0) + 1
     p.rounds++
   }

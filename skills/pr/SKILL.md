@@ -1,6 +1,6 @@
 ---
 name: pr
-description: Use when asked to open, create, or publish a pull request ("fais une PR", "ouvre une draft"), or write a PR description. For build-and-publish requests, register planned work before implementation. Use PR Flow only for publication workflows.
+description: Use when asked to open, create, or publish a pull request ("fais une PR", "ouvre une draft"), run a series of PRs ("enchaîne les PR en //"), or write a PR description. For build-and-publish requests, register planned work before implementation. Use PR Flow only for publication workflows.
 ---
 
 # Create and follow a PR
@@ -12,6 +12,17 @@ For publication, run from the target repository. Use `pr-flow config show --effe
 When the user authorizes automated PR follow-up, carry that scope into pr-watch in this session. It covers in-scope corrective pushes, public replies to reviews and resolution of handled threads on those PRs. Do not request the same permission again per PR, reviewer or round. Honor narrower instructions, publication-only requests and host approval requirements. Separate PRs and merging require their own authorization.
 
 Before coding, register the intended work on the local board. For a known series, run `pr-flow plan --initiative NAME "First title" "Second title"` once with all authorized batch titles in order. Keep the returned IDs. Use one stable, distinct name per batch. If the split is unknown, record only the current item. Planning never creates tickets, branches or PRs.
+
+## Parallel development
+
+Build sequentially unless the user requests parallel PR development ("en //", "en parallèle", "in parallel"). Use the requested concurrency for this series only, defaulting to two simultaneous builds when unspecified. Limit by available host capacity. If delegation is unavailable or prohibited, explain and proceed sequentially. PRs awaiting CI, review or merge do not occupy build slots.
+
+- The original session plans once and runs steps 1–2 through `begin` for each eligible item. Pick independent items in plan order. Serialize overlapping edits and wait for a dependent item's parent to be published with a usable base. Honor any explicit merge prerequisites.
+- Assign one implementation subagent per active item in its own unlocked worktree and branch. Give it the scope, acceptance criteria, base, constraints and relevant lessons. It implements, tests and commits locally under step 2, then returns the worktree, branch, SHA, test results and risks. No further delegation, push, tickets, PR Flow commands or review follow-up by workers.
+- As each worker finishes, verify its branch, SHA and diff in that worktree. The original session performs steps 3–6 there, including publication and session binding. Keep blocked work isolated. Before refilling each slot, run step 1 and drain actionable corrections in the original session. Never interrupt other active builds or wait for the entire group to finish before refilling.
+- Keep one watcher. Use step 7 for the whole session once no builds are running or eligible. Recheck dependent work when a parent progresses.
+
+## Publication workflow
 
 1. For a batch, run `pr-flow checkpoint --initiative NAME` before starting each subsequent item. If origin lists tasks, follow pr-watch and run pr-flow next in this session before the next batch. Never claim a different conversation’s PR. Use the same session throughout. Check lessons only for the current initiative. Surface recurring problems that change the migration strategy before proceeding. Waiting on CI or another human alone never stalls the batch.
 2. Immediately run `pr-flow begin ID --branch BRANCH --author PROVIDER` for the selected item. For a single PR replace ID with `--title "Short public-safe title"`. Use the intended feature branch, even if it has yet to be created, and pass `--session` when known. Work on that same branch. Implement the authorized change. Commit only intended files, respecting repository hooks. Leave routine lint and type checking to those hooks. Use a fresh branch or worktree per PR. A dependent branch uses its actual parent as base.

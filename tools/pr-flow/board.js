@@ -127,6 +127,8 @@ export function renderBoard(
       blocked ? red : decisions || retries ? amber : '1',
     )
     if (!watcher && prs.length) row('Start watching · pr-flow start', amber)
+    if (data.lastMerge && Date.now() - data.lastMerge.time < 300_000)
+      row('Merged · ' + data.lastMerge.key, green)
     if (!live) row('Live view · pr-flow board')
     if (error) row('Last watcher error · ' + error.message, red)
     if (historyError) row('History sync deferred · pr-flow sync', amber)
@@ -169,11 +171,11 @@ export function renderBoard(
           ? amber
           : p.status === 'ready-for-you'
             ? green
-            : ['waiting-for-ci', 'ci-delayed', 'waiting-for-reviewer', 'in-merge-queue'].includes(
-                  p.status,
-                )
-              ? '1;95'
-              : blue
+            : p.status === 'in-merge-queue'
+              ? '1;94'
+              : ['waiting-for-ci', 'ci-delayed', 'waiting-for-reviewer'].includes(p.status)
+                ? '1;95'
+                : blue
     const link = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(p.url) ? p.url : null
     card(accent, (row) => {
       row(
@@ -257,6 +259,9 @@ export function renderBoard(
         } else {
           row('Reason · ' + p.block, accent)
           row('Inspect · pr-flow show ' + p.key, amber)
+          if (p.budgetReached) row('Restart limits · pr-flow resume ' + p.key, amber)
+          if (p.loopReason)
+            row('Continue once · pr-flow resume ' + p.key + ' · or take over manually', amber)
           if (
             /failed to delete .*worktrees.*Directory not empty|Review rebase or restack/.test(p.block) &&
             !p.parent

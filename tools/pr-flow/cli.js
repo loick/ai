@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import { incident } from './diagnostics.js'
 import { recovering, withRecovery } from './recovery.js'
-import { handleTask, nextTask, sessionFor, waitForWork } from './origin.js'
+import { handleTask, nextTask, resetBudget, sessionFor, waitForWork } from './origin.js'
 import { renderBoard } from './board.js'
 import { planWork, begin, dropWork, workRows, stage } from './work.js'
 import { initialize } from './init.js'
@@ -89,6 +89,7 @@ function rows() {
   const tracked = list()
   return {
     ...workRows(tracked, queue),
+    lastMerge: read(state + '/last-merge.json'),
     watcher: running(),
     error: read(state + '/watcher-error.json'),
     historyError: read(state + '/history-error.json'),
@@ -145,6 +146,8 @@ function rows() {
         p.snapshot?.flowReviews?.length || 0,
         p.privateReviewRounds || 0,
       ),
+      loopReason: p.loopReason,
+      budgetReached: p.budgetReached,
       blockKind: p.block ? p.blockKind : null,
       mode: p.mode,
       block: p.block,
@@ -211,6 +214,11 @@ async function control(key) {
           p.block = null
           break
         case 'resume':
+          if (p.budgetReached) resetBudget(p)
+          if (p.loopReason) {
+            p.resumeLoop = true
+            delete p.loopReason
+          }
           p.paused = false
           p.block = null
           delete p.proposal

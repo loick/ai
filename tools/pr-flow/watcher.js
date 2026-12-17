@@ -22,7 +22,7 @@ import {
 import { localWork, published } from './work.js'
 import { review } from './review.js'
 import { snapshot, fetchRefs, advance, manualFeedback, humanReview } from './github.js'
-import { enqueue, ordered } from './origin.js'
+import { budgetReached, enqueue, ordered, resetBudget } from './origin.js'
 import { stop, finishResponses } from './corrections.js'
 import { archive, remember, recall, flushHistory } from './history.js'
 import { record, initiative } from './publish.js'
@@ -138,6 +138,7 @@ export async function register(ctx, number, opt = {}, prior) {
     p.parent = opt.stack || list().find((x) => x.repo === repo && x.branch === s.baseBranch)?.key
     p.snapshot = s
     p.ciWait = { head: s.head, since: Date.now() }
+    resetBudget(p)
     progress(p, c, 'Tracking started')
     persist(p)
     await published(p)
@@ -284,6 +285,7 @@ export async function processSnapshot(p, s, c, saveNow) {
     await finishResponses(p, s, saveNow, c, true)
     return
   }
+  if (budgetReached(p, c)) return
   const ctx = { ...p, c }
   const started = Date.now()
   if (
@@ -396,6 +398,7 @@ export async function processSnapshot(p, s, c, saveNow) {
     return
   }
   p.attempts = []
+  delete p.resumeLoop
   p.status = await advance(p, s)
 }
 function reportComments(p, c, s) {
@@ -424,6 +427,7 @@ async function pollPR(key, manual) {
     const p = read(jobFile(key))
     if (!p) return
     upgradeRounds(p)
+    if (!p.budget) resetBudget(p)
     const c = config(p.repo)
     if (
       !manual &&
@@ -441,6 +445,13 @@ async function pollPR(key, manual) {
         progress(p, c, s.closed)
         if (s.closedAt) p.snapshot = { ...p.snapshot, createdAt: s.createdAt, closedAt: s.closedAt }
         archive(p, c, s.closed)
+        if (s.closed === 'MERGED') {
+          try {
+            save(state + '/last-merge.json', { key: p.key, time: Date.now() })
+          } catch {
+            console.error('Could not update the last merge on the board')
+          }
+        }
         for (const file of [
           record(p.repo, p.branch),
           jobFile(key),
