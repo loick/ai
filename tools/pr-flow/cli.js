@@ -96,6 +96,7 @@ function rows() {
       title: p.snapshot?.title,
       status: p.status,
       draft: p.snapshot?.draft,
+      mergeQueue: p.snapshot?.mergeQueue ?? null,
       reviewedCurrent: Boolean(
         p.reviewed && p.reviewed === p.snapshot?.head && p.reviewBase === p.snapshot?.base,
       ),

@@ -96,7 +96,13 @@ async function waitForSession(list, running, session, seconds) {
         (p) =>
           p.block ||
           p.paused ||
-          ['ready-for-you', 'waiting-for-reviewer', 'ci-delayed', 'merge-requested'].includes(p.status),
+          [
+            'ready-for-you',
+            'waiting-for-reviewer',
+            'ci-delayed',
+            'merge-requested',
+            'in-merge-queue',
+          ].includes(p.status),
       )
     )
       return { watcher: running(), prs: mine.map(({ key, status, block }) => ({ key, status, block })) }

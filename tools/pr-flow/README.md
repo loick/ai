@@ -103,6 +103,8 @@ pr-flow stop
 
 Cross-session requests are queued on disk. A successful takeover suspends automation for the PR. If a writer is busy, wait for takeover to succeed before editing. The lock protects cooperating clients on this machine. A separate clone on another computer cannot see it. Use a single watcher machine. Local branches in your development checkout can lag behind watcher commits. Fetch before manual work.
 
+While GitHub reports a merge queue entry, the board shows its position and queue checks separately from PR checks. The watcher continues polling and defers corrections and merge requests until the PR leaves the queue.
+
 The detached watcher exits after the last PR closes. Stop prevents automatic restarts until start. In-flight operations finish. Reboot requires start or another registration. Tick explicitly runs work even when background polling is stopped. Checkpoint reads local state and prioritizes existing PRs in your session across repositories before the next batch. Follow the build flag, handle attention items that affect your next change and never interrupt a batch in flight. Any agent bypassing the skill must call checkpoint itself.
 
 Requests, existing work, local reviews and opt-in comparisons are prioritized in that order. Waiting tasks age. Five simultaneous model invocations globally and three per PR by default. Each PR has a single writer. These limits apply to CLI children, independently of interactive development sessions. GitHub reads and session updates do not consume slots.

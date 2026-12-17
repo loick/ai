@@ -154,6 +154,7 @@ export function renderBoard(
     verifying: 'Verifying push',
     refreshing: 'Refreshing GitHub',
     'merge-requested': 'Merge requested',
+    'in-merge-queue': 'In merge queue',
   }
   for (const p of [...prs].sort((a, b) => priority(a) - priority(b))) {
     const waiting = decision(p)
@@ -163,7 +164,7 @@ export function renderBoard(
         ? red
         : p.status === 'ready-for-you'
           ? green
-          : ['waiting-for-ci', 'ci-delayed', 'waiting-for-reviewer'].includes(p.status)
+          : ['waiting-for-ci', 'ci-delayed', 'waiting-for-reviewer', 'in-merge-queue'].includes(p.status)
             ? '1;95'
             : blue
     const link = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(p.url) ? p.url : null
@@ -177,7 +178,11 @@ export function renderBoard(
               : labels[p.status] || p.status.replaceAll('-', ' '),
           p.key,
           p.draft ? 'Draft' : null,
-          p.mode === 'auto-merge' ? 'Auto-merge' : null,
+          p.mergeQueue
+            ? 'Queue position ' + p.mergeQueue.position
+            : p.mode === 'auto-merge'
+              ? 'Auto-merge'
+              : null,
         ]
           .filter(Boolean)
           .join('  ·  '),
@@ -185,7 +190,19 @@ export function renderBoard(
       )
       row(p.title, '1')
       row(p.url, '4;96', link)
-      if (p.conflict) row('Merge conflict · base integration required', amber)
+      if (p.mergeQueue) {
+        const state =
+          p.mergeQueue.state === 'AWAITING_CHECKS'
+            ? 'Waiting for queue checks'
+            : p.mergeQueue.state.toLowerCase().replaceAll('_', ' ')
+        row(
+          'GitHub merge queue · ' +
+            state +
+            ' · since ' +
+            new Date(p.mergeQueue.enqueuedAt).toLocaleTimeString(),
+          accent,
+        )
+      } else if (p.conflict) row('Merge conflict · base integration required', amber)
       else if (p.behind) row('Behind base · update required', amber)
       if (p.cleanupWarning) row(p.cleanupWarning, amber)
       if (p.block) {
@@ -212,7 +229,7 @@ export function renderBoard(
         }
       }
       row(
-        'CI ' +
+        (p.mergeQueue ? 'PR checks ' : 'CI ') +
           (p.ci || 'unknown') +
           '   /   Review ' +
           (p.reviewedCurrent ? 'current' : p.status === 'reviewing' ? 'running' : 'unconfirmed') +

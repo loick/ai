@@ -410,6 +410,21 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await cli('approve', key)
   await cli('tick')
   assert.match(calls(), /pr merge/)
+  const merges = calls().match(/pr merge/g).length
+  pr.mergeQueueEntry = { position: 1, state: 'AWAITING_CHECKS', enqueuedAt: '2026-12-17T10:45:58Z' }
+  save(temp + '/pr.json', pr)
+  await cli('tick')
+  assert.equal((await json('status', '--json')).prs[0].status, 'in-merge-queue')
+  pr.autoMergeRequest = { enabledAt: 'now' }
+  pr.commits.nodes[0].commit.statusCheckRollup.state = 'PENDING'
+  save(temp + '/pr.json', pr)
+  await cli('tick')
+  const board = await cli('board', '--once')
+  assert.match(board, /In merge queue/)
+  assert.match(board, /Queue position 1/)
+  assert.match(board, /Waiting for queue checks/)
+  assert.doesNotMatch(board, /Auto-merge|Waiting for CI|BLOCKED/)
+  assert.equal(calls().match(/pr merge/g).length, merges)
   pr.state = 'MERGED'
   save(temp + '/pr.json', pr)
   await cli('tick')

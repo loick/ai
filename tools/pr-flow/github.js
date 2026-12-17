@@ -4,7 +4,7 @@ const query = `query($owner:String!,$repo:String!,$number:Int!){
  viewer{login}
  repository(owner:$owner,name:$repo){pullRequest(number:$number){
  id url title body createdAt closedAt state isDraft isCrossRepository author{login} headRefName headRefOid baseRefName baseRefOid
- mergeable mergeStateStatus reviewDecision autoMergeRequest{enabledAt}
+ mergeable mergeStateStatus reviewDecision autoMergeRequest{enabledAt} mergeQueueEntry{position state enqueuedAt}
  commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:1){
    checkRunCountsByState{state count} statusContextCountsByState{state count}
  } }}}}
@@ -126,6 +126,7 @@ export async function snapshot(p) {
     clean: pr.mergeStateStatus === 'CLEAN',
     changes: pr.reviewDecision === 'CHANGES_REQUESTED',
     armed: !!pr.autoMergeRequest,
+    mergeQueue: pr.mergeQueueEntry ?? null,
     threads: open.length,
     events,
   }
@@ -153,7 +154,7 @@ export const fingerprint = (s) =>
 export async function fresh(p, s) {
   const current = await snapshot(p)
   check(
-    !current.closed && fingerprint(current) === fingerprint(s),
+    !current.closed && !current.mergeQueue && fingerprint(current) === fingerprint(s),
     'PR changed during work. Refresh required.',
   )
   return current
@@ -263,6 +264,7 @@ export function ready(p, s) {
     s.threads ||
     s.conflict ||
     s.behind ||
+    s.mergeQueue ||
     s.armed ||
     p.requests.length
   )

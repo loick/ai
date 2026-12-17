@@ -61,6 +61,7 @@ async function responseSnapshot(p, s) {
   const current = await snapshot(p)
   check(
     !current.closed &&
+      !current.mergeQueue &&
       !current.armed &&
       current.head === s.head &&
       current.base === s.base &&

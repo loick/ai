@@ -206,6 +206,10 @@ async function queueIntegration(p, s, c) {
 export async function processSnapshot(p, s, c, saveNow) {
   if (s.closed) return
   check(!p.branch || p.branch === s.branch, 'Branch renamed. Check ownership before registering again.')
+  if (s.mergeQueue) {
+    p.status = 'in-merge-queue'
+    return
+  }
   check(!s.armed, 'External auto-merge enabled. Disable before automated corrections.')
   check(!p.pendingPush && !p.replyInProgress, 'Uncertain remote result. Inspect before resuming.')
   if (p.publishing) {
@@ -262,7 +266,7 @@ export async function processSnapshot(p, s, c, saveNow) {
       (incremental ? p.reviewed : s.base) + '...' + s.head,
     )
     const { round, levels } = reviewPolicy(p, s, c)
-    ctx.reviewRound=round
+    ctx.reviewRound = round
     ctx.reviewLevels = levels
     ctx.onReviewStart = (count) =>
       progress(
@@ -296,6 +300,10 @@ export async function processSnapshot(p, s, c, saveNow) {
     if (!c.review.publish) progress(p, c, 'Review complete · ' + p.findings.length + ' findings')
     Object.assign(s, latest)
     reportComments(p, c, s)
+    if (s.mergeQueue) {
+      p.status = 'in-merge-queue'
+      return
+    }
     if (s.armed || s.branch !== p.branch || (p.parent && (s.conflict || s.behind))) {
       return stop(p, 'PR changed during review. Inspect merge state before proceeding.')
     }
@@ -398,7 +406,7 @@ export async function tickOne(key, manual = false) {
           saveNow()
           fs.unlinkSync(file)
         }
-        if (p.task?.claimed) {
+        if (p.task?.claimed && !s.mergeQueue) {
           if (p.pendingPush) stop(p, 'Uncertain push. Inspect remote before reconcile')
           else p.status = 'with-origin'
         } else await processSnapshot(p, s, c, saveNow)

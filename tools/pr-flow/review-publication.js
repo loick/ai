@@ -212,6 +212,7 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
     latest.conflict ||
     latest.behind ||
     latest.armed ||
+    latest.mergeQueue ||
     latest.branch !== s.branch
   )
     return null
