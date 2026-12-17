@@ -17,16 +17,22 @@ const hook = (session_id, hook_event_name, stop_hook_active = false) =>
     encoding: 'utf8',
   })
 
-test('only the originating conversation gets its notification once', () => {
+test('routine activity stays local and current alerts are shown once per PR', () => {
   progress(p, c, 'Accepted · ' + summarize([{ author: 'cubic-dev-ai', line: 9, body: 'private' }]))
+  assert.match(p.activity.at(-1).text, /Accepted · @cubic-dev-ai L9/)
+  assert.equal(hook('origin', 'Stop'), '')
+  const job = { ...p, status: 'needs-attention' }
+  const file = state + '/prs/one.json'
+  save(file, job)
+  for (let i = 0; i < 5; i++) progress(job, c, 'private', { alert: true })
   assert.equal(hook('other', 'Stop'), '')
   assert.equal(hook('origin', 'PreToolUse'), '')
   const result = JSON.parse(hook('origin', 'UserPromptSubmit'))
-  assert.match(result.systemMessage, /Accepted · @cubic-dev-ai L9/)
-  assert.doesNotMatch(result.systemMessage, /private/)
+  assert.equal(result.systemMessage, 'PR Flow · owner/app#1 · pr-flow show owner/app#1')
   assert.equal(hook('origin', 'Stop'), '')
-  progress(p, c, 'Ready')
-  assert.match(hook('origin', 'Stop'), /Ready/)
+  progress(job, c, 'blocked', { alert: true })
+  save(file, { ...job, paused: true })
+  assert.equal(hook('origin', 'Stop'), '')
 })
 
 test('origin hook only offers waiting tasks in the matching conversation', () => {
@@ -50,7 +56,7 @@ test('origin hook only offers waiting tasks in the matching conversation', () =>
   assert.equal(hook('origin', 'Stop'), '')
 })
 
-test('legacy notification scripts are ignored while the conversation keeps receiving updates', async () => {
+test('legacy notification scripts are ignored and routine updates stay local', async () => {
   const { config, configDir } = await import('../store.js')
   const command = home + '/legacy'
   fs.writeFileSync(command, '#!/bin/sh\ntouch "' + home + '/unexpected"\n', { mode: 0o700 })
@@ -58,6 +64,6 @@ test('legacy notification scripts are ignored while the conversation keeps recei
   const effective = config()
   assert.deepEqual(effective.notifications, { progress: true })
   progress(p, effective, 'Complete')
-  assert.match(hook('origin', 'Stop'), /Complete/)
+  assert.equal(hook('origin', 'Stop'), '')
   assert.equal(fs.existsSync(home + '/unexpected'), false)
 })

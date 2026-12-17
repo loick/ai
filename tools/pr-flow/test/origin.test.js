@@ -218,3 +218,23 @@ test('only legacy round limits resume automatically and cumulative counts surviv
   assert.equal(paused.paused, true)
   assert.equal(other.block, 'Uncertain push')
 })
+
+test('long CI keeps the session attached until a task arrives, respecting explicit timeouts', async () => {
+  const p = make(88)
+  const delayed = { ...p, status: 'ci-delayed', task: undefined }
+  const checkNow = await waitForWork(
+    () => [delayed],
+    () => 1,
+    'owner',
+    0,
+  )
+  assert.equal(checkNow.prs[0].status, 'ci-delayed')
+  let count = 0
+  const result = await waitForWork(
+    () => [++count === 1 ? delayed : p],
+    () => 1,
+    'owner',
+  )
+  assert.equal(result.key, p.key)
+  assert.equal(result.command, 'pr-flow next')
+})

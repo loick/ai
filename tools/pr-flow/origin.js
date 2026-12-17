@@ -80,33 +80,39 @@ export function waitForWork(list, running, session, seconds) {
 
 async function waitForSession(list, running, session, seconds) {
   check(
-    Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= 3600,
+    seconds === undefined || (Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= 3600),
     'Use a timeout from 0 to 3600 seconds',
   )
-  const until = Date.now() + seconds * 1000
+  const until = Date.now() + (seconds ?? 900) * 1000
   for (;;) {
     const mine = list().filter((p) => p.session === session)
     const task = ordered(mine, session)[0]
     if (task) return { key: task.key, status: task.status, command: 'pr-flow next' }
+    // A caller-supplied deadline is strict. The default wait stays attached
+    // through long checks without waking the model or polling GitHub.
+    const followActive =
+      seconds === undefined &&
+      mine.some(
+        (p) =>
+          !p.block &&
+          !p.paused &&
+          ['waiting-for-ci', 'ci-delayed', 'reviewing', 'verifying', 'refreshing'].includes(p.status),
+      )
     if (
       !mine.length ||
       !running() ||
-      Date.now() >= until ||
+      (!followActive && Date.now() >= until) ||
       mine.every(
         (p) =>
           p.block ||
           p.paused ||
-          [
-            'ready-for-you',
-            'waiting-for-reviewer',
-            'ci-delayed',
-            'merge-requested',
-            'in-merge-queue',
-          ].includes(p.status),
+          ['ready-for-you', 'waiting-for-reviewer', 'merge-requested', 'in-merge-queue'].includes(
+            p.status,
+          ),
       )
     )
       return { watcher: running(), prs: mine.map(({ key, status, block }) => ({ key, status, block })) }
-    await sleep(Math.min(1000, until - Date.now()))
+    await sleep(followActive ? 1000 : Math.min(1000, until - Date.now()))
   }
 }
 

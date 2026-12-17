@@ -22,9 +22,9 @@ export function progress(p, c, message, { alert = false } = {}) {
   const entry = { time: Date.now(), text }
   p.activity = [...(p.activity || []), entry].slice(-50)
   try {
-    if (p.session) {
+    if (p.session && alert && ['needs-attention', 'ready-for-you'].includes(p.status)) {
       const dir = folder(p.session)
-      save(dir + '/' + entry.time + '-' + randomUUID() + '.json', entry)
+      save(dir + '/' + entry.time + '-' + randomUUID() + '.json', { key: p.key, status: p.status })
       for (const f of files(dir).sort().slice(0, -50)) fs.rmSync(f, { force: true })
     }
   } catch {
@@ -32,20 +32,30 @@ export function progress(p, c, message, { alert = false } = {}) {
   }
 }
 
-export function consume(session) {
+export function consume(session, jobs) {
   if (typeof session !== 'string' || !session) return
   if (!fs.existsSync(folder(session))) return
   const release = claim('progress:' + session)
   if (!release) return
   try {
     const pending = files(folder(session)).sort()
-    const lines = pending
-      .map((f) => read(f))
-      .filter(Boolean)
-      .map((e) => e.text)
-    if (!lines.length) return
-    for (const f of pending) fs.rmSync(f, { force: true })
-    return { systemMessage: 'PR Flow\n' + lines.join('\n').slice(-8500) }
+    const alerts = new Set()
+    for (const file of pending) {
+      const entry = read(file)
+      fs.rmSync(file, { force: true })
+      // Ignore old activity logs, stale alerts and PRs that changed sessions.
+      const job = jobs.find((p) => p.session === session && p.key === entry?.key)
+      if (!job || job.paused || job.status !== entry.status) continue
+      if (job.status === 'needs-attention') alerts.add(job.key + ' · pr-flow show ' + job.key)
+      if (job.status === 'ready-for-you') alerts.add(job.key + ' · Ready for review')
+    }
+    if (alerts.size)
+      return {
+        systemMessage:
+          'PR Flow · ' +
+          [...alerts].slice(0, 3).join(' · ') +
+          (alerts.size > 3 ? ' · More in pr-flow board' : ''),
+      }
   } finally {
     release()
   }

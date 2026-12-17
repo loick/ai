@@ -7,10 +7,10 @@ try {
   const input = JSON.parse(fs.readFileSync(0, 'utf8'))
   const { session_id: session, hook_event_name: event } = input
   if (session && !input.agent_id && ['UserPromptSubmit', 'Stop'].includes(event)) {
-    const result = consume(session) || {}
     const jobs = files(state + '/prs')
       .map((f) => read(f))
       .filter(Boolean)
+    const result = consume(session, jobs) || {}
     const p = ordered(jobs, session)[0]
     if (p && !p.task.claimed) {
       // Only fixed instructions cross the hook boundary. GitHub text stays in the task.

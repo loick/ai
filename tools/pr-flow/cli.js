@@ -235,7 +235,12 @@ async function main() {
     case 'next':
       return nextTask(list, jobFile, persist, sessionFor(opt.session))
     case 'wait':
-      return waitForWork(list, running, sessionFor(opt.session), Number(opt.timeout ?? 900))
+      return waitForWork(
+        list,
+        running,
+        sessionFor(opt.session),
+        opt.timeout === undefined ? undefined : Number(opt.timeout),
+      )
     case 'status':
       return opt.json ? rows() : display()
     case 'board':
