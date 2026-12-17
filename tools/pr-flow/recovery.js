@@ -77,7 +77,9 @@ export function gh(cwd, ...args) {
   const graphql = command === 'api graphql' && query?.startsWith('query=query')
   const safe =
     graphql || ['pr view', 'pr list', 'pr diff', 'run list', 'run view', 'repo view'].includes(command)
-  const invoke = () => run('gh', args, { cwd })
+  // CI evidence only consumes the last 16k characters across all failed runs.
+  const logs = command === 'run view' && args.includes('--log-failed') && !args.includes('--json')
+  const invoke = () => run('gh', args, { cwd, tailChars: logs ? 16000 : undefined })
   if (!safe) return invoke()
   const name = graphql
     ? query.includes('mergeQueue(branch:')

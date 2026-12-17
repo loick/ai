@@ -109,7 +109,7 @@ export async function locked(name, fn, wait = 0) {
 export function run(
   bin,
   args = [],
-  { cwd, input, timeout = 90000, env = process.env, raw = false } = {},
+  { cwd, input, timeout = 90000, env = process.env, raw = false, tailChars } = {},
 ) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { cwd, env, timeout, stdio: 'pipe', windowsHide: true })
@@ -118,6 +118,10 @@ export function run(
     child.stdin.on('error', () => {})
     child.stdin.end(input)
     child.stdout.setEncoding('utf8').on('data', (s) => {
+      if (tailChars) {
+        out = (out + s).slice(-tailChars)
+        return
+      }
       out += s
       if (out.length > 16000000) child.kill()
     })

@@ -163,3 +163,28 @@ test('repeat diagnostics count occurrences separately by outcome and PR', async 
   const rows = reports().filter((r) => r.operation === 'checkout')
   assert.deepEqual(rows.map((r) => r.occurrences).sort(), [1, 1, 2])
 })
+
+test('oversized failed CI logs stream once and preserve each run’s final error', async () => {
+  const { ciEvidence } = await import('../github.js')
+  const previous = process.env.PATH
+  process.env.PATH = home + path.delimiter + previous
+  try {
+    fs.writeFileSync(home + '/gh', `#!/bin/sh
+if [ "$2" = list ]; then
+  echo '[{"databaseId":1,"conclusion":"failure"},{"databaseId":2,"conclusion":"failure"}]'
+else
+  echo "$3" >> log-calls
+  head -c 81592015 /dev/zero | tr '\\000' x
+  echo "failure $3"
+fi
+`, { mode: 0o700 })
+    const evidence = await ciEvidence({ root: home }, { head: 'head', base: 'base' })
+    assert.deepEqual(fs.readFileSync(home + '/log-calls', 'utf8').trim().split('\n'), ['1', '2'])
+    for (const { run, logs } of evidence.failures) {
+      assert.equal(logs.length, 8000)
+      assert.ok(logs.endsWith('failure ' + run))
+    }
+  } finally {
+    process.env.PATH = previous
+  }
+})
