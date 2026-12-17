@@ -130,7 +130,6 @@ async function configure(data, file) {
       'Combien de rounds avant de te rendre la main ?',
       data.review.max_rounds,
     )
-    data.notifications.native = await yes('Activer les notifications système de secours ?', true)
     data.evaluation.enabled = await yes(
       'Comparer ponctuellement deux reviews (5 %, jusqu’à 5 essais par repo et par mois) ?',
       false,
@@ -147,7 +146,6 @@ async function configure(data, file) {
       'Agents simultanés': limits.max_agents,
       'Agents par PR': limits.max_agents_per_pr,
       Rounds: data.review.max_rounds,
-      Notifications: data.notifications.native,
       Comparaisons: data.evaluation.enabled,
     })
     console.log('Linear et le recours aux API payantes restent désactivés.')

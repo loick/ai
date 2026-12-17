@@ -1,6 +1,6 @@
 # PR Flow
 
-A local CLI shared by six agent skills. It keeps GitHub work outside the developer's chat and stores personal configuration outside source repositories. See [the design contract](SPEC.md).
+A local CLI shared by six agent skills. It keeps corrections in the original conversation and stores personal configuration outside source repositories. See [the design contract](SPEC.md).
 
 ## Start here
 
@@ -20,6 +20,8 @@ From a feature branch with a clean committed change and an up-to-date origin/mai
 pr-flow review --base origin/main --plan --author codex
 ```
 
+Use `pr-flow review --pr 42` from the source repository to inspect a published PR without registering it or writing to GitHub. It reuses current watcher findings when available. Pass --again for a fresh review or --plan to preview reviewers.
+
 By default skip local review and create a draft directly. For an optional preflight run the review. This sends the diff and intent to the configured providers. Read the plan and the data handling rules below first.
 
 ```sh
@@ -38,7 +40,17 @@ To register an existing PR use `pr-flow watch 124 --intent "Preserve pagination"
 
 ## Review timing
 
-By default the watcher reviews each new revision while CI runs. It checks GitHub again after reviewing and retains findings for that revision. On every push, including corrective pushes, the board shows waiting-for-ci until all running checks finish. Even a failed rollup may still have running jobs. This wait frees agent slots and does not consume a correction round. After CI settles, the watcher considers unresolved comments, findings and available failure logs together. It attempts one combined correction, or requests attention for conflicts, missing evidence or unrelated failures.
+By default the watcher reviews each new revision while CI runs. It checks GitHub again after reviewing and retains findings for that revision. On every push, including corrective pushes, the board shows waiting-for-ci until all running checks finish. Even a failed rollup may still have running jobs. This wait frees agent slots and does not consume a correction round. After CI settles, the watcher considers unresolved comments, findings and available failure logs together. It queues one combined task for the originating conversation. The original agent handles conflicts and behind branches by merging the pinned base into the current PR head. Both commits must be ancestors of the result. Ambiguous conflicts and stacked branches require inspection. Comments remain pending until verification.
+
+### Session ownership
+
+One daemon watches GitHub across repositories. Only specialist reviews launch independent model processes. Corrections belong to the conversation that registered the work. CLI session IDs coordinate local clients and are not an authentication boundary. A worktree locates code. It cannot identify an agent. If no session was recorded, run `pr-flow bind OWNER/REPO#N` from the creator. A linked session cannot be replaced with bind.
+
+- `pr-flow wait` waits locally for any task in the session for up to 900 seconds by default. Use --timeout 0 for an immediate check. The foreground agent can keep one wait open while CI runs. No extra GitHub poll or model request is made by wait.
+- `pr-flow next` claims one task and returns its revision, worktree, intent, CI evidence, findings, numbered comments and previous decisions. Repeating next returns the current claim. Owner requests come first, then CI failures and older tasks across repositories. When the original session is absent, work stays queued.
+- `pr-flow decide owner/repo#42 1 apply "Corrected the boundary case"` stages one public response. Choose apply, answer or reject. Inspect before publishing. The author edits locally, using a separate worktree when the existing one is occupied, and commits through normal hooks.
+- `pr-flow done owner/repo#42 FULL_COMMIT_SHA "Explain the fix"` checks the current GitHub revision and publishes the local descendant commit. Use answer for a justified no-change decision or retry for a confirmed flaky test. The watcher verifies the new head before sending replies. Use `pr-flow release owner/repo#42` to discard an outdated claim and staged answers. Local files are untouched.
+- The Stop hook can continue an active turn once for queued work. UserPromptSubmit supplies a reminder on the next prompt. Neither reopens an idle or closed client. Keep the same stable --session in hosts without automatic session IDs. No Orca integration is required.
 
 If no checks appear for 60 seconds the watcher can proceed on drafts. If checks are still running after 30 minutes it reports ci-delayed and continues polling without pushing. The delay never authorizes a merge. To change the defaults use these keys globally or in an organization or repository override:
 
@@ -83,9 +95,9 @@ pr-flow stop
 
 Cross-session requests are queued on disk. A successful takeover suspends automation for the PR. If a writer is busy, wait for takeover to succeed before editing. The lock protects cooperating clients on this machine. A separate clone on another computer cannot see it. Use a single watcher machine. Local branches in your development checkout can lag behind watcher commits. Fetch before manual work.
 
-The detached watcher exits after the last PR closes. Stop prevents automatic restarts until start. In-flight operations finish. Reboot requires start or another registration. Tick and checkpoint explicitly run work even when background polling is stopped. Checkpoint prioritizes existing PRs globally before the next batch. Follow the build flag, handle attention items that affect your next change and never interrupt a batch in flight. Any agent bypassing the skill must call checkpoint itself.
+The detached watcher exits after the last PR closes. Stop prevents automatic restarts until start. In-flight operations finish. Reboot requires start or another registration. Tick explicitly runs work even when background polling is stopped. Checkpoint reads local state and prioritizes existing PRs in your session across repositories before the next batch. Follow the build flag, handle attention items that affect your next change and never interrupt a batch in flight. Any agent bypassing the skill must call checkpoint itself.
 
-Requests, existing work, local reviews and opt-in comparisons are prioritized in that order. Waiting tasks age. Five simultaneous model invocations globally and three per PR by default. Each PR has a single writer. These limits apply to CLI children, independently of interactive development sessions. GitHub reads and native notifications do not consume slots.
+Requests, existing work, local reviews and opt-in comparisons are prioritized in that order. Waiting tasks age. Five simultaneous model invocations globally and three per PR by default. Each PR has a single writer. These limits apply to CLI children, independently of interactive development sessions. GitHub reads and session updates do not consume slots.
 
 ### Decisions and recovery
 
@@ -93,7 +105,7 @@ Requests, existing work, local reviews and opt-in comparisons are prioritized in
 - For human disagreement inspect show, then use approve on that key to acknowledge a documented rejection. This does not submit a GitHub approval. After a round limit use continue for one more round or takeover. Resolve an uncertain push or reply manually before reconcile KEY --approve. Reconciliation discards pending response bookkeeping and triggers review again. Check for duplicate replies first.
 - Parent and child branches can be registered using --base origin/parent and --stack 'owner/repo#N'. Inspect the chain before explicitly running restack KEY --approve. This rebases one branch from its previous reviewed base onto its current GitHub base and pushes with an exact lease. Handle conflicts, retargeting and further descendants in dependency order. Native stack creation and group merge are manual.
 - Use the pr-watch skill for separate corrective PRs. Policy out_of_scope.corrective_pr defaults to suggest. Automatic mode is executed by the development skill at checkpoints, never recursively by the watcher. Check GitHub and Linear for duplicates first.
-- Model edits require unique text matches inside changed files. No direct model shell writes. Code is committed in a temporary Git worktree using normal Git hooks. CI failures on the base, missing evidence, unexpected output, too large a diff, stale reviews or conflicting updates stop for inspection. Log excerpts and comments are untrusted model input. The reviewer can make mistakes. Review high-impact work yourself.
+- The original agent edits and commits code using normal Git hooks. The watcher never delegates edits to another model. CI failures on the base, missing evidence, unexpected output, too large a diff, stale reviews or conflicting updates stop for inspection. Log excerpts and comments are untrusted model input. The reviewer can make mistakes. Review high-impact work yourself.
 - After an interrupted process inspect git worktree list, the recorded state and remote SHA. Durable files and remote operations are not one transaction. A hard crash can leave an orphaned worktree. Unwatch removes local tracking without changing GitHub.
 
 ## Personal configuration
@@ -156,7 +168,9 @@ history:
   storage: local
 ```
 
-Linear uses LINEAR_API_KEY for its GraphQL API only. Use --ticket ENG-12 to associate existing work or --initiative NAME --parent ENG-10 for an existing parent. Otherwise an initiative creates one parent and a subissue per published branch. Other strategies are reuse_parent and manual. Verify links on retries after network failure.
+To require Linear MCP for one repository, set `pr-flow config set linear.team ENG --repo owner/repo` and `pr-flow config set linear.mcp true --repo owner/repo`. Leave linear.enabled false. The author searches Linear, verifies or creates the ticket according to repository policy and includes its URL in the body. The CLI checks the URL format and team before pushing. Only the agent can verify the issue via MCP. Connecting the MCP alone does not change repository policy.
+
+The separate linear.enabled mode uses LINEAR_API_KEY for its GraphQL API only. Use --ticket ENG-12 to associate existing work or --initiative NAME --parent ENG-10 for an existing parent. Otherwise an initiative creates one parent and a subissue per published branch. Other strategies are reuse_parent and manual. Verify links on retries after network failure.
 
 Add reviewers/domain.md in the personal config directory. Register its name under review.reviewers with always, adaptive or disabled. Globs support * within a component and ** across components.
 
@@ -169,9 +183,9 @@ triggers:
 Check domain terminology, invariants and ownership. Explain each concern with an example.
 ```
 
-Run `pr-flow activity OWNER/REPO#N` for the last 50 updates. The board displays the two latest. A decision to accept, answer or reject a comment precedes actual GitHub delivery and thread resolution. Inspect individual response bodies in `pr-flow show OWNER/REPO#N`. Incomplete model responses trigger one retry before any proposed edit or reply is sent. If still blocked, inspect the PR mode and use `pr-flow resume OWNER/REPO#N` to retry, including any previously authorized auto-merge.
+Run `pr-flow activity OWNER/REPO#N` for the last 50 updates. The board displays the two latest. A decision to accept, answer or reject a comment precedes actual GitHub delivery and thread resolution. Inspect individual response bodies in `pr-flow show OWNER/REPO#N`. Missing comment decisions prevent publication until the author supplies them. If still blocked, inspect the PR mode and use `pr-flow resume OWNER/REPO#N` to retry, including any previously authorized auto-merge.
 
-Installation adds UserPromptSubmit and Stop hooks to Codex and Claude Code. Review and trust these hooks in the client if prompted. Session messages appear at the next supported hook, including when a turn ends. Idle clients can use native notifications or notifications.command, an executable receiving the origin session ID and text as two arguments. A successful exit confirms delivery to the adapter. Hosts such as T3 Code must expose the underlying hooks or provide a custom adapter. No model is started for delivery. Set --session at registration if neither CLAUDE_CODE_SESSION_ID nor CODEX_THREAD_ID is available. Session notices are local, capped at 50 pending updates per session and consumed on delivery to a hook. Set notifications.progress to false for alerts only, or notifications.native to false to disable OS notifications.
+Installation adds UserPromptSubmit and Stop hooks to Codex and Claude Code. Review and trust these hooks in the client if prompted. Session messages appear at the next supported hook, including when a turn ends. Updates stay in the agent session and local board. Legacy native and external notification settings are ignored. Hosts without hook support can use wait and next. No model is started for delivery. Set --session at registration if neither CLAUDE_CODE_SESSION_ID nor CODEX_THREAD_ID is available. Session notices are local, capped at 50 pending updates per session and consumed on delivery to a hook. Set notifications.progress to false for alerts only.
 
 ## History and evaluation
 
@@ -197,4 +211,4 @@ Reports include time, Node version, role, provider, configured model, stage, par
 
 ## Verification
 
-Run `npm ci` and `npm test` in tools/pr-flow. Fixtures use temporary repositories, an isolated HOME for installation, fake model CLIs, fake GitHub and mocked Linear. No live accounts are needed. Exercise real service versions, hooks and native notifications on a disposable draft before enabling unattended writes. GitHub discussions over 100 items per connection and diffs exceeding review.max_chars require manual handling.
+Run `npm ci` and `npm test` in tools/pr-flow. Fixtures use temporary repositories, an isolated HOME for installation, fake model CLIs, fake GitHub and mocked Linear. No live accounts are needed. Exercise real service versions and hooks on a disposable draft before enabling unattended writes. GitHub discussions over 100 items per connection and diffs exceeding review.max_chars require manual handling.

@@ -221,6 +221,7 @@ export function ready(p, s) {
   if (p.key && files(state + '/requests/' + hash(p.key)).length) return false
   if (
     s.ciRunning ||
+    p.task ||
     p.block ||
     p.disagreement ||
     s.changes ||

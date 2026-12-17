@@ -33,6 +33,39 @@ export async function local(ctx, opt) {
     file: record(repo, branch),
   }
 }
+export async function publishedReview(ctx, opt, jobFile) {
+  check(/^[1-9]\d*$/.test(opt.pr), 'Expected a PR number')
+  const key = ctx.repo + '#' + opt.pr
+  const get = (command, ...args) => gh(ctx.root, 'pr', command, opt.pr, '--repo', ctx.repo, ...args)
+  const revision = async () =>
+    JSON.parse(await get('view', '--json', 'headRefOid,baseRefOid,title,body'))
+  return locked(key, async () => {
+    const watched = read(jobFile(key))
+    const { headRefOid: head, baseRefOid: base, title, body } = await revision()
+    check(head && base, 'Missing GitHub revision')
+    if (
+      !opt.plan &&
+      !opt.again &&
+      !opt.intent &&
+      watched?.reviewed === head &&
+      watched.reviewBase === base &&
+      !watched.pending
+    )
+      return { key, head, base, source: 'watcher', findings: watched.findings, status: watched.status }
+    const diff = await get('diff', '--color', 'never')
+    const author = opt.author || watched?.author
+    const result = opt.plan
+      ? preview(diff, ctx.c, author)
+      : await review({ ...ctx, author, key }, diff, {
+          intent: opt.intent || watched?.intent || [title, body].join('\n'),
+          decisions: watched?.decisions?.slice(-10),
+        })
+    const after = await revision()
+    check(head === after.headRefOid && base === after.baseRefOid, 'PR changed during review. Run again.')
+    return { key, head, base, source: 'github', ...(opt.plan ? { plan: result } : result) }
+  })
+}
+
 export async function localReview(ctx, opt) {
   const l = await local(ctx, opt)
   opt = { ...opt, initiative: opt.initiative || l.work?.initiative }
@@ -97,6 +130,18 @@ async function linear(query, variables) {
 }
 export async function ticket(l, opt, title) {
   const settings = l.c.linear
+  if (settings.mcp) {
+    check(!opt.ticket && !opt.parent, 'Linear MCP requires the verified issue URL in --body')
+    const links = (opt.body || '').matchAll(
+      /(?:^|[\s(<])(https:\/\/linear\.app\/[\w-]+\/issue\/([A-Z][A-Z0-9]*)-([0-9]+))(?=[\s/)#?>.,]|$)/g,
+    )
+    const issue = [...links].find((m) => !settings.team || m[2] === settings.team.toUpperCase())
+    check(
+      issue,
+      'Linear MCP: resolve the ticket in the original agent and include its verified Linear URL in --body before publishing',
+    )
+    return { identifier: issue[2] + '-' + issue[3] }
+  }
   if (!settings.enabled) return
   const path = state + '/tickets/' + hash(l.key) + '.json'
   const explicit = opt.ticket || l.branch.match(/\b[A-Z]+-\d+\b/)?.[0]

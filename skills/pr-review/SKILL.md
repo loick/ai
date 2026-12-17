@@ -1,9 +1,17 @@
 ---
 name: pr-review
-description: Run an explicitly requested local preflight or preview the review plan. Use before /pr publication only when requested or configured with before-publication.
+description: Review a published GitHub PR or a local revision, preview reviewer selection, or run an optional preflight before publication.
 ---
 
-# Review a revision
+# Choose the revision
+
+For an explicit PR number or URL use the corresponding source repository. Otherwise check the current branch with `gh pr view --json number,state`. Prefer its open PR unless local preflight was requested. Distinguish a missing PR from a GitHub access error. The watcher already reviews published revisions automatically.
+
+## Published PR
+
+Run `pr-flow review --pr NUMBER` in the matching repository. Use --plan for reviewer selection and --again for a requested fresh review. Respect a busy watcher and avoid duplicate work. Report the PR link, reviewed SHA, findings and any coverage gaps. This is read-only. Do not start a watcher, post comments or edit code for a review request. Use pr-watch for authorized corrections in the original conversation.
+
+## Local preflight
 
 Identify the correct base, including a parent branch for stacks. For a watched branch use pr-watch to coordinate ownership. Use a clean, committed revision and leave routine validation to repository hooks. Do not publish from this skill.
 

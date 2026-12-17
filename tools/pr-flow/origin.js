@@ -1,0 +1,293 @@
+import { setTimeout as sleep } from 'node:timers/promises'
+import { check, config, files, git, gh, hash, locked, read, state } from './store.js'
+import { ciEvidence, fingerprint, fresh, fetchRefs } from './github.js'
+import { originSession, progress, summarize } from './progress.js'
+import { stop, learn } from './corrections.js'
+
+export function sessionFor(explicit) {
+  const current = originSession()
+  check(!current || !explicit || current === explicit, 'Session differs from the active agent')
+  return check(
+    current || explicit,
+    'Run in the originating session, or pass --session in a client without a session environment',
+  )
+}
+
+export function ordered(prs, session) {
+  if (!session) return []
+  return prs
+    .filter(
+      (p) =>
+        p.session === session &&
+        p.task &&
+        !p.paused &&
+        !p.block &&
+        ['waiting-for-origin', 'with-origin'].includes(p.status),
+    )
+    .sort(
+      (a, b) =>
+        Number(!!b.task.claimed) - Number(!!a.task.claimed) ||
+        Number(!!b.requests.length) - Number(!!a.requests.length) ||
+        Number(!!b.task.integration) - Number(!!a.task.integration) ||
+        Number(b.task.failed) - Number(a.task.failed) ||
+        a.task.created - b.task.created ||
+        a.key.localeCompare(b.key),
+    )
+}
+
+export async function enqueue(p, s, c, events, failed) {
+  if (p.rounds >= p.limit) return stop(p, 'Round limit. Continue once or take over.')
+  const signature = hash(JSON.stringify([fingerprint(s), p.requests, p.findings]))
+  if (p.task?.signature === signature) {
+    p.status = 'waiting-for-origin'
+    return
+  }
+  delete p.task
+  const integration = s.conflict ? 'conflict' : s.behind ? 'behind' : null
+  const evidence = failed && !integration ? await ciEvidence(p, s) : null
+  if (failed && !integration && !evidence.run)
+    return stop(p, 'No actionable CI diagnostics. Inspect manually.')
+  if (evidence?.baseFailure) {
+    p.proposal = 'Investigate failing workflow on base before opening a separate fix.'
+    return stop(p, 'Base also fails. Inspect and consider a separate PR.')
+  }
+  p.task = {
+    signature,
+    integration,
+    created: Date.now(),
+    failed,
+    events,
+    answers: [],
+    requests: [...p.requests],
+    head: s.head,
+    base: s.base,
+    revision: fingerprint(s),
+  }
+  p.status = 'waiting-for-origin'
+  progress(
+    p,
+    c,
+    p.session
+      ? (integration ? 'Integrate base (' + integration + ')' : 'Waiting for original agent') +
+          ' · pr-flow next'
+      : 'No session linked · run pr-flow bind ' + p.key + ' in the original conversation',
+    { alert: true },
+  )
+}
+
+export function waitForWork(list, running, session, seconds) {
+  return locked('wait:' + session, () => waitForSession(list, running, session, seconds))
+}
+
+async function waitForSession(list, running, session, seconds) {
+  check(
+    Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= 3600,
+    'Use a timeout from 0 to 3600 seconds',
+  )
+  const until = Date.now() + seconds * 1000
+  for (;;) {
+    const mine = list().filter((p) => p.session === session)
+    const task = ordered(mine, session)[0]
+    if (task) return { key: task.key, status: task.status, command: 'pr-flow next' }
+    if (
+      !mine.length ||
+      !running() ||
+      Date.now() >= until ||
+      mine.every(
+        (p) =>
+          p.block ||
+          p.paused ||
+          ['ready-for-you', 'waiting-for-reviewer', 'ci-delayed', 'merge-requested'].includes(p.status),
+      )
+    )
+      return { watcher: running(), prs: mine.map(({ key, status, block }) => ({ key, status, block })) }
+    await sleep(Math.min(1000, until - Date.now()))
+  }
+}
+
+export function nextTask(list, jobFile, persist, session) {
+  return locked(
+    'origin:' + session,
+    async () => {
+      const active = list()
+      const first = ordered(active, session)[0]
+      if (!first) return { task: null }
+      return locked(
+        first.key,
+        async () => {
+          const p = check(read(jobFile(first.key)), 'PR closed')
+          check(ordered([p], session).length, 'Task changed. Run pr-flow next again')
+          const task = p.task
+          check(task.revision === fingerprint(p.snapshot), 'Revision changed. Release and refresh')
+          if (task.integration && !task.claimed) await fetchRefs(p, p.snapshot)
+          const evidence = task.failed
+            ? await ciEvidence(p, p.snapshot).catch((error) => {
+                if (!task.integration) throw error
+                return { reason: 'CI evidence unavailable. Check again after integration.' }
+              })
+            : null
+          if (!task.claimed) {
+            await fresh(p, p.snapshot)
+            task.claimed = Date.now()
+            p.status = 'with-origin'
+            progress(p, config(p.repo), 'Original agent claimed correction')
+            persist(p)
+          }
+          return {
+            key: p.key,
+            root: p.root,
+            branch: p.branch,
+            head: task.head,
+            base: task.base,
+            baseBranch: p.snapshot.baseBranch,
+            integration: task.integration,
+            previousReplies: p.pending?.messages.map((m) => ({
+              id: m.event.id,
+              decision: m.decision,
+              body: m.body,
+            })),
+            mode: p.mode,
+            url: p.url,
+            intent: p.intent,
+            decisions: p.decisions.slice(-20),
+            requests: task.requests,
+            findings: p.findings,
+            ci: evidence,
+            comments: task.events.map((event, i) => ({
+              number: i + 1,
+              ...event,
+              staged: task.answers[i],
+            })),
+          }
+        },
+        5000,
+      )
+    },
+    5000,
+  )
+}
+
+export async function handleTask(p, session, cmd, args, persist, opt) {
+  check(p.session === session, 'Only the original agent can handle this PR')
+  const t = check(p.task, 'No pending correction')
+  if (cmd === 'release') {
+    delete p.task
+    if (!p.paused && !p.block) p.status = 'queued'
+    p.last = 0
+    persist(p)
+    return 'Released for refresh'
+  }
+  check(t.claimed && !p.paused && !p.block, 'Claim work with pr-flow next first')
+  if (cmd === 'decide') {
+    const [number, decision, ...words] = args
+    const index = Number(number) - 1
+    check(Number.isSafeInteger(index) && t.events[index], 'Unknown comment number')
+    check(
+      ['apply', 'answer', 'reject'].includes(decision) && words.join(' ').trim(),
+      'Expected apply|answer|reject and a public reply',
+    )
+    t.answers[index] = { decision, body: words.join(' ') }
+    persist(p)
+    return 'Staged ' + decision + ' for comment ' + number
+  }
+  const [result, ...words] = args
+  const reason = check(words.join(' ').trim(), 'Explain the decision')
+  const c = config(p.repo)
+  check(t.revision === fingerprint(p.snapshot), 'Revision changed. Release and refresh')
+  check(!p.pendingPush && !p.replyInProgress, 'Inspect uncertain remote write')
+  check(
+    !files(state + '/requests/' + hash(p.key)).length &&
+      JSON.stringify(t.requests) === JSON.stringify(p.requests),
+    'New owner request. Release and refresh',
+  )
+  const s = await fresh(p, p.snapshot)
+  check(
+    !t.integration || !['answer', 'retry'].includes(result),
+    'First integrate the current base into the PR branch',
+  )
+  if (result === 'retry') {
+    check(t.failed, 'No failed CI')
+    const evidence = await ciEvidence(p, s)
+    check(
+      !evidence.baseFailure && evidence.failures?.length === 1 && !p.retries.includes(evidence.run),
+      'Retry unavailable',
+    )
+    p.retries.push(evidence.run)
+    persist(p)
+    await gh(p.root, 'run', 'rerun', String(evidence.run), '--failed')
+    p.retryAt = Date.now()
+  } else {
+    const fix = result !== 'answer'
+    check(fix || !t.failed, 'Failing CI still needs correction')
+    check(fix || !t.requests.length, 'Owner request requires a correction or explicit takeover')
+    const messages = t.events.map((event, i) => {
+      const answer = check(t.answers[i], 'Missing decision for comment ' + (i + 1))
+      check(fix || answer.decision !== 'apply', 'An accepted change requires a commit')
+      check(
+        answer.decision !== 'reject' || event.source !== 'owner',
+        'Owner disagreement requires clarification',
+      )
+      return { event, ...answer }
+    })
+    if (fix) {
+      check(/^[0-9a-f]{40}$/.test(result) && result !== s.head, 'Provide the full new local commit SHA')
+      await git(p.root, 'merge-base', '--is-ancestor', s.head, result)
+      if (t.integration) {
+        await git(p.root, 'merge-base', '--is-ancestor', s.base, result).catch(() => {
+          throw Error('Correction must include the current base commit')
+        })
+      }
+      await git(p.root, 'diff', '--check', t.integration ? s.base : s.head, result)
+      await fresh(p, s)
+      p.pendingPush = result
+      persist(p)
+      try {
+        await git(
+          p.root,
+          'push',
+          '--force-with-lease=refs/heads/' + s.branch + ':' + s.head,
+          'origin',
+          result + ':refs/heads/' + s.branch,
+        )
+      } catch (error) {
+        stop(p, 'Uncertain push. Inspect remote before reconcile')
+        persist(p)
+        throw error
+      }
+      delete p.pendingPush
+      progress(p, c, 'Pushed ' + result.slice(0, 8) + ' · verification pending')
+    }
+    p.pending = { messages, requests: t.requests, head: fix ? result : s.head, base: s.base }
+    p.findings = []
+    for (const [decision, label] of Object.entries({
+      apply: 'Accepted',
+      answer: 'Answer only',
+      reject: 'Rejected',
+    })) {
+      const events = messages.filter((m) => m.decision === decision).map((m) => m.event)
+      if (events.length) progress(p, c, label + ' · ' + summarize(events) + ' · replies pending')
+    }
+    if (messages.some((m) => m.decision === 'reject' && m.event.source === 'human'))
+      p.disagreement = true
+  }
+  p.decisions.push({
+    head: s.head,
+    action: result === 'retry' || result === 'answer' ? result : 'fix',
+    reason,
+    responses: t.events.map((event, i) => ({
+      id: event.id,
+      author: event.author,
+      path: event.path,
+      line: event.line,
+      ...t.answers[i],
+    })),
+  })
+  p.originRounds = (p.originRounds || 0) + 1
+  p.rounds++
+  delete p.task
+  p.status = 'verifying'
+  p.last = 0
+  persist(p)
+  if (opt.lesson) await learn(p, opt.lesson)
+  return p.status
+}

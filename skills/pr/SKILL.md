@@ -3,7 +3,7 @@ name: pr
 description: Use when asked to open, create, or publish a pull request ("fais une PR", "ouvre une draft"), or write a PR description. For build-and-publish requests, register planned work before implementation. Use PR Flow only for publication workflows.
 ---
 
-# Create and hand off
+# Create and follow a PR
 
 For a writing-only request, use the description guidance below and return Markdown. Do not push, create a ticket, publish or register a watcher.
 
@@ -11,12 +11,13 @@ For publication, run from the target repository. Use `pr-flow config show --effe
 
 Before coding, register the intended work on the local board. For a known series, run `pr-flow plan --initiative NAME "First title" "Second title"` once with all authorized batch titles in order. Keep the returned IDs. Use one stable, distinct name per batch. If the split is unknown, record only the current item. Planning never creates tickets, branches or PRs.
 
-1. For a batch, run `pr-flow checkpoint --initiative NAME` before starting each subsequent item. Inspect priority work globally. Finish pending corrections first, never duplicate work already claimed. Check lessons only for the current initiative. Surface recurring problems that change the migration strategy before proceeding. Waiting on CI or another human alone never stalls the batch.
+1. For a batch, run `pr-flow checkpoint --initiative NAME` before starting each subsequent item. If origin lists tasks, follow pr-watch and run pr-flow next in this session before the next batch. Never claim a different conversation’s PR. Use the same session throughout. Check lessons only for the current initiative. Surface recurring problems that change the migration strategy before proceeding. Waiting on CI or another human alone never stalls the batch.
 2. Immediately run `pr-flow begin ID --branch BRANCH --author PROVIDER` for the selected item. For a single PR replace ID with `--title "Short public-safe title"`. Use the intended feature branch, even if it has yet to be created, and pass `--session` when known. Work on that same branch. Implement the authorized change. Commit only intended files, respecting repository hooks. Leave routine lint and type checking to those hooks. Use a fresh branch or worktree per PR. A dependent branch uses its actual parent as base.
 3. Read the effective review.timing. With the default after-publication policy, publish the committed draft immediately without a local AI review. For before-publication or an explicit preflight request, follow the pr-review skill locally first. Prepare a private handoff covering intent, acceptance criteria, constraints, rejected approaches and non-goals. Keep the same base throughout. Stop for unresolved decisions.
 4. Resolve Linear work as described below, then write the public body using the description guidance.
 5. Run `pr-flow create --base origin/main --title TITLE --body BODY --intent HANDOFF --author PROVIDER --mode draft` with the actual base and policy. Pass the entire Markdown body as one safely quoted argument, preserving line breaks and backticks. Pass `--session` if known and `--stack OWNER/REPO#N` for dependencies. Confirm registration with `pr-flow status --json`. If GitHub creation succeeded but registration failed, use watch on the existing PR.
-6. Return the URL without waiting for review or CI. Report a stopped watcher if status shows one. From now on route changes through `pr-flow request OWNER/REPO#N TEXT`. Take over only explicitly. Never continue editing this branch behind the watcher.
+6. Give the user the URL immediately in a progress update. Check that the watcher is running and the PR is linked. Use `pr-flow bind OWNER/REPO#N` only from the originating conversation if registration lacked a session. If the host supplies neither CODEX_THREAD_ID nor CLAUDE_CODE_SESSION_ID, pass its stable conversation ID via --session throughout. Never guess an ID from a branch or worktree.
+7. Keep ownership of corrections in this conversation. Follow pr-watch. For a single PR or after the last batch, run `pr-flow wait` once for all this session’s PRs in the foreground with a long enough tool timeout (default wait 15 minutes). When it returns actionable work, run `pr-flow next`, handle the task, then check for other tasks before waiting again. During a series finish the current batch before checking for work. If the user only wants publication, explicitly wants to move on, or asks to stop, respect that. Never start a second agent to wait or correct. On timeout, report the last status and leave the queue intact. Do not busy-poll or claim a closed chat will wake up.
 
 At a checkpoint inspect any proposals for unrelated fixes. In automatic mode for the current trusted repository, check for duplicates in GitHub and Linear, confirm a reproducible cause on trunk and start a separate pr-flow-fix/ branch in an isolated worktree. Run the same review and publication flow for a draft. Link the original PR. Skip the automatic step when the original is already a corrective PR, an equivalent fix exists, the cause is uncertain or the change involves an architectural decision. Otherwise present the proposal for approval.
 
@@ -24,11 +25,11 @@ At a checkpoint inspect any proposals for unrelated fixes. In automatic mode for
 
 Use the effective repository settings. Keep a stable `--initiative` across related PRs. Check for existing tickets before creating any, including on retries after a partial failure.
 
-When `linear.mcp` is true, the skill handles Linear through the host's MCP connection. Require `linear.enabled` to be false to prevent a second lookup by the CLI.
+A connected MCP alone does not enable ticket creation. When `linear.mcp` is true, the skill handles Linear through the host's MCP connection. Require `linear.enabled` to be false to prevent a second lookup by the CLI.
 
 - Verify an issue from the request or branch with `get_issue`. Otherwise use `list_issues` in `linear.team` to find matching work. Stop before publication if the match is ambiguous or MCP fails.
 - When ticket creation is authorized, use `save_issue` for missing work. For an initiative, reuse or create its parent and follow `linear.strategy`. With `create_subissues`, use one child per branch. With `reuse_parent`, link the parent. In `manual` mode, only link an existing issue.
-- Include the verified issue URL once in the PR body and follow the repository's title convention. Omit `--ticket` and `--parent`. If a required issue is missing, resolve it before publishing.
+- Include the verified issue URL once in the PR body and follow the repository's title convention. Omit `--ticket` and `--parent`. The CLI requires a matching Linear URL in MCP mode. If an issue is missing in manual mode, ask for a ticket before publishing.
 
 With only `linear.enabled` set to true, let the CLI handle Linear. Pass an existing issue via `--ticket` and a known initiative parent via `--parent`.
 

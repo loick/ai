@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs'
+import { handleTask, nextTask, sessionFor, waitForWork } from './origin.js'
 import { renderBoard } from './board.js'
 import { planWork, begin, dropWork, workRows, stage } from './work.js'
 import { initialize } from './init.js'
@@ -31,12 +32,12 @@ import {
   checkpoint,
   jobFile,
 } from './watcher.js'
-import { localReview, local, publish } from './publish.js'
+import { localReview, publishedReview, local, publish } from './publish.js'
 import { snapshot, fetchRefs } from './github.js'
 import { restack } from './corrections.js'
 import { sync, insights, recall, remember } from './history.js'
 const options = {}
-for (const key of 'repo org since base branch author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
+for (const key of 'pr timeout lesson repo org since base branch author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
   ' ',
 ))
   options[key] = { type: 'string' }
@@ -51,13 +52,18 @@ const {
 const help = `pr-flow
   board [--once]     Live dashboard every 3s in a terminal · Ctrl+C to exit
   status [--json]    Snapshot of PRs, agents and blockers
+  next | wait [--timeout SECONDS]    One queue per original session
+  bind OWNER/REPO#N | release OWNER/REPO#N
+  decide OWNER/REPO#N NUMBER apply|answer|reject "Public reply"
+  done OWNER/REPO#N SHA|answer|retry "Reason" [--lesson TEXT]
   activity OWNER/REPO#N    Recent progress and comment decisions
 
   init [--interactive | --non-interactive] [--storage local|disabled|git --directory PRIVATE_CLONE]
-  config show|validate [--repo owner/repo] | config set KEY YAML_VALUE
+  config show|validate [--repo owner/repo] | config set KEY YAML_VALUE [--repo owner/repo]
   plan --initiative NAME TITLE [TITLE ...]
   begin [ID | --title TITLE] [--branch BRANCH] [--author NAME] [--session ID]
   drop ID
+  review --pr NUMBER [--plan] [--again]    Read-only GitHub review
   review --intent TEXT [--base origin/main] [--author codex|claude|mistral]
          [--plan] [--again] [--continue] [--strategy balanced|economy|thorough] [--provider NAME]
   dismiss ID REASON [--base REF]
@@ -91,6 +97,11 @@ function rows() {
       reviewedCurrent: Boolean(
         p.reviewed && p.reviewed === p.snapshot?.head && p.reviewBase === p.snapshot?.base,
       ),
+      conflict: p.snapshot?.conflict,
+      behind: p.snapshot?.behind,
+      cleanupWarning: p.cleanupWarning,
+      originLinked: Boolean(p.session),
+      claimedAt: p.task?.claimed,
       activity: p.activity || [],
       pendingAuthors: [
         ...new Set(
@@ -122,6 +133,15 @@ async function control(key) {
     key,
     async () => {
       const p = check(read(jobFile(key)), 'Unknown PR ' + key)
+      if (['decide', 'done', 'release'].includes(cmd))
+        return handleTask(p, sessionFor(opt.session), cmd, args, persist, opt)
+      if (cmd === 'bind') {
+        const session = sessionFor(opt.session)
+        check(!p.session || p.session === session, 'PR already belongs to another session')
+        p.session = session
+        persist(p)
+        return 'Linked to current session'
+      }
       switch (cmd) {
         case 'unwatch':
           fs.unlinkSync(jobFile(key))
@@ -131,6 +151,7 @@ async function control(key) {
 
         case 'pause':
         case 'takeover':
+          delete p.task
           p.paused = true
           p.status = cmd
           break
@@ -146,6 +167,7 @@ async function control(key) {
           break
         case 'reconcile':
           check(opt.approve, 'Inspect remote results then pass --approve')
+          delete p.task
           delete p.pendingPush
           delete p.replyInProgress
           delete p.pending
@@ -202,8 +224,12 @@ async function main() {
     case 'help':
       return help
     case 'config':
-      if (arg === 'set') return setConfig(args[0], args.slice(1).join(' '))
+      if (arg === 'set') return setConfig(args[0], args.slice(1).join(' '), opt.repo)
       return config(opt.repo || (await current().catch(() => null))?.repo)
+    case 'next':
+      return nextTask(list, jobFile, persist, sessionFor(opt.session))
+    case 'wait':
+      return waitForWork(list, running, sessionFor(opt.session), Number(opt.timeout ?? 900))
     case 'status':
       return opt.json ? rows() : display()
     case 'board':
@@ -224,7 +250,7 @@ async function main() {
       await tick(true)
       return rows()
     case 'checkpoint':
-      return checkpoint(await tick(true), { ...opt, repo: (await current().catch(() => null))?.repo })
+      return checkpoint([], { ...opt, repo: (await current().catch(() => null))?.repo })
     case 'insights':
       return insights(opt)
     case 'sync':
@@ -237,6 +263,10 @@ async function main() {
     [
       'show',
       'activity',
+      'decide',
+      'done',
+      'release',
+      'bind',
       'pause',
       'takeover',
       'resume',
@@ -283,10 +313,15 @@ async function main() {
     case 'plan':
       return planWork(ctx, opt, arg ? [arg, ...args] : [])
     case 'begin':
+      check(
+        !checkpoint([], { session: opt.session }).origin.length,
+        'Finish existing origin task with pr-flow next before starting another batch',
+      )
       return begin(ctx, opt, arg, list)
     case 'drop':
       return dropWork(ctx.repo, arg)
     case 'review':
+      if (opt.pr !== undefined) return publishedReview(ctx, opt, jobFile)
       return localReview(ctx, opt)
     case 'dismiss': {
       const l = await local(ctx, opt)

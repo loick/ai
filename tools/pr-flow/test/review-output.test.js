@@ -147,32 +147,3 @@ test('diagnostic publication requires explicit opt-in and a private destination'
   assert.equal(count(), start + 3)
   assert.equal(fs.readFileSync(sent, 'utf8'), report)
 })
-
-test('incomplete correction retries once without executing another review', async () => {
-  const { infer } = await import('../review.js')
-  const { responseProblem } = await import('../corrections.js')
-  const c = structuredClone(defaults)
-  c.providers.claude.enabled = true
-  c.routing.reviewers = { correction: { provider: 'claude', model: 'test-opus' } }
-  let retries = 0
-  const job = {
-    name: 'correction',
-    tier: 'standard',
-    validate: (o) => responseProblem(o, [{ id: 'one' }]),
-    onRetry: () => retries++,
-  }
-  const missing = JSON.stringify({ action: 'answer', responses: [] })
-  const complete = JSON.stringify({
-    action: 'answer',
-    responses: [{ id: 'one', decision: 'answer', body: 'OK' }],
-  })
-  async function run(second) {
-    fs.rmSync(home + '/claude.log', { force: true })
-    fs.writeFileSync(home + '/responses.json', JSON.stringify([missing, second]))
-    return infer({ key: 'fixture', c }, job, 'fixture', null)
-  }
-  assert.equal((await run(complete)).metric.attempts, 2)
-  assert.equal(retries, 1)
-  await assert.rejects(run(missing), /Incomplete comment responses/)
-  assert.equal(calls('claude').length, 2)
-})

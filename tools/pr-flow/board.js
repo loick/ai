@@ -111,6 +111,9 @@ export function renderBoard(
       )
       row(p.title, '1')
       row(p.url, '4;96', link)
+      if (p.conflict) row('Merge conflict · base integration required', amber)
+      else if (p.behind) row('Behind base · update required', amber)
+      if (p.cleanupWarning) row(p.cleanupWarning, amber)
       if (p.block) {
         const incomplete = /Missing response|Invalid response|Incomplete comment responses/i.test(
           p.block,
@@ -125,6 +128,11 @@ export function renderBoard(
         } else {
           row('Reason · ' + p.block, red)
           row('Inspect · pr-flow show ' + p.key, amber)
+          if (
+            /failed to delete .*worktrees.*Directory not empty|Review rebase or restack/.test(p.block) &&
+            !p.parent
+          )
+            row('After checking remote writes · pr-flow resume ' + p.key, amber)
           if (/Round limit/.test(p.block)) row('Allow one more round · pr-flow continue ' + p.key, amber)
           if (/Human objection dismissed/.test(p.block))
             row('Decision required · if you agree, pr-flow approve ' + p.key, amber)
@@ -149,8 +157,14 @@ export function renderBoard(
         p.pendingComments ? amber : undefined,
       )
       if (p.pendingAuthors.length) row('From · ' + p.pendingAuthors.join(', '))
-      if (p.status === 'retrying-correction')
-        row('Automatic retry in progress · no action needed', amber)
+      if (p.status === 'waiting-for-origin')
+        row(
+          p.originLinked
+            ? 'Original session · pr-flow next'
+            : 'Link from original session · pr-flow bind ' + p.key,
+          amber,
+        )
+      if (p.status === 'with-origin') row('Claimed by original session · pr-flow next to inspect', blue)
       for (const event of (p.activity || []).slice(-2))
         row(new Date(event.time).toLocaleTimeString() + ' · ' + event.text.slice(p.key.length + 3))
       agents(row, p.agents)

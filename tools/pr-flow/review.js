@@ -290,14 +290,11 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
           attempt,
           structured,
         )
-        const problem = job.validate?.(output)
-        if (problem) throw new OutputError(job.name, target, problem, null)
         metric.ms = Date.now() - started
         if (firstError) await diagnose(ctx, firstError, true, metric.attempts)
         return { output, metric }
       } catch (error) {
-        if (error instanceof OutputError && (structured || job.validate) && !firstError) {
-          job.onRetry?.()
+        if (error instanceof OutputError && structured && !firstError) {
           firstError = error
           continue
         }

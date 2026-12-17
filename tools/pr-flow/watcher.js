@@ -20,7 +20,8 @@ import {
 import { localWork, published } from './work.js'
 import { review } from './review.js'
 import { snapshot, fetchRefs, advance } from './github.js'
-import { correct, stop, finishResponses } from './corrections.js'
+import { enqueue, ordered } from './origin.js'
+import { stop, finishResponses } from './corrections.js'
 import { archive, remember, recall, flushHistory } from './history.js'
 import { record, initiative } from './publish.js'
 export const jobFile = (key) => state + '/prs/' + hash(key) + '.json'
@@ -92,7 +93,7 @@ export async function register(ctx, number, opt = {}, prior) {
       decisions: [],
       last: 0,
       initiative: opt.initiative,
-      session: opt.session || originSession(),
+      session: opt.session || (opt.discovered ? undefined : originSession()),
       author: ctx.author,
     }
     const s = await snapshot(p)
@@ -183,14 +184,34 @@ export function awaitingCI(p, s, policy, now = Date.now()) {
   return true
 }
 
+function unseen(p, s) {
+  return s.events
+    .filter((e) => !p.seen.includes(e.id))
+    .sort((a, b) => Number(b.source === 'owner') - Number(a.source === 'owner'))
+}
+
+async function queueIntegration(p, s, c) {
+  if (
+    p.pending &&
+    (p.pending.head !== s.head || p.pending.messages.some((m) => p.seen.includes(m.event.id)))
+  )
+    return stop(p, 'Inspect changed revision or partially submitted replies before integration')
+  if (awaitingCI(p, s, c.review)) {
+    delete p.task
+    return
+  }
+  await enqueue(p, s, c, unseen(p, s), ['FAILURE', 'ERROR'].includes(s.ci))
+}
+
 export async function processSnapshot(p, s, c, saveNow) {
   if (s.closed) return
   check(!p.branch || p.branch === s.branch, 'Branch renamed. Check ownership before registering again.')
   check(!s.armed, 'External auto-merge enabled. Disable before automated corrections.')
   check(!p.pendingPush && !p.replyInProgress, 'Uncertain remote result. Inspect before resuming.')
-  if (s.conflict || s.behind || (p.parent && p.snapshot?.base !== s.base))
+  if (p.parent && (s.conflict || s.behind || p.snapshot?.base !== s.base))
     return stop(p, 'Review rebase or restack before proceeding')
   if (p.disagreement && !p.pending) return stop(p, 'Confirm disagreement manually')
+  if (s.conflict || s.behind) return queueIntegration(p, s, c)
   const ctx = { ...p, c }
   const started = Date.now()
   if (
@@ -203,6 +224,7 @@ export async function processSnapshot(p, s, c, saveNow) {
     if (await unaffectedBase(p, s)) p.reviewBase = s.base
   }
   if (p.reviewed !== s.head || p.reviewBase !== s.base) {
+    delete p.task
     p.status = 'reviewing'
     saveNow()
     await fetchRefs(p, s)
@@ -238,16 +260,18 @@ export async function processSnapshot(p, s, c, saveNow) {
     }
     Object.assign(s, latest)
     reportComments(p, c, s)
-    if (s.armed || s.conflict || s.behind || s.branch !== p.branch) {
+    if (s.armed || s.branch !== p.branch || (p.parent && (s.conflict || s.behind))) {
       return stop(p, 'PR changed during review. Inspect merge state before proceeding.')
     }
+    if (s.conflict || s.behind) return queueIntegration(p, s, c)
     if (p.ciWait?.head !== s.head) p.ciWait = { head: s.head, since: started }
   }
-  if (awaitingCI(p, s, c.review)) return
+  if (awaitingCI(p, s, c.review)) {
+    delete p.task
+    return
+  }
   const failed = ['FAILURE', 'ERROR'].includes(s.ci)
-  const events = s.events
-    .filter((e) => !p.seen.includes(e.id))
-    .sort((a, b) => Number(b.source === 'owner') - Number(a.source === 'owner'))
+  const events = unseen(p, s)
   if (p.pending) {
     const previous = p.pending
     if (previous.head !== s.head || previous.base !== s.base)
@@ -268,23 +292,10 @@ export async function processSnapshot(p, s, c, saveNow) {
     return
   }
   if (events.length || p.requests.length || failed || p.findings.length) {
-    p.status = 'correcting'
-    saveNow()
-    await fetchRefs(p, s)
-    progress(
-      p,
-      c,
-      'Correction started · ' +
-        events.length +
-        ' comments · ' +
-        p.findings.length +
-        ' findings' +
-        (failed ? ' · CI failed' : ''),
-    )
-    await correct(ctx, p, s, events, failed, saveNow)
-    if (!p.block && !p.pending) p.status = 'waiting'
+    await enqueue(p, s, c, events, failed)
     return
   }
+  delete p.task
   if (s.threads || s.changes) {
     p.status = 'waiting-for-reviewer'
     return
@@ -341,7 +352,10 @@ export async function tickOne(key, manual = false) {
           saveNow()
           fs.unlinkSync(file)
         }
-        await processSnapshot(p, s, c, saveNow)
+        if (p.task?.claimed) {
+          if (p.pendingPush) stop(p, 'Uncertain push. Inspect remote before reconcile')
+          else p.status = 'with-origin'
+        } else await processSnapshot(p, s, c, saveNow)
       }
       p.snapshot = s
       p.error = null
@@ -369,16 +383,30 @@ export async function tick(manual = false) {
   return tasks.map((t) => t.value).filter(Boolean)
 }
 export function checkpoint(busy = [], scope = {}) {
+  const session = scope.session || originSession()
   const active = list()
+  const mine = ordered(active, session)
   const tasks = active.filter(
     (p) =>
+      (!p.session || p.session === session) &&
       !p.paused &&
       !p.block &&
       ['queued', 'correcting', 'reviewing', 'verifying', 'refreshing'].includes(p.status),
   )
   const lessons =
     scope.repo && scope.initiative ? read(initiative(scope.repo, scope.initiative))?.lessons || [] : []
-  const priority = [...new Set([...busy, ...tasks.map((p) => p.key)])]
+  const requested = active.filter(
+    (p) =>
+      !p.paused && !p.block && p.session === session && files(state + '/requests/' + hash(p.key)).length,
+  )
+  const priority = [
+    ...new Set([
+      ...mine.map((p) => p.key),
+      ...requested.map((p) => p.key),
+      ...busy,
+      ...tasks.map((p) => p.key),
+    ]),
+  ]
   const proposals = active
     .filter((p) => p.proposal)
     .map((p) => ({
@@ -389,6 +417,7 @@ export function checkpoint(busy = [], scope = {}) {
     }))
   return {
     build: !priority.length,
+    origin: mine.map((p) => p.key),
     priority,
     proposals,
     attention: active.filter((p) => p.block).map((p) => p.key),
@@ -404,7 +433,8 @@ async function discover(c) {
     const prs = JSON.parse(
       await gh(root, 'pr', 'list', '--author', '@me', '--json', 'number', '--limit', '100'),
     )
-    for (const { number } of prs) await register({ ...ctx, c: config(ctx.repo) }, number)
+    for (const { number } of prs)
+      await register({ ...ctx, c: config(ctx.repo) }, number, { discovered: true })
   }
 }
 export async function serve() {

@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { state, hash, read, save, files, run, claim } from './store.js'
+import { state, hash, read, save, files, claim } from './store.js'
 
 const folder = (id) => state + '/progress/' + hash(id)
 export function originSession() {
@@ -14,32 +14,6 @@ export function summarize(events) {
     counts.set(key, (counts.get(key) || 0) + 1)
   }
   return [...counts].map(([key, n]) => key + (n > 1 ? ' ×' + n : '')).join(', ')
-}
-
-async function deliver(p, c, text) {
-  if (c.notifications.command) {
-    try {
-      await run(c.notifications.command, [p.session || '', text], { timeout: 3000 })
-      return
-    } catch {}
-  }
-  if (!c.notifications.native) return
-  const options = { timeout: 3000 }
-  if (process.platform === 'darwin')
-    await run(
-      'osascript',
-      [
-        '-e',
-        'on run argv',
-        '-e',
-        'display notification (item 1 of argv) with title "PR Flow"',
-        '-e',
-        'end run',
-        text,
-      ],
-      options,
-    )
-  if (process.platform === 'linux') await run('notify-send', ['PR Flow', text], options)
 }
 
 export function progress(p, c, message, { alert = false } = {}) {
@@ -56,7 +30,6 @@ export function progress(p, c, message, { alert = false } = {}) {
   } catch {
     console.error('PR Flow session notification unavailable')
   }
-  void deliver(p, c, text + ' ' + p.url).catch(() => {})
 }
 
 export function consume(session) {

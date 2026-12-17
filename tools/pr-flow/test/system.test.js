@@ -10,7 +10,8 @@ process.env.PATH = temp + path.delimiter + process.env.PATH
 const { run, git, save, read, config, defaults, state, configDir, claim, files } =
   await import('../store.js')
 const { plan, route, synthesize, infer } = await import('../review.js')
-const { applyEdits } = await import('../corrections.js')
+process.env.CODEX_THREAD_ID = 'origin-session'
+delete process.env.CLAUDE_CODE_SESSION_ID
 const { ready, fingerprint } = await import('../github.js')
 const { insights } = await import('../history.js')
 const { jobFile } = await import('../watcher.js')
@@ -57,6 +58,8 @@ if(args[0]==='api'){
  else log({data:{viewer:{login:'me'},repository:{pullRequest:read('pr')}}})
 }else if(args[0]==='run'&&args[1]==='list')log(read('pr').greenBase===args[3]?[]:[{databaseId:42,workflowName:'CI',conclusion:'failure'}])
 else if(args[0]==='run'&&args[1]==='view')console.log('unrelated')
+else if(args[1]==='view')log(read('pr'))
+else if(args[1]==='diff')console.log('diff --git a/code.js b/code.js\\n+const value=1')
 else if(args[1]==='list')log([])
 else if(args[1]==='create')console.log('https://github.com/acme/demo/pull/42')
 else if(!['merge','comment','ready'].includes(args[1]))process.exit(1)
@@ -65,7 +68,6 @@ else if(!['merge','comment','ready'].includes(args[1]))process.exit(1)
 test('configuration layers, rollback and narrowing', async () => {
   await cli('init')
   await cli('config', 'set', 'watcher.auto_start', 'false')
-  await cli('config', 'set', 'notifications.native', 'false')
   await assert.rejects(cli('config', 'set', 'concurrency.max_agents', '0'))
   assert.equal(config().concurrency.max_agents, 5)
   save(configDir + '/organizations/acme.yaml', 'routing:\n  allowed_providers: [codex]\n')
@@ -125,15 +127,6 @@ test('exclusive lock with release', () => {
   a()
   claim('pr')()
 })
-test('isolated edits refuse traversal, repeated anchors and hidden files', () => {
-  const dir = fs.realpathSync(root)
-  save(dir + '/a', 'a a')
-  for (const file of ['../b', 'a', '.env'])
-    assert.throws(() => applyEdits(dir, [{ file, before: 'a', after: 'b' }], [file]))
-  applyEdits(dir, [{ file: 'a', before: 'a a', after: 'b' }], ['a'])
-  assert.equal(fs.readFileSync(dir + '/a', 'utf8'), 'b')
-  fs.unlinkSync(dir + '/a')
-})
 test('merge gate pins base and head and blocks dissent', () => {
   const p = { seen: [], requests: [], reviewed: 'a', reviewBase: 'b' }
   const s = { head: 'a', base: 'b', ci: 'SUCCESS', events: [] }
@@ -163,7 +156,7 @@ test('real local Git with fake GitHub and agents, from review through archival',
   const remote = temp + '/bare'
   await git(root, 'init', '--bare', remote)
   await git(root, 'remote', 'add', 'origin', 'https://github.com/acme/demo.git')
-  const base = await commit('const value = 0')
+  let base = await commit('const value = 0')
   await git(root, 'update-ref', 'refs/remotes/origin/main', base)
   await git(root, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
   await git(root, 'switch', '-c', 'topic')
@@ -197,6 +190,11 @@ test('real local Git with fake GitHub and agents, from review through archival',
     commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
   }
   save(temp + '/pr.json', pr)
+  const remoteReview = await json('review', '--pr', '42')
+  assert.equal(remoteReview.source, 'github')
+  assert.equal(remoteReview.head, head)
+  assert.deepEqual(remoteReview.findings, [])
+  assert.equal((await json('status', '--json')).prs.length, 0)
   await cli('config', 'set', 'review.timing', 'before-publication')
   await assert.rejects(cli('create', '--title', 'Blocked'), /Run review/)
   const report = await json('review', '--intent', 'Change value')
@@ -204,8 +202,19 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.equal((await json('status', '--json')).development[0].status, 'ready-to-publish')
   assert.equal(report.metrics.length, 1)
   await git(root, 'config', 'remote.origin.pushurl', remote)
+  await cli('config', 'set', 'linear.mcp', 'true', '--repo', 'Acme/Demo')
+  assert.equal(config('acme/demo').linear.mcp, true)
+  assert.equal(config().linear.mcp, false)
+  await assert.rejects(
+    cli('config', 'set', 'linear.enabled', 'true', '--repo', 'acme/demo'),
+    /either Linear/,
+  )
+  await assert.rejects(cli('create', '--title', 'Example'), /Linear MCP/)
+  assert.equal(await git(remote, 'branch', '--list', 'topic'), '')
+  await cli('config', 'set', 'linear.mcp', 'false', '--repo', 'acme/demo')
   assert.match(await cli('create', '--title', 'Example'), /pull\/42/)
   await cli('watch', '42')
+  assert.equal((await json('review', '--pr', '42')).source, 'watcher')
   const afterPublish = await json('status', '--json')
   assert.equal(afterPublish.prs.length, 1)
   assert.equal(afterPublish.prs[0].initiative, 'endpoints')
@@ -222,20 +231,41 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.equal((await json('show', key)).status, 'takeover')
   await cli('resume', key)
   await git(root, 'config', 'remote.origin.url', remote)
+  await git(root, 'switch', 'main')
+  base = await commit('const value = 4')
+  await git(root, 'switch', 'topic')
   await git(root, 'push', 'origin', base + ':refs/heads/main')
-  save(temp + '/response.json', {
-    action: 'fix',
-    reason: 'Adjust value',
-    edits: [{ file: 'code.js', before: 'value = 1', after: 'value = 2' }],
-    responses: [],
-  })
+  pr.baseRefOid = base
+  pr.mergeable = 'CONFLICTING'
+  pr.mergeStateStatus = 'DIRTY'
+  save(temp + '/pr.json', pr)
   await cli('tick')
+  assert.equal((await json('show', key)).status, 'waiting-for-origin')
+  assert.equal((await json('wait', '--timeout', '0')).key, key)
+  assert.deepEqual((await json('checkpoint')).origin, [key])
+  await assert.rejects(cli('next', '--session', 'wrong'), /differs/)
+  const conflictTask = await json('next')
+  assert.equal(conflictTask.head, head)
+  assert.equal(conflictTask.integration, 'conflict')
+  assert.equal(conflictTask.base, base)
+  assert.match(await cli('board', '--once'), /Merge conflict/)
+  await assert.rejects(cli('done', key, 'answer', 'skip'), /integrate/)
+  await assert.rejects(cli('done', key, await commit('const value = 5'), 'incomplete'), /base commit/)
+  await assert.rejects(git(root, 'merge', '--no-commit', base))
+  assert.equal(await git(root, 'diff', '--name-only', '--diff-filter=U'), 'code.js')
+  await cli('tick')
+  assert.equal((await json('show', key)).status, 'with-origin')
+  assert.equal(await git(remote, 'rev-parse', 'topic'), head)
+  await assert.rejects(cli('done', key, base, 'wrong commit'))
+  await cli('done', key, await commit('const value = 2'), 'Adjust value')
   const active = await json('show', key)
   assert.equal(active.status, 'verifying', active.block)
   let updated = await git(remote, 'rev-parse', 'topic')
   assert.notEqual(updated, head)
-  assert.equal(await git(root, 'rev-parse', 'HEAD'), head)
+  assert.equal(await git(root, 'rev-parse', 'HEAD'), updated)
   pr.headRefOid = updated
+  pr.mergeable = 'MERGEABLE'
+  pr.mergeStateStatus = 'CLEAN'
   const rollup = pr.commits.nodes[0].commit.statusCheckRollup
   rollup.state = 'PENDING'
   save(temp + '/review-result.json', {
@@ -269,18 +299,23 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.equal(stillWaiting.metrics.length, waiting.metrics.length)
   assert.equal(await git(remote, 'rev-parse', 'topic'), updated)
   rollup.contexts.checkRunCountsByState = []
-  save(temp + '/response.json', {
-    action: 'fix',
-    reason: 'Adjust fallback and fix failing check',
-    edits: [{ file: 'code.js', before: 'value = 2', after: 'value = 3' }],
-    responses: [{ id: 'later:2', decision: 'apply', body: 'Fallback updated' }],
-  })
   save(temp + '/pr.json', pr)
   await cli('tick')
+  const task = await json('next')
+  const prompt = JSON.stringify(task)
+  await assert.rejects(cli('done', key, updated, 'missing'), /Missing decision/)
+  await cli('decide', key, '1', 'apply', 'Fallback updated')
+  const next = await commit('const value = 3')
+  pr.headRefOid = base
+  save(temp + '/pr.json', pr)
+  await assert.rejects(cli('done', key, next, 'stale'), /PR changed/)
+  pr.headRefOid = updated
+  save(temp + '/pr.json', pr)
+  await cli('done', key, next, 'Adjust fallback and fix failing check')
   const combined = await json('show', key)
   assert.equal(combined.status, 'verifying', combined.block)
   assert.equal(combined.rounds, 2)
-  const prompt = fs.readFileSync(temp + '/last-correction', 'utf8')
+  assert.ok(!fs.existsSync(temp + '/last-correction'))
   for (const text of ['Use a safer default', 'Adjust the fallback too', 'unrelated'])
     assert.ok(prompt.includes(text))
   assert.equal(await git(remote, 'rev-parse', 'topic^'), updated)
@@ -311,15 +346,13 @@ test('real local Git with fake GitHub and agents, from review through archival',
     ],
   }
   save(temp + '/pr.json', pr)
-  save(temp + '/response.json', {
-    action: 'answer',
-    reason: 'Not appropriate',
-    responses: [{ id: 'one:1', decision: 'reject', body: 'Value is required.' }],
-  })
   const p = read(jobFile(key))
   p.mode = 'auto-merge'
   save(jobFile(key), p)
   await cli('tick')
+  await cli('next')
+  await cli('decide', key, '1', 'reject', 'Value is required.')
+  await cli('done', key, 'answer', 'Not appropriate')
   await cli('tick')
   assert.equal((await json('show', key)).disagreement, true)
   const activity = await cli('activity', key)
@@ -427,12 +460,12 @@ test('Linear creates one parent and reuses a child across retries', async () => 
     delete process.env.LINEAR_API_KEY
   }
 })
-test('retry budget, external auto-merge and conflict are hard stops', async () => {
-  const { correct } = await import('../corrections.js')
+test('retry budget, external auto-merge and stack conflicts are hard stops', async () => {
+  const { enqueue } = await import('../origin.js')
   const { processSnapshot } = await import('../watcher.js')
   const p = { rounds: 8, limit: config().review.max_rounds }
   assert.equal(p.limit, 8)
-  await correct({ c: config() }, p, {}, [], false, () => {})
+  await enqueue(p, {}, config(), [], false)
   assert.equal(p.status, 'needs-attention')
   await assert.rejects(
     processSnapshot({}, { armed: true }, config(), () => {}),
@@ -442,7 +475,7 @@ test('retry budget, external auto-merge and conflict are hard stops', async () =
     processSnapshot({ pendingPush: 'abc' }, {}, config(), () => {}),
     /Uncertain/,
   )
-  const conflict = {}
+  const conflict = { parent: 'acme/demo#1' }
   await processSnapshot(conflict, { conflict: true }, config(), () => {})
   assert.match(conflict.block, /rebase/)
 })
@@ -469,10 +502,10 @@ test('inactive history stores nothing', async () => {
   assert.equal(files(state + '/history').length, before)
 })
 test('a failing workflow on the base never triggers a PR fix', async () => {
-  const { correct } = await import('../corrections.js')
+  const { enqueue } = await import('../origin.js')
   const pr = read(temp + '/pr.json')
-  const p = { root, rounds: 0, limit: 3 }
-  await correct({ c: config() }, p, { base: pr.baseRefOid, head: pr.headRefOid }, [], true, () => {})
+  const p = { root, rounds: 0, limit: 3, requests: [] }
+  await enqueue(p, { base: pr.baseRefOid, head: pr.headRefOid }, config(), [], true)
   assert.match(p.block, /Base also fails/)
   assert.equal(p.rounds, 0)
 })

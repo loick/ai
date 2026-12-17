@@ -183,8 +183,8 @@ export const defaults = {
   },
   history: { enabled: true, storage: 'local' },
   evaluation: { enabled: false, sample_rate: 0.05, max_runs: 5 },
-  linear: { enabled: false, strategy: 'create_subissues' },
-  notifications: { native: true },
+  linear: { enabled: false, mcp: false, strategy: 'create_subissues' },
+  notifications: { progress: true },
   out_of_scope: { corrective_pr: 'suggest' },
 }
 function merge(a, b) {
@@ -240,6 +240,7 @@ export function config(repo) {
     ['manual', 'create_subissues', 'reuse_parent'].includes(c.linear.strategy),
     'Invalid Linear strategy',
   )
+  check(!(c.linear.mcp && c.linear.enabled), 'Use either Linear MCP or Linear API')
   check(['before-publication', 'after-publication'].includes(c.review.timing), 'Invalid review.timing')
   check(
     Number.isSafeInteger(c.review.ci_start_grace_seconds) && c.review.ci_start_grace_seconds >= 0,
@@ -257,19 +258,24 @@ export function config(repo) {
     c.providers.claude.enabled,
     c.providers.mistral.enabled,
     c.linear.enabled,
+    c.linear.mcp,
     c.evaluation.enabled,
     c.routing.allow_paid_fallback,
     c.history.enabled,
     c.watcher.auto_start,
     c.watcher.auto_stop,
     c.watcher.discover_untracked_prs,
-    c.notifications.native,
+    c.notifications.progress,
   ])
     check(typeof flag === 'boolean', 'Expected boolean setting')
+  // Older installations can still have OS delivery settings in their YAML.
+  delete c.notifications.native
+  delete c.notifications.command
   return c
 }
-export function setConfig(key, value) {
-  const file = configDir + '/config.yaml'
+export function setConfig(key, value, repo) {
+  const file =
+    configDir + (repo ? '/repositories/github.com/' + repoName(repo) + '.yaml' : '/config.yaml')
   let data = yaml(file)
   const parts = key.split('.').map(safeName)
   let layer = parse(value)
@@ -277,7 +283,7 @@ export function setConfig(key, value) {
   const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '{}'
   save(file, stringify(merge(data, layer)))
   try {
-    return config()
+    return config(repo)
   } catch (e) {
     save(file, before)
     throw e
