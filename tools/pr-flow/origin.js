@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { check, config, files, git, gh, hash, locked, read, state } from './store.js'
-import { ciEvidence, fingerprint, fresh, fetchRefs } from './github.js'
+import { ciEvidence, fingerprint, fresh, fetchRefs, needsReply } from './github.js'
 import { originSession, progress, summarize } from './progress.js'
 import { stop, learn } from './corrections.js'
 
@@ -111,7 +111,34 @@ export function nextTask(list, jobFile, persist, session) {
     async () => {
       const active = list()
       const first = ordered(active, session)[0]
-      if (!first) return { task: null }
+      if (!first) {
+        const attention = active
+          .filter((p) => p.session === session && (p.block || p.paused))
+          .map((p) => {
+            const actions = ['show']
+            if (p.paused) actions.push('resume')
+            else if (
+              !p.pendingPush &&
+              !p.replyInProgress &&
+              !p.disagreement &&
+              p.rounds >= p.limit &&
+              /Round limit/.test(p.block)
+            )
+              actions.push('continue')
+            if (!p.paused) actions.push('takeover', 'pause')
+            return {
+              key: p.key,
+              status: p.status,
+              reason: p.block,
+              rounds: p.rounds,
+              limit: p.limit,
+              configuredLimit: config(p.repo).review.max_rounds,
+              findings: p.findings?.length,
+              commands: actions.map((action) => 'pr-flow ' + action + ' ' + p.key),
+            }
+          })
+        return { task: null, attention }
+      }
       return locked(
         first.key,
         async () => {
@@ -153,9 +180,11 @@ export function nextTask(list, jobFile, persist, session) {
             requests: task.requests,
             findings: p.findings,
             ci: evidence,
+            publicRepliesRequired: task.events.filter(needsReply).length,
             comments: task.events.map((event, i) => ({
               number: i + 1,
               ...event,
+              delivery: needsReply(event) ? 'github' : 'internal',
               staged: task.answers[i],
             })),
           }
@@ -182,13 +211,20 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
     const [number, decision, ...words] = args
     const index = Number(number) - 1
     check(Number.isSafeInteger(index) && t.events[index], 'Unknown comment number')
+    const external = needsReply(t.events[index])
     check(
       ['apply', 'answer', 'reject'].includes(decision) && words.join(' ').trim(),
-      'Expected apply|answer|reject and a public reply',
+      'Expected apply|answer|reject and ' + (external ? 'a public reply' : 'an internal note'),
     )
     t.answers[index] = { decision, body: words.join(' ') }
     persist(p)
-    return 'Staged ' + decision + ' for comment ' + number
+    return (
+      'Staged ' +
+      decision +
+      ' for comment ' +
+      number +
+      (external ? ' · public reply' : ' · internal only')
+    )
   }
   const [result, ...words] = args
   const reason = check(words.join(' ').trim(), 'Explain the decision')
@@ -205,6 +241,8 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
     !t.integration || !['answer', 'retry'].includes(result),
     'First integrate the current base into the PR branch',
   )
+  const reportsOnly =
+    result === 'answer' && !p.findings.length && t.events.length > 0 && !t.events.some(needsReply)
   if (result === 'retry') {
     check(t.failed, 'No failed CI')
     const evidence = await ciEvidence(p, s)
@@ -221,7 +259,9 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
     check(fix || !t.failed, 'Failing CI still needs correction')
     check(fix || !t.requests.length, 'Owner request requires a correction or explicit takeover')
     const messages = t.events.map((event, i) => {
-      const answer = check(t.answers[i], 'Missing decision for comment ' + (i + 1))
+      const answer = needsReply(event)
+        ? check(t.answers[i], 'Missing decision for comment ' + (i + 1))
+        : t.answers[i] || { decision: 'noted' }
       check(fix || answer.decision !== 'apply', 'An accepted change requires a commit')
       check(
         answer.decision !== 'reject' || event.source !== 'owner',
@@ -257,14 +297,29 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
       delete p.pendingPush
       progress(p, c, 'Pushed ' + result.slice(0, 8) + ' · verification pending')
     }
-    p.pending = { messages, requests: t.requests, head: fix ? result : s.head, base: s.base }
+    const reports = messages.filter((m) => !needsReply(m.event))
+    for (const { event } of reports) if (!p.seen.includes(event.id)) p.seen.push(event.id)
+    if (reports.length)
+      progress(
+        p,
+        c,
+        'Internal bot reports · ' + summarize(reports.map((m) => m.event)) + ' · no GitHub replies',
+      )
+    p.pending = {
+      messages: messages.filter((m) => needsReply(m.event)),
+      requests: t.requests,
+      head: fix ? result : s.head,
+      base: s.base,
+    }
     p.findings = []
     for (const [decision, label] of Object.entries({
       apply: 'Accepted',
       answer: 'Answer only',
       reject: 'Rejected',
     })) {
-      const events = messages.filter((m) => m.decision === decision).map((m) => m.event)
+      const internal = reports.filter((m) => m.decision === decision).map((m) => m.event)
+      if (internal.length) progress(p, c, label + ' · ' + summarize(internal) + ' · internal only')
+      const events = p.pending.messages.filter((m) => m.decision === decision).map((m) => m.event)
       if (events.length) progress(p, c, label + ' · ' + summarize(events) + ' · replies pending')
     }
     if (messages.some((m) => m.decision === 'reject' && m.event.source === 'human'))
@@ -279,11 +334,14 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
       author: event.author,
       path: event.path,
       line: event.line,
-      ...t.answers[i],
+      delivery: needsReply(event) ? 'github' : 'internal',
+      ...(t.answers[i] || (result === 'retry' ? {} : { decision: 'noted' })),
     })),
   })
-  p.originRounds = (p.originRounds || 0) + 1
-  p.rounds++
+  if (!reportsOnly) {
+    p.originRounds = (p.originRounds || 0) + 1
+    p.rounds++
+  }
   delete p.task
   p.status = 'verifying'
   p.last = 0

@@ -180,3 +180,20 @@ exit 255
     process.env.PATH = old
   }
 })
+
+test('next explains round limits only for this session without resuming work', async () => {
+  const { nextTask } = await import('../origin.js')
+  const job = {
+    ...make(11),
+    rounds: 3,
+    limit: 3,
+    status: 'needs-attention',
+    block: 'Round limit. Continue once or take over.',
+  }
+  const result = await nextTask(() => [job, { ...job, session: 'other' }], jobFile, persist, 'owner')
+  assert.equal(result.task, null)
+  assert.equal(result.attention.length, 1)
+  assert.equal(result.attention[0].limit, 3)
+  assert.ok(result.attention[0].commands.includes('pr-flow continue ' + job.key))
+  assert.equal(job.status, 'needs-attention')
+})

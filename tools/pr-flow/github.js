@@ -127,7 +127,11 @@ export async function fresh(p, s) {
   )
   return current
 }
+export function needsReply(event) {
+  return event.source !== 'bot' || Boolean(event.thread)
+}
 export async function reply(p, event, body) {
+  check(needsReply(event), 'Standalone bot reports are internal only')
   const message = marker + body
   if (!event.thread) {
     await gh(p.root, 'pr', 'comment', String(p.number), '--body', message)

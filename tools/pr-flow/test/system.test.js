@@ -333,6 +333,51 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await cli('tick')
   assert.equal((await json('show', key)).requests.length, 0)
   assert.match(fs.readFileSync(temp + '/calls', 'utf8'), /pr comment/)
+  const reports = Array.from({ length: 7 }, (_, i) => ({
+    id: 'report' + i,
+    updatedAt: '1',
+    author: { login: 'bot' + i, __typename: 'Bot' },
+    body: 'Build summary',
+  }))
+  pr.comments = { totalCount: 7, nodes: reports }
+  const published = () => fs.readFileSync(temp + '/calls', 'utf8').match(/pr comment/g)?.length || 0
+  const baseline = published()
+  save(temp + '/pr.json', pr)
+  await cli('tick')
+  const reportBatch = await json('next')
+  assert.equal(reportBatch.publicRepliesRequired, 0)
+  assert.equal(reportBatch.comments.length, 7)
+  assert.ok(reportBatch.comments.every((e) => e.delivery === 'internal'))
+  await cli('decide', key, '1', 'reject', 'Already handled')
+  await cli('done', key, 'answer', 'Checked all reports')
+  await cli('tick')
+  const quiet = await json('show', key)
+  assert.equal(quiet.rounds, combined.rounds)
+  assert.equal(quiet.decisions.at(-1).responses[0].decision, 'reject')
+  assert.equal(quiet.decisions.at(-1).responses[1].decision, 'noted')
+  assert.equal(quiet.seen.filter((id) => id.startsWith('report')).length, 7)
+  assert.equal(published(), baseline)
+  assert.equal((await json('next')).task, null)
+  pr.reviewThreads = {
+    totalCount: 1,
+    nodes: [
+      {
+        id: 'thread',
+        isResolved: false,
+        comments: { totalCount: 1, nodes: [{ ...reports[0], id: 'inline' }] },
+      },
+    ],
+  }
+  save(temp + '/pr.json', pr)
+  await cli('tick')
+  const inline = await json('next')
+  assert.equal(inline.publicRepliesRequired, 1)
+  assert.equal(inline.comments[0].delivery, 'github')
+  await assert.rejects(cli('done', key, 'answer', 'skip'), /Missing decision/)
+  await cli('decide', key, '1', 'answer', 'Reviewed')
+  await cli('done', key, 'answer', 'Handled inline feedback')
+  await cli('tick')
+  pr.reviewThreads = empty
   pr.isDraft = false
   pr.comments = {
     totalCount: 1,

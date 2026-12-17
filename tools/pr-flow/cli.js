@@ -54,7 +54,7 @@ const help = `pr-flow
   status [--json]    Snapshot of PRs, agents and blockers
   next | wait [--timeout SECONDS]    One queue per original session
   bind OWNER/REPO#N | release OWNER/REPO#N
-  decide OWNER/REPO#N NUMBER apply|answer|reject "Public reply"
+  decide OWNER/REPO#N NUMBER apply|answer|reject "Reply or internal note"
   done OWNER/REPO#N SHA|answer|retry "Reason" [--lesson TEXT]
   activity OWNER/REPO#N    Recent progress and comment decisions
 

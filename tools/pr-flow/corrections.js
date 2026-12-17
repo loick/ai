@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { state, check, git, read, save, locked } from './store.js'
-import { fresh, reply, resolve } from './github.js'
+import { fresh, reply, resolve, needsReply } from './github.js'
 import { initiative } from './publish.js'
 
 export async function worktree(p, s, fn) {
@@ -70,6 +70,11 @@ export async function finishResponses(p, s, checkpoint, c) {
       s.events.some((e) => e.id === event.id),
       'Comment changed during correction',
     )
+    // Older versions may have queued public replies to bot summaries.
+    if (!needsReply(event)) {
+      p.seen.push(event.id)
+      continue
+    }
     p.replyInProgress = event.id
     checkpoint()
     await reply(p, event, body)
