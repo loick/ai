@@ -73,11 +73,12 @@ test('configuration layers, rollback and narrowing', async () => {
   save(configDir + '/organizations/acme.yaml', 'routing:\n  allowed_providers: [codex]\n')
   save(
     configDir + '/repositories/github.com/acme/demo.yaml',
-    'routing:\n  allowed_providers: [claude, codex]\nprofile: strict\n',
+    'routing:\n  allowed_providers: [claude, codex]\nlinear:\n  enabled: true\nprofile: strict\n',
   )
   save(configDir + '/profiles/strict.yaml', 'review:\n  max_rounds: 4\n  ci_alert_seconds: 999\n')
   const c = config('acme/demo')
   assert.deepEqual(c.routing.allowed_providers, ['codex'])
+  assert.deepEqual(c.linear, defaults.linear)
   assert.equal(c.review.max_rounds, undefined)
   assert.equal(c.review.ci_alert_seconds, 999)
   assert.throws(() => config('acme/..'))
@@ -212,12 +213,12 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.equal(config().linear.mcp, false)
   await assert.rejects(
     cli('config', 'set', 'linear.enabled', 'true', '--repo', 'acme/demo'),
-    /either Linear/,
+    /Use linear.mcp/,
   )
   await assert.rejects(cli('create', '--title', 'Example'), /Linear MCP/)
   assert.equal(await git(remote, 'branch', '--list', 'topic'), '')
-  await cli('config', 'set', 'linear.mcp', 'false', '--repo', 'acme/demo')
-  assert.match(await cli('create', '--title', 'Example'), /pull\/42/)
+  const body = '[Ticket](https://linear.app/acme/issue/DEV-12)'
+  assert.match(await cli('create', '--title', 'Example', '--body', body), /pull\/42/)
   await cli('watch', '42')
   assert.equal((await json('review', '--pr', '42')).source, 'watcher')
   const afterPublish = await json('status', '--json')
@@ -505,33 +506,6 @@ test('checkpoint prioritizes other repositories and only exposes relevant lesson
   assert.equal(checkpoint().build, true)
   assert.equal(checkpoint([p.key]).build, false)
   fs.unlinkSync(jobFile(p.key))
-})
-test('Linear creates one parent and reuses a child across retries', async () => {
-  const { ticket } = await import('../publish.js')
-  const original = globalThis.fetch
-  const inputs = []
-  process.env.LINEAR_API_KEY = 'test'
-  globalThis.fetch = async (_, options) => {
-    const { variables } = JSON.parse(options.body)
-    const data = variables.key
-      ? { teams: { nodes: [{ id: 'team' }] } }
-      : { issueCreate: { success: true, issue: { id: 'id' + inputs.push(variables.input) } } }
-    return Response.json({ data })
-  }
-  try {
-    const c = config()
-    c.linear = { enabled: true, team: 'DEV', strategy: 'create_subissues' }
-    for (const key of ['a', 'a', 'b'])
-      await ticket({ c, key, branch: key, repo: 'acme/demo' }, { initiative: 'Endpoints' }, key)
-    assert.equal(inputs.length, 3)
-    assert.deepEqual(
-      inputs.map((i) => i.parentId),
-      [undefined, 'id1', 'id1'],
-    )
-  } finally {
-    globalThis.fetch = original
-    delete process.env.LINEAR_API_KEY
-  }
 })
 test('legacy display counts do not trigger correction limits and external auto-merge and stack conflicts remain hard stops', async () => {
   const { enqueue } = await import('../origin.js')

@@ -38,13 +38,11 @@ At a checkpoint inspect any proposals for unrelated fixes. In automatic mode for
 
 Use the effective repository settings. Keep a stable `--initiative` across related PRs. Check for existing tickets before creating any, including on retries after a partial failure.
 
-A connected MCP alone does not enable ticket creation. When `linear.mcp` is true, the skill handles Linear through the host's MCP connection. Require `linear.enabled` to be false to prevent a second lookup by the CLI.
+A connected MCP alone does not enable ticket creation. When `linear.mcp` is true, the skill handles Linear through the host's MCP connection.
 
 - Verify an issue from the request or branch with `get_issue`. Otherwise use `list_issues` in `linear.team` to find matching work. Stop before publication if the match is ambiguous or MCP fails.
 - When ticket creation is authorized, use `save_issue` for missing work. For an initiative, reuse or create its parent and follow `linear.strategy`. With `create_subissues`, use one child per branch. With `reuse_parent`, link the parent. In `manual` mode, only link an existing issue.
-- Include the verified issue URL once in the PR body and follow the repository's title convention. Omit `--ticket` and `--parent`. The CLI requires a matching Linear URL in MCP mode. If an issue is missing in manual mode, ask for a ticket before publishing.
-
-With only `linear.enabled` set to true, let the CLI handle Linear. Pass an existing issue via `--ticket` and a known initiative parent via `--parent`.
+- Include the verified issue URL once in the PR body and follow the repository's title convention. The CLI requires a matching Linear URL in MCP mode. If an issue is missing in manual mode, ask for a ticket before publishing.
 
 ## Writing the PR description
 

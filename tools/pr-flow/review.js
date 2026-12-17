@@ -287,7 +287,7 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
     if (c.providers[target.provider].billing === 'subscription') {
       for (const k of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'MISTRAL_API_KEY']) delete env[k]
     }
-    for (const k of ['LINEAR_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN']) delete env[k]
+    for (const k of ['GH_TOKEN', 'GITHUB_TOKEN']) delete env[k]
     const metric = {
       ...target,
       recordedAt: Date.now(),

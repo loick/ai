@@ -205,7 +205,7 @@ export const defaults = {
   },
   history: { enabled: true, storage: 'local' },
   evaluation: { enabled: false, sonnet_vs_opus: false, sample_rate: 0.05, max_runs: 5 },
-  linear: { enabled: false, mcp: false, strategy: 'create_subissues' },
+  linear: { mcp: false, strategy: 'create_subissues' },
   notifications: { progress: true },
   out_of_scope: { corrective_pr: 'suggest' },
 }
@@ -265,7 +265,7 @@ export function config(repo) {
     ['manual', 'create_subissues', 'reuse_parent'].includes(c.linear.strategy),
     'Invalid Linear strategy',
   )
-  check(!(c.linear.mcp && c.linear.enabled), 'Use either Linear MCP or Linear API')
+  delete c.linear.enabled // Ignore the retired setting in existing YAML.
   check(
     ['before-publication', 'after-publication'].includes(c.review.timing),
     'Invalid review.timing',
@@ -300,7 +300,6 @@ export function config(repo) {
     c.providers.codex.enabled,
     c.providers.claude.enabled,
     c.providers.mistral.enabled,
-    c.linear.enabled,
     c.linear.mcp,
     c.evaluation.enabled,
     c.evaluation.sonnet_vs_opus,
@@ -322,6 +321,7 @@ export function setConfig(key, value, repo) {
     configDir + (repo ? '/repositories/github.com/' + repoName(repo) + '.yaml' : '/config.yaml')
   let data = yaml(file)
   check(key !== 'review.max_rounds', 'Use review.max_corrections instead.')
+  check(key !== 'linear.enabled', 'Use linear.mcp to configure Linear.')
   const parts = key.split('.').map(safeName)
   let layer = parse(value)
   for (const k of parts.reverse()) layer = { [k]: layer }

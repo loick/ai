@@ -140,17 +140,17 @@ test('conflicts keep feedback until CI settles and defer replies to the integrat
   assert.equal(p.findings.length, 1)
   assert.equal(p.seen.length, 0)
 })
-test('MCP mode requires an explicit matching Linear link without an API token', async () => {
-  const { ticket } = await import('../publish.js')
-  const l = { c: { linear: { enabled: false, mcp: true, team: 'STK' } } }
+test('MCP mode requires an explicit matching Linear link', async () => {
+  const { validateLinearLink } = await import('../publish.js')
+  const settings = { mcp: true, team: 'STK' }
   for (const body of [
     '',
     'https://linear.app/company/issue/WRONG-4',
     'https://linear.app.invalid/company/issue/STK-12',
   ])
-    await assert.rejects(ticket(l, { body }, 'title'), /Linear MCP/)
+    assert.throws(() => validateLinearLink(settings, body), /Linear MCP/)
   const body = '[Ticket](https://linear.app/company/issue/STK-12/task)'
-  assert.equal((await ticket(l, { body }, 'title')).identifier, 'STK-12')
+  assert.doesNotThrow(() => validateLinearLink(settings, body))
 })
 
 test('worktree cleanup preserves both operation failure and success', async () => {

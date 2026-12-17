@@ -42,7 +42,7 @@ import { restack } from './corrections.js'
 import { migrateMemory } from './memory.js'
 import { sync, insights, recall, remember } from './history.js'
 const options = {}
-for (const key of 'pr timeout lesson reproduced rejection miss repo org company since base branch author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
+for (const key of 'pr timeout lesson reproduced rejection miss repo org company since base branch author intent title body mode session initiative stack trunk directory storage strategy provider'.split(
   ' ',
 ))
   options[key] = { type: 'string' }
@@ -74,7 +74,7 @@ const help = `pr-flow
          [--plan] [--again] [--strategy balanced|economy|thorough] [--provider NAME]
   dismiss ID REASON [--base REF]
   create --title TEXT [--body TEXT] [--intent TEXT] [--author NAME] [--mode draft|ready|auto-merge]
-         [--initiative NAME] [--ticket ID] [--parent ID] [--base REF] [--stack owner/repo#N]
+         [--initiative NAME] [--base REF] [--stack owner/repo#N]
   watch NUMBER [--intent TEXT] [--session ID] [--mode MODE]
   start | stop | tick | checkpoint
   ack-human OWNER/REPO#N    Mark displayed standalone human comments as read locally

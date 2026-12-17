@@ -121,75 +121,15 @@ export async function localReview(ctx, opt) {
     }),
   )
 }
-async function linear(query, variables) {
-  const auth = check(process.env.LINEAR_API_KEY, 'Set LINEAR_API_KEY')
-  const response = await fetch('https://api.linear.app/graphql', {
-    method: 'POST',
-    headers: { Authorization: auth, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query, variables }),
-    signal: AbortSignal.timeout(20000),
-  })
-  const json = await response.json()
-  check(response.ok && !json.errors && json.data, 'Linear request failed')
-  return json.data
-}
-export async function ticket(l, opt, title) {
-  const settings = l.c.linear
-  if (settings.mcp) {
-    check(!opt.ticket && !opt.parent, 'Linear MCP requires the verified issue URL in --body')
-    const links = (opt.body || '').matchAll(
-      /(?:^|[\s(<])(https:\/\/linear\.app\/[\w-]+\/issue\/([A-Z][A-Z0-9]*)-([0-9]+))(?=[\s/)#?>.,]|$)/g,
-    )
-    const issue = [...links].find((m) => !settings.team || m[2] === settings.team.toUpperCase())
-    check(
-      issue,
-      'Linear MCP: resolve the ticket in the original agent and include its verified Linear URL in --body before publishing',
-    )
-    return { identifier: issue[2] + '-' + issue[3] }
-  }
-  if (!settings.enabled) return
-  const path = state + '/tickets/' + hash(l.key) + '.json'
-  const explicit = opt.ticket || l.branch.match(/\b[A-Z]+-\d+\b/)?.[0]
-  if (explicit) {
-    const { issue } = await linear('query($id:String!){issue(id:$id){id identifier url}}', {
-      id: explicit,
-    })
-    return check(issue, 'Unknown Linear issue')
-  }
-  if (read(path)) return read(path)
-  if (settings.strategy === 'manual') return
-  const team = check(settings.team, 'Configure linear.team')
-  const { teams } = await linear('query($key:String!){teams(filter:{key:{eq:$key}}){nodes{id}}}', {
-    key: team,
-  })
-  const teamId = check(teams.nodes[0]?.id, 'Linear team missing')
-  async function create(title, parentId) {
-    const { issueCreate } = await linear(
-      'mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{id identifier url}}}',
-      { input: { teamId, title, parentId } },
-    )
-    return check(issueCreate.success && issueCreate.issue, 'Could not create Linear issue')
-  }
-  let parent
-  if (opt.initiative) {
-    const file = initiative(l.repo, opt.initiative)
-    parent = await locked(
-      file,
-      async () => {
-        const data = read(file, {})
-        data.parent ??= opt.parent
-          ? (await linear('query($id:String!){issue(id:$id){id identifier url}}', { id: opt.parent }))
-              .issue
-          : await create(opt.initiative)
-        save(file, data)
-        return data.parent
-      },
-      30000,
-    )
-  }
-  const issue = parent && settings.strategy === 'reuse_parent' ? parent : await create(title, parent?.id)
-  save(path, issue)
-  return issue
+export function validateLinearLink(settings, body = '') {
+  if (!settings.mcp) return
+  const links = body.matchAll(
+    /(?:^|[\s(<])(https:\/\/linear\.app\/[\w-]+\/issue\/([A-Z][A-Z0-9]*)-([0-9]+))(?=[\s/)#?>.,]|$)/g,
+  )
+  check(
+    [...links].some((match) => !settings.team || match[2] === settings.team.toUpperCase()),
+    'Linear MCP: resolve the ticket in the original agent and include its verified Linear URL in --body before publishing',
+  )
 }
 export async function publish(ctx, opt, register) {
   const l = await local(ctx, opt)
@@ -216,12 +156,12 @@ export async function publish(ctx, opt, register) {
       check(l.branch !== base, 'Cannot publish base')
       const existing = JSON.parse(await gh(l.root, 'pr', 'list', '--head', l.branch, '--json', 'number'))
       check(!existing.length, 'PR already exists. Use watch.')
-      const issue = await ticket(l, { ...opt, initiative: opt.initiative || review?.initiative }, title)
+      validateLinearLink(l.c.linear, opt.body)
       check((await git(l.root, 'branch', '--show-current')) === l.branch, 'Branch changed')
       check(!(await git(l.root, 'status', '--porcelain')), 'Working tree changed')
       check((await git(l.root, 'rev-parse', 'HEAD')) === l.head, 'Branch changed')
       await git(l.root, 'push', 'origin', l.head + ':refs/heads/' + l.branch)
-      const body = [check(opt.body || title, 'Provide --body'), issue?.url].filter(Boolean).join('\n\n')
+      const body = opt.body || title
       const url = await verifiedWrite(
         l,
         'create PR',

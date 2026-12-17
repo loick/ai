@@ -177,7 +177,7 @@ Vibe is optional, disabled by default and classified as API billing. Explicitly 
 lifecycle:
   mode: draft
 linear:
-  enabled: true
+  mcp: true
   team: ENG
   strategy: create_subissues
 review:
@@ -188,9 +188,7 @@ history:
   storage: local
 ```
 
-To require Linear MCP for one repository, set `pr-flow config set linear.team ENG --repo owner/repo` and `pr-flow config set linear.mcp true --repo owner/repo`. Leave linear.enabled false. The author searches Linear, verifies or creates the ticket according to repository policy and includes its URL in the body. The CLI checks the URL format and team before pushing. Only the agent can verify the issue via MCP. Connecting the MCP alone does not change repository policy.
-
-The separate linear.enabled mode uses LINEAR_API_KEY for its GraphQL API only. Use --ticket ENG-12 to associate existing work or --initiative NAME --parent ENG-10 for an existing parent. Otherwise an initiative creates one parent and a subissue per published branch. Other strategies are reuse_parent and manual. Verify links on retries after network failure.
+To require Linear MCP for one repository, set `pr-flow config set linear.team ENG --repo owner/repo` and `pr-flow config set linear.mcp true --repo owner/repo`. The author searches Linear, verifies or creates the ticket according to repository policy and includes its URL in the body. The CLI checks the URL format and team before pushing. Only the agent can verify the issue via MCP. Connecting the MCP alone does not change repository policy.
 
 Add reviewers/domain.md in the personal config directory. Register its name under review.reviewers with always, adaptive or disabled. Globs support * within a component and ** across components.
 
@@ -209,7 +207,7 @@ Installation adds UserPromptSubmit and Stop hooks to Codex and Claude Code. Revi
 
 ## History and evaluation
 
-Closed PRs lose their working state. Initiative lessons and Linear parent references live separately until explicitly removed. Local history stores repository identifiers, PR numbers, reviewer metrics, comparisons and outcome counts, excluding code, prompts, diffs and discussion text. Active state does contain sensitive data. Provider CLIs may also keep their own logs.
+Closed PRs lose their working state. Initiative lessons live separately until explicitly removed. Local history stores repository identifiers, PR numbers, reviewer metrics, comparisons and outcome counts, excluding code, prompts, diffs and discussion text. Active state does contain sensitive data. Provider CLIs may also keep their own logs.
 
 ```sh
 pr-flow outcome 'owner/repo#124' miss:pagination
@@ -243,7 +241,7 @@ GitHub reads get at most three attempts for truncated JSON and temporary network
 
 ## Verification
 
-Run `npm ci` and `npm test` in tools/pr-flow. Fixtures use temporary repositories, an isolated HOME for installation, fake model CLIs, fake GitHub and mocked Linear. No live accounts are needed. Exercise real service versions and hooks on a disposable draft before enabling unattended writes. GitHub discussions over 100 items per connection and single lines or file headers exceeding the diff budget require manual handling.
+Run `npm ci` and `npm test` in tools/pr-flow. Fixtures use temporary repositories, an isolated HOME for installation, fake model CLIs, and fake GitHub. No live accounts are needed. Exercise real service versions and hooks on a disposable draft before enabling unattended writes. GitHub discussions over 100 items per connection and single lines or file headers exceeding the diff budget require manual handling.
 
 ### Reviewer outcomes
 
