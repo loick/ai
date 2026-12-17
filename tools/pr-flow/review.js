@@ -1,3 +1,4 @@
+import { splitDiff } from './review-context.js'
 import { fileURLToPath } from 'node:url'
 import { decode, diagnose, OutputError } from './diagnostics.js'
 import fs from 'node:fs'
@@ -25,7 +26,7 @@ const engineering =
 const specialists = {
   architecture: [
     /domain|application|interface |class |module|service/i,
-    'Check ownership, dependency direction, public contracts and cohesion.',
+    'Check ownership, dependency direction, public contracts and cohesion. Challenge new state machines, duplicated cache logic, listeners and bespoke synchronization. Look for an existing library primitive or repository pattern. Trace concurrent behavior and cleanup. Propose a simpler design only if it preserves stated invariants and identify a regression test. Avoid speculative rewrites.',
   ],
   security: [
     /auth|permission|secret|token|payment|session|access.control/i,
@@ -68,7 +69,7 @@ function matches(pattern, file) {
     .join('.*')
   return new RegExp('^' + escaped + '$').test(file)
 }
-export function plan(diff, c) {
+export function plan(diff, c, round = 1) {
   const paths = Array.from(diff.matchAll(/^diff --git a\/.+ b\/(.+)$/gm), (m) => m[1])
   const signal =
     paths.join(' ') +
@@ -80,6 +81,7 @@ export function plan(diff, c) {
   const critical =
     /permission|authenticat|authoriz|payment|drop table|migration|transaction|billing/i.test(signal)
   const jobs = []
+  const protectedJobs = new Set()
   for (const [name, activation] of Object.entries(c.review.reviewers)) {
     if (activation === 'disabled') continue
     const local = custom(name)
@@ -92,6 +94,8 @@ export function plan(diff, c) {
         ? spec[0].test(signal)
         : name === 'engineering' || critical || c.routing.strategy === 'thorough'
     if (activation !== 'always' && !triggered) continue
+    if (local || activation === 'always' || name === 'engineering' || name === 'security')
+      protectedJobs.add(name)
     const deep =
       critical || ['security', 'architecture'].includes(name) || c.routing.strategy === 'thorough'
     jobs.push({
@@ -108,7 +112,18 @@ export function plan(diff, c) {
     jobs.some((j) => j.name === 'engineering'),
     'Engineering review required',
   )
-  return jobs.sort((a, b) => Number(b.name === 'engineering') - Number(a.name === 'engineering'))
+  const ordered = jobs.sort(
+    (a, b) => Number(b.name === 'engineering') - Number(a.name === 'engineering'),
+  )
+  if (round <= 2 || critical || c.review.reduce_reviewers === false) return ordered
+  const keep = (job) => protectedJobs.has(job.name)
+  const extra = ordered.filter((j) => !keep(j) && j.name !== 'second-opinion')
+  // Prefer domains with the most matching changed lines over config order.
+  const signals = signal.split('\n')
+  const score = (job) => signals.filter((line) => specialists[job.name][0].test(line)).length
+  extra.sort((a, b) => score(b) - score(a))
+  const selected = new Set(extra.slice(0, round <= 4 ? 2 : 1))
+  return ordered.filter((j) => keep(j) || selected.has(j))
 }
 export function route(c, job, avoid) {
   const rule = c.routing.reviewers?.[job.name] || {}
@@ -133,8 +148,7 @@ export function route(c, job, avoid) {
       (provider === 'codex' ? (job.tier === 'deep' ? 'high' : 'medium') : null),
   }
 }
-export function preview(diff, c, author) {
-  const jobs = plan(diff, c)
+export function preview(diff, c, author, jobs = plan(diff, c)) {
   const primary = route(c, jobs[0], author)
   return jobs.map(({ instructions, ...job }) => ({
     ...job,
@@ -354,13 +368,28 @@ export function synthesize(results) {
   return [...groups.values()]
 }
 export async function review(ctx, diff, intent, priority = 2) {
-  check(
-    diff && diff.length <= ctx.c.review.max_chars,
-    'Diff empty or too large. Split the change or adjust review.max_chars.',
-  )
-  const jobs = plan(diff, ctx.c)
-  const reviewPlan = preview(diff, ctx.c, ctx.author)
-  ctx.onReviewStart?.(jobs.length)
+  const chunks = splitDiff(diff, ctx.c.review.max_chars)
+  const batches = chunks.map((part) => ({ part, jobs: plan(part, ctx.c, ctx.reviewRound) }))
+  ctx.onReviewStart?.(batches.reduce((n, b) => n + b.jobs.length, 0))
+  const reports = []
+  for (const { part, jobs } of batches)
+    reports.push(await reviewPart(ctx, part, intent, priority, jobs, chunks.length))
+  if (reports.length === 1) return reports[0]
+  const findings = new Map()
+  for (const report of reports)
+    for (const f of report.findings) {
+      const previous = findings.get(f.id)
+      if (previous) previous.reviewers = [...new Set([...previous.reviewers, ...f.reviewers])]
+      else findings.set(f.id, f)
+    }
+  return {
+    findings: [...findings.values()],
+    metrics: reports.flatMap((r) => r.metrics),
+    plan: [...new Map(reports.flatMap((r) => r.plan).map((j) => [j.name, j])).values()],
+  }
+}
+async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
+  const reviewPlan = preview(diff, ctx.c, ctx.author, jobs)
   const primary = reviewPlan[0].provider
   const inputs = JSON.stringify({ intent, diff })
   async function execute(job, rank = priority) {
@@ -368,6 +397,14 @@ export async function review(ctx, diff, intent, priority = 2) {
       ctx,
       job,
       job.instructions +
+        (parts > 1
+          ? '\nThis is one part of a larger diff. Missing context is not evidence of a defect. Cite exact new line numbers in this part.'
+          : '') +
+        (ctx.reviewLevels
+          ? '\nReport only these severities: ' +
+            ctx.reviewLevels.join(', ') +
+            '. Omit lesser findings without inflating their severity.'
+          : '') +
         '\nReport {"findings":[{"file":"relative path","line":1,"severity":"critical|high|medium|low|nit","issue":"specific problem","evidence":"proof","fix":"action"}]}. Empty list if clean.\n' +
         inputs,
       job.name === 'engineering' ? ctx.author : primary,
@@ -375,6 +412,7 @@ export async function review(ctx, diff, intent, priority = 2) {
       true,
     )
     const validated = synthesize([result])
+    result.metric.candidateIds = validated.map((f) => f.id)
     result.metric.count = validated.length
     result.metric.severe = validated.filter((f) => ['critical', 'high'].includes(f.severity)).length
     return result
@@ -392,7 +430,7 @@ export async function review(ctx, diff, intent, priority = 2) {
   const exp = ctx.c.evaluation
   const sample = Number.parseInt(hash(ctx.key + diff).slice(0, 8), 16) / 2 ** 32
   let comparison
-  if (exp.enabled && sample < exp.sample_rate) {
+  if (parts === 1 && exp.enabled && sample < exp.sample_rate) {
     const path =
       state + '/experiments/' + hash(ctx.repo + new Date().toISOString().slice(0, 7)) + '.json'
     const reserved = await locked(

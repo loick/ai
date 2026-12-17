@@ -126,10 +126,6 @@ async function configure(data, file) {
       Math.min(limits.max_agents, limits.max_agents_per_pr),
       limits.max_agents,
     )
-    data.review.max_rounds = await count(
-      'Combien de rounds avant de te rendre la main ?',
-      data.review.max_rounds,
-    )
     data.evaluation.enabled = await yes(
       'Comparer ponctuellement deux reviews (5 %, jusqu’à 5 essais par repo et par mois) ?',
       false,
@@ -145,7 +141,6 @@ async function configure(data, file) {
       Publication: data.lifecycle.mode,
       'Agents simultanés': limits.max_agents,
       'Agents par PR': limits.max_agents_per_pr,
-      Rounds: data.review.max_rounds,
       Comparaisons: data.evaluation.enabled,
     })
     console.log('Linear et le recours aux API payantes restent désactivés.')

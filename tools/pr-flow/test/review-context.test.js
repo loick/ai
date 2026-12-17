@@ -1,0 +1,164 @@
+import test, { after } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-review-batches-'))
+process.env.PR_FLOW_HOME = home
+after(() => fs.rmSync(home, { recursive: true, force: true }))
+const { git, config, save, state } = await import('../store.js')
+const { dependencies, splitDiff } = await import('../review-context.js')
+const { addedLines, triageBatches } = await import('../review-publication.js')
+const { review, plan } = await import('../review.js')
+const { outcomeMetrics, insights } = await import('../history.js')
+const { handleTask } = await import('../origin.js')
+const diff = (name, rows) =>
+  'diff --git a/' +
+  name +
+  ' b/' +
+  name +
+  '\n--- a/' +
+  name +
+  '\n+++ b/' +
+  name +
+  '\n@@ -3,2 +3,' +
+  (rows + 1) +
+  ' @@\n keep\n-remove\n' +
+  Array.from({ length: rows }, (_, i) => '+line ' + i + '\n').join('')
+
+test('a large hunk preserves every changed line and routes each finding once', () => {
+  const text = diff('a.js', 300) + diff('b.js', 4)
+  const chunks = splitDiff(text, 240)
+  assert.ok(chunks.length > 2)
+  assert.ok(chunks.every((part) => part.length <= 240))
+  const actual = chunks.flatMap((part) => [...(addedLines(part).get('a.js') || [])])
+  assert.deepEqual(actual, [...addedLines(text).get('a.js')])
+  const candidates = [
+    { file: 'a.js', line: 9 },
+    { file: 'a.js', line: 301 },
+    { file: 'b.js', line: 4 },
+  ]
+  const batches = triageBatches(text, candidates, 240)
+  assert.deepEqual(
+    batches.flatMap((b) => b.candidates),
+    candidates,
+  )
+  for (const b of batches) for (const f of b.candidates) assert.ok(b.lines.get(f.file).has(f.line))
+  assert.throws(() => splitDiff(diff('big', 1) + '+' + 'a'.repeat(500), 240), /Single diff line/)
+})
+
+test('multi-file reviews merge results and report one batch per bounded input', async () => {
+  const c = config()
+  c.review.max_chars = 280
+  c.review.reviewers = { engineering: 'always' }
+  const root = home + '/bin'
+  fs.mkdirSync(root)
+  fs.writeFileSync(
+    root + '/codex',
+    `#!/usr/bin/env node
+const input=require('fs').readFileSync(0,'utf8')
+const {diff}=JSON.parse(input.trim().split('\\n').at(-1))
+const file=diff.split(' ')[2].slice(2)
+const text=JSON.stringify({findings:[{file,line:4,issue:'missing guard',severity:'medium'}]})
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}))`,
+    { mode: 0o700 },
+  )
+  process.env.PATH = root + path.delimiter + process.env.PATH
+  const result = await review({ key: 'repo#3', c }, diff('a.js', 18) + diff('b.js', 18), 'intent')
+  assert.deepEqual(
+    result.findings.map((f) => f.file),
+    ['a.js', 'b.js'],
+  )
+  assert.equal(result.metrics.length, 2)
+  assert.equal(result.plan.length, 1)
+})
+
+test('triage reads only relevant, bounded direct dependencies from the pinned commit', async () => {
+  const root = home + '/repo'
+  fs.mkdirSync(root)
+  await git(root, 'init')
+  save(
+    root + '/feature.ts',
+    "import { reportError } from '@acme/shared/reportError'\nimport { unused } from './unused'\nreportError(err)",
+  )
+  save(root + '/packages/shared/src/reportError.ts', 'export function reportError() {}')
+  save(root + '/unused.ts', 'ignored')
+  await git(root, 'add', '.')
+  await git(
+    root,
+    '-c',
+    'user.name=test',
+    '-c',
+    'user.email=test@example.com',
+    '-c',
+    'commit.gpgsign=false',
+    'commit',
+    '-m',
+    'test',
+  )
+  const head = await git(root, 'rev-parse', 'HEAD')
+  save(root + '/packages/shared/src/reportError.ts', 'uncommitted')
+  const candidates = [{ file: 'feature.ts', line: 3 }]
+  const imports = await dependencies(root, head, candidates)
+  assert.deepEqual(imports, [
+    { file: 'packages/shared/src/reportError.ts', text: 'export function reportError() {}' },
+  ])
+  assert.deepEqual(await dependencies(root, head, candidates, 10), [])
+})
+
+test('adaptive specialists taper while mandatory and risky reviews remain', () => {
+  const c = config()
+  const text = diff('a.tsx', 3) + '+class cache retry token'
+  const names = (round, d = text) => plan(d, c, round).map((j) => j.name)
+  assert.deepEqual(names(1), names(2))
+  assert.ok(names(2).length > names(3).length)
+  assert.ok(names(3).length > names(5).length)
+  assert.ok(names(5).includes('security'))
+  c.review.reviewers.frontend = 'always'
+  assert.ok(names(5).includes('frontend'))
+  assert.deepEqual(names(5, text + ' payment'), names(1, text + ' payment'))
+  c.review.reduce_reviewers = false
+  assert.deepEqual(names(5), names(1))
+})
+
+test('explicit evidence stays separate from public text and rates use only attributed outcomes', async () => {
+  const p = {
+    session: 'me',
+    task: { claimed: true, answers: [], events: [{ flowFinding: true, thread: 't', source: 'bot' }] },
+  }
+  await handleTask(p, 'me', 'decide', ['1', 'apply', 'fixed'], () => {}, {
+    reproduced: 'regression test',
+  })
+  assert.deepEqual(p.task.answers[0], {
+    decision: 'apply',
+    body: 'fixed',
+    reproduction: 'regression test',
+  })
+  const metrics = outcomeMetrics({
+    metrics: [
+      {
+        name: 'engineering',
+        provider: 'codex',
+        version: 'a',
+        ms: 1,
+        publishedIds: ['a', 'b', 'c', 'd'],
+      },
+    ],
+    decisions: [
+      {
+        responses: [
+          { findingId: 'a', ...p.task.answers[0] },
+          { findingId: 'b', decision: 'reject' },
+          { findingId: 'c', decision: 'apply' },
+        ],
+      },
+    ],
+  })
+  save(state + '/history/one.json', { metrics, comparisons: [], time: Date.now(), repo: 'org/project' })
+  const q = Object.values(insights().reviewers)[0].quality
+  assert.equal(q.unanswered, 1)
+  assert.equal(q.acceptanceRate, 2 / 3)
+  assert.equal(q.rejectionRate, 1 / 3)
+  assert.equal(q.documentedReproductionRate, 0.5)
+  assert.ok(!JSON.stringify(metrics).includes('regression test'))
+})

@@ -36,7 +36,6 @@ export function ordered(prs, session) {
 }
 
 export async function enqueue(p, s, c, events, failed) {
-  if (p.rounds >= p.limit) return stop(p, 'Round limit. Continue once or take over.')
   const signature = hash(JSON.stringify([fingerprint(s), p.requests, p.findings]))
   if (p.task?.signature === signature) {
     p.status = 'waiting-for-origin'
@@ -117,22 +116,12 @@ export function nextTask(list, jobFile, persist, session) {
           .map((p) => {
             const actions = ['show']
             if (p.paused) actions.push('resume')
-            else if (
-              !p.pendingPush &&
-              !p.replyInProgress &&
-              !p.disagreement &&
-              p.rounds >= p.limit &&
-              /Round limit/.test(p.block)
-            )
-              actions.push('continue')
             if (!p.paused) actions.push('takeover', 'pause')
             return {
               key: p.key,
               status: p.status,
               reason: p.block,
               rounds: p.rounds,
-              limit: p.limit,
-              configuredLimit: config(p.repo).review.max_rounds,
               findings: p.findings?.length,
               commands: actions.map((action) => 'pr-flow ' + action + ' ' + p.key),
             }
@@ -216,7 +205,17 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
       ['apply', 'answer', 'reject'].includes(decision) && words.join(' ').trim(),
       'Expected apply|answer|reject and ' + (external ? 'a public reply' : 'an internal note'),
     )
-    t.answers[index] = { decision, body: words.join(' ') }
+    const evidence = opt?.reproduced?.trim()
+    if (opt?.reproduced !== undefined)
+      check(
+        evidence && decision === 'apply' && t.events[index].flowFinding,
+        'Use --reproduced with evidence for an applied PR Flow finding',
+      )
+    t.answers[index] = {
+      decision,
+      body: words.join(' '),
+      ...(evidence ? { reproduction: evidence } : {}),
+    }
     persist(p)
     return (
       'Staged ' +
@@ -331,6 +330,9 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
     reason,
     responses: t.events.map((event, i) => ({
       id: event.id,
+      findingId: event.flowFinding
+        ? event.body.match(/<!-- pr-flow-finding:([a-f0-9]{16}) -->/)?.[1]
+        : undefined,
       author: event.author,
       path: event.path,
       line: event.line,

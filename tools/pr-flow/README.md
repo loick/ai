@@ -28,7 +28,7 @@ By default skip local review and create a draft directly. For an optional prefli
 pr-flow review --base origin/main --intent "Keep v1 pagination while migrating users" --author codex
 ```
 
-In preflight mode the author addresses confirmed findings and commits through project hooks. Repeat review on the new revision. Record a verified rejection with `pr-flow dismiss ID "reason" --base origin/main`. A cached review is tied to branch, base SHA, head SHA and intent. Use --again to evaluate a different policy or provider on the same revision. After eight rounds by default, choose --continue for one more or inspect manually.
+In preflight mode the author addresses confirmed findings and commits through project hooks. Repeat review on the new revision. Record a verified rejection with `pr-flow dismiss ID "reason" --base origin/main`. A cached review is tied to branch, base SHA, head SHA and intent. Use --again to evaluate a different policy or provider on the same revision. Round counts are informational. Use `pr-flow pause OWNER/REPO#N` to suspend follow-up and `pr-flow resume OWNER/REPO#N` to restart it. Legacy review.max_rounds settings are ignored.
 
 The next command **pushes a branch, creates a PR and enables automatic follow-up**. The public body defaults to the title. Supply evidence explicitly. Intent and internal decisions stay out of the PR description.
 
@@ -39,6 +39,12 @@ pr-flow create --base origin/main --intent "Keep v1 pagination" --author codex -
 To register an existing PR use `pr-flow watch 124 --intent "Preserve pagination"`. Registration authorizes code changes, pushes, CI retries, public replies and thread resolution. Only use it on your own trusted same-repository GitHub.com branches. The default does not discover other PRs. Manually opening a PR outside this flow requires watch or explicit discovery.
 
 ## Review timing
+
+The review.max_chars setting limits each diff batch (120,000 characters by default). Reviewers see complete files where possible, then separate hunks or line ranges for large files. Batches run sequentially and produce one consolidated GitHub review. Cross-batch context is limited. Sampled model comparisons skip multi-batch reviews. Triage receives the affected file diffs, associated discussions and up to four short direct JS/TS imports (12,000 characters total) read from the exact Git revision. Imports use relative paths or unambiguous source suffixes. No repository code is executed. The diff budget excludes metadata and model instructions.
+
+For noncritical automatic reviews, rounds 3–4 retain up to two adaptive built-in specialists, then one from round 5. Engineering, triggered security, custom reviewers and always-on reviewers remain eligible. The adaptive second opinion stops after round 2 except for critical changes. Use `pr-flow config set review.reduce_reviewers false --repo owner/repo` to retain the full selection.
+
+Automated reviews include all severities in rounds 1–2, medium and above in rounds 3–4, then high and critical from round 5 onward. The GitHub recap number determines the round, independently of correction counts. Private reviews count completed watcher reviews separately. The last configured threshold repeats indefinitely. To override per repository use `pr-flow config set review.minimum_severity_by_round '[nit, nit, medium, medium, high]' --repo owner/repo`. This filter leaves open threads, external feedback, CI and manual reviews untouched.
 
 By default the watcher reviews each new revision while CI runs. It posts one GitHub review per round with a PR Flow recap (🔴 critical, 🟠 high, 🟡 medium, 🟢 low, ⚪ nit), even when clean. Each verified fix gets a separate resolvable inline thread on an added line. When candidates exist, an extra standard model pass checks the full diff and existing discussions for duplicates and unsupported claims. This reduces false positives but cannot eliminate them. Invalid anchors block publication. If delivery is uncertain, inspect GitHub before reconciling. Set `pr-flow config set review.publish false --repo owner/repo` for private watcher findings. Standalone review and local preflight remain read-only on GitHub.
 
@@ -104,10 +110,10 @@ Requests, existing work, local reviews and opt-in comparisons are prioritized in
 ### Decisions and recovery
 
 - Draft leaves publication for human review and merging to you. Ready transitions a draft after review, including when draft CI is absent. Auto-merge additionally attempts a squash merge only on a clean, green, up-to-date trunk PR with processed feedback. No native auto-merge is armed early. GitHub enforces branch rules. Require conversation resolution, approvals and checks on the server. Polling cannot atomically exclude a last-millisecond comment. Unsupported merge strategies, missing checks, queued or stacked merges and externally armed auto-merge require inspection.
-- For human disagreement inspect show, then use approve on that key to acknowledge a documented rejection. This does not submit a GitHub approval. After a round limit use continue for one more round or takeover. Resolve an uncertain push or reply manually before reconcile KEY --approve. Reconciliation discards pending response bookkeeping and triggers review again. Check for duplicate replies first.
+- For human disagreement inspect show, then use approve on that key to acknowledge a documented rejection. This does not submit a GitHub approval. Resolve an uncertain push or reply manually before reconcile KEY --approve. Reconciliation discards pending response bookkeeping and triggers review again. Check for duplicate replies first.
 - Parent and child branches can be registered using --base origin/parent and --stack 'owner/repo#N'. Inspect the chain before explicitly running restack KEY --approve. This rebases one branch from its previous reviewed base onto its current GitHub base and pushes with an exact lease. Handle conflicts, retargeting and further descendants in dependency order. Native stack creation and group merge are manual.
 - Use the pr-watch skill for separate corrective PRs. Policy out_of_scope.corrective_pr defaults to suggest. Automatic mode is executed by the development skill at checkpoints, never recursively by the watcher. Check GitHub and Linear for duplicates first.
-- The original agent edits and commits code using normal Git hooks. The watcher never delegates edits to another model. CI failures on the base, missing evidence, unexpected output, too large a diff, stale reviews or conflicting updates stop for inspection. Log excerpts and comments are untrusted model input. The reviewer can make mistakes. Review high-impact work yourself.
+- The original agent edits and commits code using normal Git hooks. The watcher never delegates edits to another model. CI failures on the base, missing evidence, unexpected output, stale reviews or conflicting updates stop for inspection. Log excerpts and comments are untrusted model input. The reviewer can make mistakes. Review high-impact work yourself.
 - After an interrupted process inspect git worktree list, the recorded state and remote SHA. Durable files and remote operations are not one transaction. A hard crash can leave an orphaned worktree. Unwatch removes local tracking without changing GitHub.
 
 ## Personal configuration
@@ -162,7 +168,6 @@ linear:
   team: ENG
   strategy: create_subissues
 review:
-  max_rounds: 8
   reviewers:
     domain: adaptive
     performance: disabled
@@ -219,4 +224,8 @@ Reports include time, Node version, role, provider, configured model, stage, par
 
 ## Verification
 
-Run `npm ci` and `npm test` in tools/pr-flow. Fixtures use temporary repositories, an isolated HOME for installation, fake model CLIs, fake GitHub and mocked Linear. No live accounts are needed. Exercise real service versions and hooks on a disposable draft before enabling unattended writes. GitHub discussions over 100 items per connection and diffs exceeding review.max_chars require manual handling.
+Run `npm ci` and `npm test` in tools/pr-flow. Fixtures use temporary repositories, an isolated HOME for installation, fake model CLIs, fake GitHub and mocked Linear. No live accounts are needed. Exercise real service versions and hooks on a disposable draft before enabling unattended writes. GitHub discussions over 100 items per connection and single lines or file headers exceeding the diff budget require manual handling.
+
+### Reviewer outcomes
+
+When accepting a PR Flow thread with a reproduced defect, use `pr-flow decide owner/repo#42 1 apply "Fixed the count" --reproduced "Regression test failed before the fix"`. Evidence stays in the private history and is excluded from public replies. Only mark an observed failure. For newly tracked reviews, `pr-flow insights` aggregates closed PRs by reviewer, provider, model and prompt version. Acceptance and rejection use decided published findings as the denominator, including answer-only decisions. Documented reproductions use accepted findings. Missing evidence is unknown. A shared thread counts for each attributed reviewer. Counts reflect agent decisions, not independent proof of correctness.

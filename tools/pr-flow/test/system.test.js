@@ -75,10 +75,11 @@ test('configuration layers, rollback and narrowing', async () => {
     configDir + '/repositories/github.com/acme/demo.yaml',
     'routing:\n  allowed_providers: [claude, codex]\nprofile: strict\n',
   )
-  save(configDir + '/profiles/strict.yaml', 'review:\n  max_rounds: 4\n')
+  save(configDir + '/profiles/strict.yaml', 'review:\n  max_rounds: 4\n  ci_alert_seconds: 999\n')
   const c = config('acme/demo')
   assert.deepEqual(c.routing.allowed_providers, ['codex'])
-  assert.equal(c.review.max_rounds, 4)
+  assert.equal(c.review.max_rounds, undefined)
+  assert.equal(c.review.ci_alert_seconds, 999)
   assert.throws(() => config('acme/..'))
 })
 test('adaptive profiles and custom path trigger', () => {
@@ -195,7 +196,7 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.equal(remoteReview.head, head)
   assert.deepEqual(remoteReview.findings, [])
   assert.equal((await json('status', '--json')).prs.length, 0)
-  await cli('config', 'set', 'review.publish','false')
+  await cli('config', 'set', 'review.publish', 'false')
   await cli('config', 'set', 'review.timing', 'before-publication')
   await assert.rejects(cli('create', '--title', 'Blocked'), /Run review/)
   const report = await json('review', '--intent', 'Change value')
@@ -506,13 +507,12 @@ test('Linear creates one parent and reuses a child across retries', async () => 
     delete process.env.LINEAR_API_KEY
   }
 })
-test('retry budget, external auto-merge and stack conflicts are hard stops', async () => {
+test('rounds are uncapped while external auto-merge and stack conflicts remain hard stops', async () => {
   const { enqueue } = await import('../origin.js')
   const { processSnapshot } = await import('../watcher.js')
-  const p = { rounds: 8, limit: config().review.max_rounds }
-  assert.equal(p.limit, 8)
+  const p = { key: 'acme/demo#92', rounds: 99, limit: 8, requests: [] }
   await enqueue(p, {}, config(), [], false)
-  assert.equal(p.status, 'needs-attention')
+  assert.equal(p.status, 'waiting-for-origin')
   await assert.rejects(
     processSnapshot({}, { armed: true }, config(), () => {}),
     /External/,

@@ -156,10 +156,11 @@ export const defaults = {
   review: {
     timing: 'after-publication',
     publish: true,
+    reduce_reviewers: true,
+    minimum_severity_by_round: ['nit', 'nit', 'medium', 'medium', 'high'],
     wait_for_ci: true,
     ci_start_grace_seconds: 60,
     ci_alert_seconds: 1800,
-    max_rounds: 8,
     max_chars: 120000,
     reviewers: {
       engineering: 'always',
@@ -221,9 +222,9 @@ export function config(repo) {
     }
     apply(layer)
   }
+  delete c.review.max_rounds // Ignore legacy limits in existing profiles.
   if (c.company !== null) safeName(c.company)
   for (const n of [
-    c.review.max_rounds,
     c.review.ci_alert_seconds,
     c.review.max_chars,
     c.concurrency.max_agents,
@@ -253,10 +254,18 @@ export function config(repo) {
   check(['balanced', 'economy', 'thorough', 'manual'].includes(c.routing.strategy), 'Invalid strategy')
   check(['suggest', 'automatic'].includes(c.out_of_scope.corrective_pr), 'Invalid corrective PR policy')
   check(['local', 'git', 'disabled'].includes(c.history.storage), 'Invalid history storage')
+  const thresholds = c.review.minimum_severity_by_round
+  check(
+    Array.isArray(thresholds) &&
+      thresholds.length &&
+      thresholds.every((level) => ['critical', 'high', 'medium', 'low', 'nit'].includes(level)),
+    'Invalid review.minimum_severity_by_round',
+  )
   for (const mode of Object.values(c.review.reviewers))
     check(['always', 'adaptive', 'disabled'].includes(mode), 'Invalid reviewer activation')
   for (const flag of [
     c.review.publish,
+    c.review.reduce_reviewers,
     c.review.wait_for_ci,
     c.providers.codex.enabled,
     c.providers.claude.enabled,
@@ -281,6 +290,7 @@ export function setConfig(key, value, repo) {
   const file =
     configDir + (repo ? '/repositories/github.com/' + repoName(repo) + '.yaml' : '/config.yaml')
   let data = yaml(file)
+  check(key !== 'review.max_rounds', 'Round counts are informational. Use pause to stop watching.')
   const parts = key.split('.').map(safeName)
   let layer = parse(value)
   for (const k of parts.reverse()) layer = { [k]: layer }

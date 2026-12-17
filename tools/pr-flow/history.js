@@ -29,7 +29,6 @@ export function remember(p, closed) {
     parent: p.parent,
     status: closed || p.status,
     rounds: p.rounds,
-    limit: p.limit,
     block: p.block || null,
     blockKind: p.block ? p.blockKind : null,
     snapshot: p.snapshot,
@@ -66,6 +65,33 @@ export async function flushHistory() {
   }
 }
 
+export function outcomeMetrics(p) {
+  const answers = new Map()
+  for (const decision of p.decisions || []) {
+    if (decision.action === 'retry') continue
+    for (const answer of decision.responses || [])
+      if (answer.findingId) answers.set(answer.findingId, answer)
+  }
+  return p.metrics.map(({ candidateIds, publishedIds, ...m }) => {
+    if (!publishedIds) return m
+    const quality = {
+      published: publishedIds.length,
+      accepted: 0,
+      rejected: 0,
+      answered: 0,
+      reproduced: 0,
+    }
+    for (const id of publishedIds) {
+      const answer = answers.get(id)
+      if (answer?.decision === 'apply') {
+        quality.accepted++
+        if (answer.reproduction) quality.reproduced++
+      } else if (answer?.decision === 'reject') quality.rejected++
+      else if (answer?.decision === 'answer') quality.answered++
+    }
+    return { ...m, quality }
+  })
+}
 export function archive(p, c, closed) {
   if (!c.history.enabled || c.history.storage === 'disabled') return
   remember(p, closed)
@@ -75,7 +101,7 @@ export function archive(p, c, closed) {
     number: p.number,
     closed,
     time: Date.now(),
-    metrics: p.metrics,
+    metrics: outcomeMetrics(p),
     comparisons: p.comparisons,
     rounds: (p.originRounds || 0) + p.metrics.filter((m) => m.name === 'correction').length,
     comments: p.seen.length,
@@ -201,6 +227,11 @@ export function insights({ repo, org, company, since } = {}) {
         tokens: 0,
         ms: 0,
       })
+      if (m.quality) {
+        const q = (t.quality ??= { published: 0, accepted: 0, rejected: 0, answered: 0, reproduced: 0 })
+        for (const key of ['published', 'accepted', 'rejected', 'answered', 'reproduced'])
+          q[key] += m.quality[key] || 0
+      }
       t.runs++
       t.ms += m.ms
       t.severe += m.severe || 0
@@ -216,6 +247,21 @@ export function insights({ repo, org, company, since } = {}) {
     }
   }
   for (const [name, t] of Object.entries(reviewers)) {
+    if (t.quality) {
+      const q = t.quality
+      const decided = q.accepted + q.rejected + q.answered
+      q.unanswered = q.published - decided
+      q.acceptanceRate = decided ? q.accepted / decided : null
+      q.rejectionRate = decided ? q.rejected / decided : null
+      q.documentedReproductionRate = q.accepted ? q.reproduced / q.accepted : null
+      if (decided >= 10 && q.rejectionRate >= 0.5)
+        recommendations.push({
+          name,
+          evidence: q,
+          suggestion:
+            'Inspect rejected threads and missing context before changing the reviewer. Compare on matched PRs.',
+        })
+    }
     if (t.findings >= 5 && t.shared / t.findings > 0.6)
       recommendations.push({
         name,

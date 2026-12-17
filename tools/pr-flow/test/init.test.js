@@ -23,14 +23,14 @@ function fixture(t) {
 
 test('guided setup retries invalid answers and saves only after confirmation', (t) => {
   const { file, init, read } = fixture(t)
-  const answers = ['9', '3', '3', 'n', '2', '2', '0', '2', '4', '1', '3', 'n', 'o']
+  const answers = ['9', '3', '3', 'n', '2', '2', '0', '2', '4', '1', 'n', 'o']
   const result = init(answers.join('\n') + '\n', '--interactive')
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /Choisis un numéro/)
   assert.match(result.stdout, /Configuration proposée/)
   assert.doesNotMatch(result.stdout, /notifications système/i)
   assert.equal(read().history.enabled, false)
-  assert.equal(read().review.max_rounds, 3)
+  assert.equal(read().review.max_rounds, undefined)
   assert.equal(read().providers.claude.enabled, true)
   assert.equal(read().routing.prefer_model_diversity, false)
   assert.equal(read().lifecycle.mode, 'ready')
@@ -42,7 +42,7 @@ test('guided setup retries invalid answers and saves only after confirmation', (
 
 test('quit, EOF, refusal and implicit auto-merge confirmation never write', (t) => {
   const { file, init } = fixture(t)
-  for (const answers of ['q\n', '\n', '\n'.repeat(8) + 'n\n', '\n\n\n3\n' + '\n'.repeat(5)]) {
+  for (const answers of ['q\n', '\n', '\n'.repeat(7) + 'n\n', '\n\n\n3\n' + '\n'.repeat(5)]) {
     const result = init(answers, '--interactive')
     assert.match(result.stdout + result.stderr, /annulée/)
     assert.equal(fs.existsSync(file), false)
@@ -54,6 +54,6 @@ test('script mode accepts storage flags without prompting', (t) => {
   const result = init('', '--non-interactive', '--storage', 'disabled')
   assert.equal(result.status, 0, result.stderr)
   assert.doesNotMatch(result.stdout, /Choix/)
-  assert.equal(read().review.max_rounds, 8)
+  assert.equal(read().review.max_rounds, undefined)
   assert.equal(read().history.enabled, false)
 })

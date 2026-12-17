@@ -75,7 +75,7 @@ export function renderBoard(
     p.block &&
     (p.blockKind === 'decision' ||
       (!p.blockKind &&
-        /^(Round limit|Human objection dismissed|Review rebase or restack|Confirm disagreement|Base also fails|No actionable CI)/.test(
+        /^(Human objection dismissed|Review rebase or restack|Confirm disagreement|Base also fails|No actionable CI)/.test(
           p.block,
         )))
   const decisions = prs.filter(decision).length
@@ -149,7 +149,6 @@ export function renderBoard(
             !p.parent
           )
             row('After checking remote writes · pr-flow resume ' + p.key, amber)
-          if (/Round limit/.test(p.block)) row('Allow one more round · pr-flow continue ' + p.key, amber)
           if (/Human objection dismissed/.test(p.block))
             row('Decision required · if you agree, pr-flow approve ' + p.key, amber)
         }
@@ -160,8 +159,7 @@ export function renderBoard(
           '   /   Review ' +
           (p.reviewedCurrent ? 'current' : p.status === 'reviewing' ? 'running' : 'unconfirmed') +
           '   /   Corrections ' +
-          p.rounds +
-          (p.limit ? '/' + p.limit : ''),
+          p.rounds,
         ['FAILURE', 'ERROR'].includes(p.ci) ? amber : undefined,
       )
       row(

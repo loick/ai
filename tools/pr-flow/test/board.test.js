@@ -68,16 +68,16 @@ test('legacy missing response requires a retry, not a human reply', () => {
   assert.match(text, /Retry required · pr-flow resume stocklineapp\/website#9415/)
 })
 
-test('round limits are decisions and handoff is a normal wait', () => {
+test('human disagreements are decisions and handoff is a normal wait', () => {
   const draw = (p) =>
     renderBoard(
       { ...data, prs: [{ ...data.prs[0], rounds: 4, limit: 4, ...p }] },
       { tty: true, color: true, columns: 140 },
     )
-  const limit = draw({ block: 'Round limit. Continue once or take over.' })
+  const limit = draw({ block: 'Human objection dismissed. Explicit approval required.' })
   assert.match(limit, /DECISION NEEDED/)
-  assert.match(limit, /Corrections 4\/4/)
-  assert.match(limit, /pr-flow continue/)
+  assert.match(limit, /Corrections 4(?!\/)/)
+  assert.match(limit, /pr-flow approve/)
   assert.ok(limit.includes('\x1b[1;93m'))
   assert.ok(!limit.includes('\x1b[1;91m'))
   const queued = draw({

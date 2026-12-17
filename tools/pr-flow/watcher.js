@@ -1,4 +1,4 @@
-import { publishReview, revisionId } from './review-publication.js'
+import { publishReview, reviewPolicy, revisionId } from './review-publication.js'
 import { progress, originSession, summarize } from './progress.js'
 import fs from 'node:fs'
 import { spawn } from 'node:child_process'
@@ -82,7 +82,6 @@ export async function register(ctx, number, opt = {}, prior) {
       trunk,
       status: 'queued',
       url: 'https://github.com/' + repo + '/pull/' + number,
-      limit: c.review.max_rounds,
       rounds: 0,
       requests: [],
       seen: [],
@@ -262,8 +261,17 @@ export async function processSnapshot(p, s, c, saveNow) {
       '--no-ext-diff',
       (incremental ? p.reviewed : s.base) + '...' + s.head,
     )
-    ctx.onReviewStart = (count) => progress(p, c, 'Review started · ' + count + ' reviewers')
+    const { round, levels } = reviewPolicy(p, s, c)
+    ctx.reviewRound=round
+    ctx.reviewLevels = levels
+    ctx.onReviewStart = (count) =>
+      progress(
+        p,
+        c,
+        'Review started · round ' + round + ' · ' + count + ' reviewers · ' + levels.join(', '),
+      )
     const report = await review(ctx, diff, { intent: p.intent, decisions: p.decisions.slice(-10) }, 1)
+    report.findings = report.findings.filter((f) => levels.includes(f.severity))
     p.metrics.push(...report.metrics)
     if (report.comparison) p.comparisons.push(report.comparison)
     const latest = c.review.publish
@@ -281,6 +289,7 @@ export async function processSnapshot(p, s, c, saveNow) {
       )
       delete p.publishing
     }
+    if (!c.review.publish) p.privateReviewRounds = round
     p.findings = c.review.publish ? [] : report.findings
     p.reviewed = s.head
     p.reviewBase = s.base
@@ -327,8 +336,6 @@ export async function processSnapshot(p, s, c, saveNow) {
     p.status = 'waiting-for-reviewer'
     return
   }
-  p.rounds = 0
-  p.limit = c.review.max_rounds
   p.attempts = []
   p.status = await advance(p, s)
 }
@@ -338,12 +345,23 @@ function reportComments(p, c, s) {
   if (added.length) progress(p, c, added.length + ' new comments · ' + summarize(added))
   p.reportedComments = s.events.map((e) => e.id)
 }
+export function upgradeRounds(p) {
+  // Older watchers reset the display counter each time a PR became ready.
+  p.rounds = Math.max(p.rounds || 0, p.originRounds || 0)
+  delete p.limit
+  if (p.block !== 'Round limit. Continue once or take over.') return
+  p.block = null
+  delete p.blockKind
+  if (!p.paused) p.status = 'queued'
+}
+
 export async function tickOne(key, manual = false) {
   const release = claim(key)
   if (!release) return key
   try {
     const p = read(jobFile(key))
     if (!p) return
+    upgradeRounds(p)
     const c = config(p.repo)
     if (
       !manual &&

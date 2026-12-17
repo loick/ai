@@ -38,13 +38,11 @@ import { restack } from './corrections.js'
 import { migrateMemory } from './memory.js'
 import { sync, insights, recall, remember } from './history.js'
 const options = {}
-for (const key of 'pr timeout lesson repo org company since base branch author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
+for (const key of 'pr timeout lesson reproduced repo org company since base branch author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
   ' ',
 ))
   options[key] = { type: 'string' }
-for (const key of 'json plan again continue approve config effective once interactive non-interactive'.split(
-  ' ',
-))
+for (const key of 'json plan again approve config effective once interactive non-interactive'.split(' '))
   options[key] = { type: 'boolean' }
 const {
   positionals: [cmd, arg, ...args],
@@ -55,7 +53,7 @@ const help = `pr-flow
   status [--json]    Snapshot of PRs, agents and blockers
   next | wait [--timeout SECONDS]    One queue per original session
   bind OWNER/REPO#N | release OWNER/REPO#N
-  decide OWNER/REPO#N NUMBER apply|answer|reject "Reply or internal note"
+  decide OWNER/REPO#N NUMBER apply|answer|reject "Reply or internal note" [--reproduced "Test or trace"]
   done OWNER/REPO#N SHA|answer|retry "Reason" [--lesson TEXT]
   activity OWNER/REPO#N    Recent progress and comment decisions
 
@@ -66,13 +64,13 @@ const help = `pr-flow
   drop ID
   review --pr NUMBER [--plan] [--again]    Read-only GitHub review
   review --intent TEXT [--base origin/main] [--author codex|claude|mistral]
-         [--plan] [--again] [--continue] [--strategy balanced|economy|thorough] [--provider NAME]
+         [--plan] [--again] [--strategy balanced|economy|thorough] [--provider NAME]
   dismiss ID REASON [--base REF]
   create --title TEXT [--body TEXT] [--intent TEXT] [--author NAME] [--mode draft|ready|auto-merge]
          [--initiative NAME] [--ticket ID] [--parent ID] [--base REF] [--stack owner/repo#N]
   watch NUMBER [--intent TEXT] [--session ID] [--mode MODE]
   start | stop | tick | checkpoint
-  show | pause | takeover | resume | continue | unwatch | approve | restack | reconcile  OWNER/REPO#N
+  show | pause | takeover | resume | unwatch | approve | restack | reconcile  OWNER/REPO#N
   request OWNER/REPO#N INSTRUCTION
   outcome OWNER/REPO#N miss:CATEGORY|accepted|rejected
   insights [--repo owner/repo | --org owner | --company name] [--since 30d]
@@ -118,7 +116,6 @@ function rows() {
       pendingFindings: p.findings?.length || 0,
       pendingComments: p.snapshot?.events?.filter((e) => !p.seen.includes(e.id)).length || 0,
       rounds: p.rounds,
-      limit: p.limit,
       blockKind: p.block ? p.blockKind : null,
       mode: p.mode,
       block: p.block,
@@ -158,11 +155,6 @@ async function control(key) {
           delete p.task
           p.paused = true
           p.status = cmd
-          break
-        case 'continue':
-          check(!p.paused && p.rounds >= p.limit, 'Round limit not reached')
-          p.limit = p.rounds + 1
-          p.block = null
           break
         case 'approve':
           check(p.disagreement, 'No disagreement pending')
@@ -282,7 +274,6 @@ async function main() {
       'pause',
       'takeover',
       'resume',
-      'continue',
       'unwatch',
       'request',
       'approve',

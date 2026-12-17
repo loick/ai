@@ -85,10 +85,6 @@ export async function localReview(ctx, opt) {
       if (opt.plan) return preview(l.diff, l.c, l.author)
       if (prior?.head === l.head && prior.intent === intent && !opt.again) return prior
       const rounds = (prior?.rounds || 0) + 1
-      check(
-        rounds <= l.c.review.max_rounds || opt.continue,
-        'Round limit. Choose --continue for one round or inspect manually.',
-      )
       const incremental =
         prior &&
         prior.head !== l.head &&

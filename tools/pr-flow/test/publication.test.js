@@ -7,7 +7,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-publish-'))
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 process.env.PR_FLOW_HOME = home
 process.env.PATH = home + path.delimiter + process.env.PATH
-const { addedLines, verified, payload } = await import('../review-publication.js')
+const { addedLines, verified, payload, reviewPolicy } = await import('../review-publication.js')
 const { snapshot } = await import('../github.js')
 const { processSnapshot } = await import('../watcher.js')
 const { config, save, read, git } = await import('../store.js')
@@ -249,4 +249,84 @@ test('confirmed push closes staged threads before CI or another review, leaving 
   assert.equal(p.pending, undefined)
   assert.equal(p.status, 'refreshing')
   assert.equal(p.reviewed, 'old')
+})
+
+test('review thresholds follow published rounds independently of corrections', () => {
+  const c = config()
+  for (const [round, count] of [
+    [1, 5],
+    [2, 5],
+    [3, 3],
+    [4, 3],
+    [5, 2],
+    [20, 2],
+  ]) {
+    const s = { flowReviews: Array(round - 1) }
+    const policy = reviewPolicy({ rounds: 55 }, s, c)
+    assert.equal(policy.round, round)
+    assert.deepEqual(policy.levels, ['critical', 'high', 'medium', 'low', 'nit'].slice(0, count))
+    const recap = payload({ head: 'abc' }, [], [], round, 'id', true, policy.levels)
+    assert.equal(recap.body.includes('⚪'), round <= 2)
+    assert.equal(recap.body.includes('🟡'), round <= 4)
+  }
+  c.review.publish = false
+  assert.deepEqual(reviewPolicy({ privateReviewRounds: 4 }, {}, c).levels, ['critical', 'high'])
+  c.review.minimum_severity_by_round = ['nit']
+  assert.equal(reviewPolicy({ privateReviewRounds: 12 }, {}, c).levels.length, 5)
+})
+
+test('two oversized file batches publish a single recap and retain reviewer attribution', async () => {
+  const root = home + '/repo'
+  const base = await git(root, 'rev-parse', 'HEAD')
+  for (const name of ['one.js', 'two.js']) save(root + '/' + name, 'input.foo()\n'.repeat(30))
+  await git(root, 'add', '.')
+  await git(root, 'commit', '-m', 'two files')
+  const head = await git(root, 'rev-parse', 'HEAD')
+  const data = {
+    state: 'OPEN',
+    author: { login: 'me' },
+    headRefOid: head,
+    baseRefOid: base,
+    baseRefName: 'main',
+    headRefName: 'topic',
+    reviews: group([]),
+    comments: group([]),
+    reviewThreads: group([]),
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: 'PENDING' } } }] },
+  }
+  save(home + '/pr.json', data)
+  fs.rmSync(home + '/disconnect', { force: true })
+  save(home + '/sent', '')
+  const p = {
+    root,
+    repo: 'acme/demo',
+    key: 'acme/demo#3',
+    number: 3,
+    branch: 'topic',
+    metrics: [],
+    seen: [],
+    findings: [],
+    decisions: [],
+    requests: [],
+  }
+  const c = config()
+  c.review.max_chars = 650
+  c.review.reviewers = { engineering: 'always' }
+  const { publishReview } = await import('../review-publication.js')
+  const report = {
+    plan: [{ name: 'engineering' }],
+    metrics: [{ name: 'engineering', candidateIds: ['1111111111111111', '2222222222222222'] }],
+    findings: ['one.js', 'two.js'].map((file, i) => ({
+      ...candidate,
+      file,
+      line: 4,
+      id: String(i + 1).repeat(16),
+    })),
+  }
+  await publishReview(p, await snapshot(p), c, report, false, () => {})
+  const sent = JSON.parse(fs.readFileSync(home + '/sent', 'utf8'))
+  assert.equal(p.metrics.length, 2)
+  assert.equal(sent.comments.length, 2)
+  assert.match(sent.body, /2 new inline threads/)
+  assert.equal(report.metrics[0].publishedIds.length, 2)
 })

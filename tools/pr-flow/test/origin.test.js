@@ -181,19 +181,40 @@ exit 255
   }
 })
 
-test('next explains round limits only for this session without resuming work', async () => {
+test('next keeps human decisions scoped to this session', async () => {
   const { nextTask } = await import('../origin.js')
   const job = {
     ...make(11),
     rounds: 3,
     limit: 3,
     status: 'needs-attention',
-    block: 'Round limit. Continue once or take over.',
+    block: 'Human objection dismissed. Explicit approval required.',
   }
   const result = await nextTask(() => [job, { ...job, session: 'other' }], jobFile, persist, 'owner')
   assert.equal(result.task, null)
   assert.equal(result.attention.length, 1)
-  assert.equal(result.attention[0].limit, 3)
-  assert.ok(result.attention[0].commands.includes('pr-flow continue ' + job.key))
+  assert.equal(result.attention[0].rounds, 3)
+  assert.ok(result.attention[0].commands.includes('pr-flow pause ' + job.key))
   assert.equal(job.status, 'needs-attention')
+})
+
+test('only legacy round limits resume automatically and cumulative counts survive', async () => {
+  const { upgradeRounds } = await import('../watcher.js')
+  const job = {
+    rounds: 2,
+    originRounds: 11,
+    limit: 2,
+    status: 'needs-attention',
+    block: 'Round limit. Continue once or take over.',
+  }
+  const paused = { ...job, paused: true, status: 'pause' }
+  const other = { ...job, block: 'Uncertain push' }
+  for (const p of [job, paused, other]) upgradeRounds(p)
+  assert.equal(job.status, 'queued')
+  assert.equal(job.block, null)
+  assert.equal(job.rounds, 11)
+  assert.equal(job.limit, undefined)
+  assert.equal(paused.status, 'pause')
+  assert.equal(paused.paused, true)
+  assert.equal(other.block, 'Uncertain push')
 })
