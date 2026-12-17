@@ -3,7 +3,7 @@ const comments = 'id body updatedAt author { login __typename }'
 const query = `query($owner:String!,$repo:String!,$number:Int!){
  viewer{login}
  repository(owner:$owner,name:$repo){pullRequest(number:$number){
- id url title body state isDraft isCrossRepository author{login} headRefName headRefOid baseRefName baseRefOid
+ id url title body createdAt closedAt state isDraft isCrossRepository author{login} headRefName headRefOid baseRefName baseRefOid
  mergeable mergeStateStatus reviewDecision autoMergeRequest{enabledAt}
  commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:1){
    checkRunCountsByState{state count} statusContextCountsByState{state count}
@@ -33,7 +33,7 @@ export async function snapshot(p) {
   ).data
   const pr = check(data?.repository?.pullRequest, 'PR unavailable')
   check(['OPEN', 'CLOSED', 'MERGED'].includes(pr.state), 'Unexpected GitHub state')
-  if (pr.state !== 'OPEN') return { closed: pr.state }
+  if (pr.state !== 'OPEN') return { closed: pr.state, closedAt: pr.closedAt, createdAt: pr.createdAt }
   check(
     pr.author?.login === data.viewer.login && !pr.isCrossRepository,
     'Only your same-repository PRs are supported',
@@ -70,7 +70,7 @@ export async function snapshot(p) {
         mine &&
         thread &&
         thread.comments.nodes[0] === c &&
-        c.body.startsWith(marker + 'QA Swarm · ') &&
+        c.body.startsWith(marker) &&
         /<!-- pr-flow-finding:[a-f0-9]{16} -->/.test(c.body)
       if (
         (mine && c.body.startsWith(marker) && !automated) ||
@@ -110,6 +110,7 @@ export async function snapshot(p) {
     flowReviews,
     flowFindings,
     reviewContext,
+    createdAt: pr.createdAt,
     url: pr.url,
     title: pr.title,
     description: pr.body,

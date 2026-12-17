@@ -149,6 +149,7 @@ export async function current(cwd = process.cwd()) {
   return { root, repo: repoName(check(m, 'Expected a github.com origin')[1]) }
 }
 export const defaults = {
+  company: null,
   lifecycle: { mode: 'draft' },
   watcher: { auto_start: true, auto_stop: true, discover_untracked_prs: false, interval: 60 },
   concurrency: { max_agents: 5, max_agents_per_pr: 3 },
@@ -220,6 +221,7 @@ export function config(repo) {
     }
     apply(layer)
   }
+  if (c.company !== null) safeName(c.company)
   for (const n of [
     c.review.max_rounds,
     c.review.ci_alert_seconds,

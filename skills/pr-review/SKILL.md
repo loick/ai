@@ -9,7 +9,7 @@ For an explicit PR number or URL use the corresponding source repository. Otherw
 
 ## Published PR
 
-Run `pr-flow review --pr NUMBER` in the matching repository. Use --plan for reviewer selection and --again for a requested fresh review. Respect a busy watcher and avoid duplicate work. Report the PR link, reviewed SHA, findings and any coverage gaps. Include openReviewThreads from cached results. This command is read-only. Only the watcher publishes the QA Swarm recap and verified inline threads by default. Do not start a watcher, post comments or edit code for a review request. Use pr-watch for authorized corrections in the original conversation.
+Run `pr-flow review --pr NUMBER` in the matching repository. Use --plan for reviewer selection and --again for a requested fresh review. Respect a busy watcher and avoid duplicate work. Report the PR link, reviewed SHA, findings and any coverage gaps. Include openReviewThreads from cached results. This command is read-only. Only the watcher publishes the PR Flow recap and verified inline threads by default. Do not start a watcher, post comments or edit code for a review request. Use pr-watch for authorized corrections in the original conversation.
 
 ## Local preflight
 

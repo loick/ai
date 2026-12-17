@@ -85,3 +85,70 @@ exec "${real}" "$@"
   cli('sync')
   assert.equal(show().status, 'CLOSED')
 })
+
+test('legacy migration preserves events, groups by company and stores only new metrics', async () => {
+  const { hash, configDir } = await import('../store.js')
+  const { migrateMemory, readMemory, writeMemory } = await import('../memory.js')
+  const root = home + '/legacy'
+  save(configDir + '/organizations/team.yaml', { company: 'acme' })
+  const current = {
+    repo: 'team/app',
+    key: 'team/app#7',
+    number: 7,
+    metrics: [{ model: 'first' }],
+    snapshot: { title: 'Test', events: [1] },
+  }
+  const updated = Date.parse('2026-02-01T00:00:00Z')
+  const changes = {
+    metrics: [...current.metrics, { model: 'second' }],
+    snapshot: { title: 'Test', events: [] },
+  }
+  const entry = {
+    ...current,
+    ...changes,
+    updated,
+    timeline: [
+      { updated: updated - 1, changes: current },
+      { updated, changes },
+    ],
+  }
+  const file = root + '/memory/' + hash(entry.key) + '.json'
+  save(file, entry)
+  assert.deepEqual(readMemory(root, entry.key), entry)
+  assert.equal(migrateMemory(root), 1)
+  assert.equal(migrateMemory(root), 0)
+  assert.deepEqual(readMemory(root, entry.key), entry)
+  const dir = root + '/memory/acme/team/app/2026/01/7/'
+  assert.equal(fs.existsSync(file), false)
+  assert.equal(fs.readFileSync(dir + 'metrics.jsonl', 'utf8').match(/first/g).length, 1)
+  assert.match(fs.readFileSync(dir + 'README.md', 'utf8'), /2026-02-01T00:00:00.000Z/)
+  assert.throws(() => writeMemory(root, { ...entry, timeline: entry.timeline.slice(1) }), /Divergent/)
+  fs.appendFileSync(dir + 'events.jsonl', 'incomplete')
+  assert.deepEqual(readMemory(root, entry.key), entry)
+  save(file, entry)
+  fs.writeFileSync(dir + 'metrics.jsonl', 'broken')
+  assert.throws(() => migrateMemory(root), /Incomplete/)
+  assert.equal(fs.existsSync(file), true)
+})
+
+test('CLI migration and company insights work across organizations', () => {
+  const root = home + '/migration'
+  const cli = (...args) =>
+    execFileSync(process.execPath, [path.resolve(import.meta.dirname, '../cli.js'), ...args], {
+      env: { ...process.env, PR_FLOW_HOME: root },
+      encoding: 'utf8',
+    })
+  for (const org of ['first', 'second', 'third']) {
+    save(root + '/state/history/' + org + '.json', {
+      repo: org + '/app',
+      time: Date.now(),
+      metrics: [],
+      comparisons: [],
+      outcomes: {},
+    })
+    if (org !== 'third') cli('config', 'set', 'company', 'example', '--repo', org + '/app')
+  }
+  assert.equal(JSON.parse(cli('insights', '--company', 'example')).prs, 2)
+  assert.equal(JSON.parse(cli('insights', '--company', 'third')).prs, 1)
+  assert.equal(JSON.parse(cli('migrate-history')).local, 0)
+})

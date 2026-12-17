@@ -79,7 +79,6 @@ export function payload(s, findings, reviewers, round, revision, incremental) {
     side: 'RIGHT',
     body: [
       marker +
-        'QA Swarm · ' +
         colors[f.severity] +
         ' **' +
         f.severity.toUpperCase() +
@@ -92,7 +91,7 @@ export function payload(s, findings, reviewers, round, revision, incremental) {
     ].join('\n\n'),
   }))
   const body = [
-    marker + '**QA Swarm · Round ' + round + '** · `' + s.head.slice(0, 8) + '`',
+    marker + '**Round ' + round + '** · `' + s.head.slice(0, 8) + '`',
     (incremental ? 'Incremental' : 'Full') + ' automated review · ' + reviewers.map(clean).join(', '),
     counts.join('  ·  '),
     findings.length

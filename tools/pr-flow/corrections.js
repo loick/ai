@@ -39,7 +39,8 @@ export async function restack(p, s, oldBase) {
     return sha
   })
 }
-export function stop(p, reason) {
+export function stop(p, reason, kind = 'decision') {
+  p.blockKind = kind
   p.block = reason
   p.status = 'needs-attention'
 }

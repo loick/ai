@@ -71,7 +71,15 @@ export function renderBoard(
       )
     }
   }
-  const blocked = prs.filter((p) => p.block).length
+  const decision = (p) =>
+    p.block &&
+    (p.blockKind === 'decision' ||
+      (!p.blockKind &&
+        /^(Round limit|Human objection dismissed|Review rebase or restack|Confirm disagreement|Base also fails|No actionable CI)/.test(
+          p.block,
+        )))
+  const decisions = prs.filter(decision).length
+  const blocked = prs.filter((p) => p.block).length - decisions
   card(blue, (row) => {
     row(
       [
@@ -89,9 +97,11 @@ export function renderBoard(
         development.length +
         '   /   Tracked PRs  ' +
         prs.length +
-        '   /   Blocked  ' +
+        '   /   Decisions  ' +
+        decisions +
+        '   /   Errors  ' +
         blocked,
-      blocked ? amber : '1',
+      blocked ? red : decisions ? amber : '1',
     )
     if (!live) row('Live view in a terminal: pr-flow board')
     if (error) row('Last watcher error · ' + error.message, red)
@@ -100,11 +110,17 @@ export function renderBoard(
       row(b.repo + ' / ' + b.initiative + ' · ' + b.published + '/' + b.total + ' published')
   })
   for (const p of [...prs].sort((a, b) => Number(!!b.block) - Number(!!a.block))) {
-    const accent = p.block ? red : p.status === 'ready-for-you' ? green : blue
+    const waiting = decision(p)
+    const accent = waiting ? amber : p.block ? red : p.status === 'ready-for-you' ? green : blue
     const link = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(p.url) ? p.url : null
     card(accent, (row) => {
       row(
-        [p.block ? '! BLOCKED' : p.status.toUpperCase(), p.key, p.draft ? 'Draft' : null, p.mode]
+        [
+          waiting ? 'DECISION NEEDED' : p.block ? '! BLOCKED' : p.status.toUpperCase(),
+          p.key,
+          p.draft ? 'Draft' : null,
+          p.mode,
+        ]
           .filter(Boolean)
           .join('  ·  '),
         accent,
@@ -126,7 +142,7 @@ export function renderBoard(
           )
           row('Retry required · pr-flow resume ' + p.key, amber)
         } else {
-          row('Reason · ' + p.block, red)
+          row('Reason · ' + p.block, accent)
           row('Inspect · pr-flow show ' + p.key, amber)
           if (
             /failed to delete .*worktrees.*Directory not empty|Review rebase or restack/.test(p.block) &&
@@ -144,15 +160,16 @@ export function renderBoard(
           '   /   Review ' +
           (p.reviewedCurrent ? 'current' : p.status === 'reviewing' ? 'running' : 'unconfirmed') +
           '   /   Corrections ' +
-          p.rounds,
-        ['FAILURE', 'ERROR'].includes(p.ci) ? red : undefined,
+          p.rounds +
+          (p.limit ? '/' + p.limit : ''),
+        ['FAILURE', 'ERROR'].includes(p.ci) ? amber : undefined,
       )
       row(
         'Pending · ' +
           p.pendingComments +
           ' comments · ' +
           p.pendingFindings +
-          ' findings' +
+          ' internal findings' +
           (p.threads == null ? '' : ' · ' + p.threads + ' open threads'),
         p.pendingComments ? amber : undefined,
       )

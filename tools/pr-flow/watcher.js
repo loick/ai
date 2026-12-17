@@ -353,6 +353,7 @@ export async function tickOne(key, manual = false) {
       if (s.closed) {
         fs.rmSync(state + '/requests/' + hash(key), { recursive: true, force: true })
         progress(p, c, s.closed)
+        if (s.closedAt) p.snapshot = { ...p.snapshot, createdAt: s.createdAt, closedAt: s.closedAt }
         archive(p, c, s.closed)
         for (const file of [
           record(p.repo, p.branch),
@@ -382,7 +383,7 @@ export async function tickOne(key, manual = false) {
       p.error = null
     } catch (e) {
       p.error = e.message
-      stop(p, e.message)
+      stop(p, e.message, 'error')
     }
     p.last = Date.now()
     if (!['needs-attention', 'ready-for-you', 'ci-delayed', 'merge-requested'].includes(p.status)) {

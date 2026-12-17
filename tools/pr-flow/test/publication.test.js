@@ -160,6 +160,11 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   assert.doesNotMatch(sent[0], /private intent/)
   assert.equal(JSON.parse(sent[0]).commit_id, head)
   assert.equal(JSON.parse(sent[0]).event, 'COMMENT')
+  assert.doesNotMatch(sent[0], /QA Swarm/)
+  const comment = pr.reviewThreads.nodes[0].comments.nodes[0]
+  comment.body = comment.body.replace('PR Flow · ', 'PR Flow · QA Swarm · ')
+  save(home + '/pr.json', pr)
+  assert.equal((await snapshot(p)).events[0].flowFinding, true)
   pr.reviewThreads.nodes[0].isResolved = true
   save(home + '/pr.json', pr)
   const closed = await snapshot(p)

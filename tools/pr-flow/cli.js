@@ -35,9 +35,10 @@ import {
 import { localReview, publishedReview, local, publish } from './publish.js'
 import { snapshot, fetchRefs } from './github.js'
 import { restack } from './corrections.js'
+import { migrateMemory } from './memory.js'
 import { sync, insights, recall, remember } from './history.js'
 const options = {}
-for (const key of 'pr timeout lesson repo org since base branch author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
+for (const key of 'pr timeout lesson repo org company since base branch author intent title body mode session initiative parent stack ticket trunk directory storage strategy provider'.split(
   ' ',
 ))
   options[key] = { type: 'string' }
@@ -74,7 +75,8 @@ const help = `pr-flow
   show | pause | takeover | resume | continue | unwatch | approve | restack | reconcile  OWNER/REPO#N
   request OWNER/REPO#N INSTRUCTION
   outcome OWNER/REPO#N miss:CATEGORY|accepted|rejected
-  insights [--repo owner/repo | --org owner] [--since 30d]
+  insights [--repo owner/repo | --org owner | --company name] [--since 30d]
+  migrate-history
   sync [--config]`
 function rows() {
   const queue = files(state + '/queue')
@@ -116,6 +118,8 @@ function rows() {
       pendingFindings: p.findings?.length || 0,
       pendingComments: p.snapshot?.events?.filter((e) => !p.seen.includes(e.id)).length || 0,
       rounds: p.rounds,
+      limit: p.limit,
+      blockKind: p.block ? p.blockKind : null,
       mode: p.mode,
       block: p.block,
       parent: p.parent,
@@ -254,6 +258,13 @@ async function main() {
       return checkpoint([], { ...opt, repo: (await current().catch(() => null))?.repo })
     case 'insights':
       return insights(opt)
+    case 'migrate-history':
+      return locked('sync', async () => {
+        const h = config().history
+        check(h.enabled && h.storage !== 'disabled', 'History disabled')
+        const local = migrateMemory(state)
+        return { local, ...(h.storage === 'git' ? await sync(false, true) : {}) }
+      })
     case 'sync':
       return locked('sync', () => {
         for (const p of list()) remember(p)

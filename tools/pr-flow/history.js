@@ -1,13 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { state, configDir, files, config, save, read, locked, hash, check, git, gh } from './store.js'
-const memoryFile = (key) => '/memory/' + hash(key) + '.json'
+import { readMemory, writeMemory, migrateMemory } from './memory.js'
 
 export function recall(key) {
-  const local = read(state + memoryFile(key))
+  const local = readMemory(state, key)
   const h = config(key.split('#')[0]).history
   if (!h.enabled || h.storage !== 'git' || !h.directory) return local
-  const remote = read(path.resolve(h.directory) + memoryFile(key))
+  const remote = readMemory(path.resolve(h.directory), key)
   if (remote?.key !== key || !Array.isArray(remote.timeline)) return local
   return !local || remote.updated > local.updated ? remote : local
 }
@@ -29,6 +29,9 @@ export function remember(p, closed) {
     parent: p.parent,
     status: closed || p.status,
     rounds: p.rounds,
+    limit: p.limit,
+    block: p.block || null,
+    blockKind: p.block ? p.blockKind : null,
     snapshot: p.snapshot,
     decisions: p.decisions,
     activity: p.activity,
@@ -45,7 +48,7 @@ export function remember(p, closed) {
   const updated = Date.now()
   timeline.push({ updated, changes })
   const entry = { ...current, updated, timeline }
-  save(state + memoryFile(p.key), entry)
+  writeMemory(state, entry)
   if (h.storage === 'git') save(state + '/pending-memory/' + hash(p.key) + '.json', entry)
 }
 
@@ -82,7 +85,7 @@ export function archive(p, c, closed) {
   save(state + '/history/' + id + '.json', row)
   if (c.history.storage === 'git') save(state + '/export/' + id + '.json', row)
 }
-export async function sync(includeConfig) {
+export async function sync(includeConfig, migrate = false) {
   const c = config()
   const dir = path.resolve(
     check(c.history.directory, 'Configure history.directory pointing to a dedicated private clone'),
@@ -119,14 +122,12 @@ export async function sync(includeConfig) {
   const memories = files(state + '/pending-memory')
     .filter(eligible)
     .map((file) => [file, read(file)])
-  for (const [file, entry] of memories) {
-    const target = dir + '/memory/' + path.basename(file)
-    check(
-      !(read(target)?.updated > entry.updated),
-      'Newer PR history on remote. Inspect before syncing.',
-    )
+  for (const [, entry] of memories) {
+    const target = readMemory(dir, entry.key)
+    check(!(target?.updated > entry.updated), 'Newer PR history on remote. Inspect before syncing.')
   }
-  for (const [, entry] of memories) save(dir + memoryFile(entry.key), entry)
+  const migrated = migrate ? migrateMemory(dir) : 0
+  for (const [, entry] of memories) writeMemory(dir, entry)
   for (const file of entries) save(dir + '/history/' + path.basename(file), read(file))
   if (includeConfig) {
     for (const f of fs.readdirSync(configDir, { recursive: true })) {
@@ -146,7 +147,7 @@ export async function sync(includeConfig) {
       dir,
       'add',
       '--',
-      ...(memories.length ? ['memory'] : []),
+      ...(memories.length || migrated ? ['memory'] : []),
       ...(entries.length ? ['history'] : []),
       ...(includeConfig ? ['config'] : []),
     )
@@ -158,20 +159,26 @@ export async function sync(includeConfig) {
     if (JSON.stringify(read(file)) === JSON.stringify(entry)) fs.unlinkSync(file)
   }
   fs.rmSync(state + '/history-error.json', { force: true })
-  return { exported: entries.length, memories: memories.length }
+  return { migrated, exported: entries.length, memories: memories.length }
 }
-export function insights({ repo, org, since } = {}) {
+export function insights({ repo, org, company, since } = {}) {
   const days = Number(since?.replace(/d$/, '') || 36500)
   check(days > 0, 'Expected --since 30d')
   const history = config().history
   const sources = [state + '/history']
   if (history.directory && history.storage === 'git')
     sources.unshift(path.resolve(history.directory, 'history'))
+  const companies = new Map()
+  function companyOf(repo) {
+    if (!companies.has(repo)) companies.set(repo, config(repo).company || repo.split('/')[0])
+    return companies.get(repo)
+  }
   const rows = [
     ...new Map(sources.flatMap(files).map((f) => [path.basename(f), read(f)])).values(),
   ].filter(
     (x) =>
       (!repo || x.repo === repo) &&
+      (!company || companyOf(x.repo) === company) &&
       (!org || x.repo.startsWith(org + '/')) &&
       Date.now() - x.time <= days * 86400000,
   )
