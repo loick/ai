@@ -191,7 +191,7 @@ async function providerOutput(job, target, options, metric, structured) {
   const envelope = (text) => decode(text, job.name, target, 'envelope')
   let result
   if (provider === 'codex') {
-    if (structured) flags.push('--output-schema', schemaPath)
+    if (structured) flags.push('--output-schema', job.schemaPath || schemaPath)
     const events = await run(
       'codex',
       [
@@ -216,7 +216,8 @@ async function providerOutput(job, target, options, metric, structured) {
       if (event.usage) metric.usage = event.usage
     }
   } else if (provider === 'claude') {
-    if (structured) flags.push('--json-schema', schema)
+    if (structured)
+      flags.push('--json-schema', job.schemaPath ? fs.readFileSync(job.schemaPath, 'utf8') : schema)
     const response = envelope(
       await run('claude', ['-p', '--tools', '', '--output-format', 'json', ...flags], options),
     )
@@ -244,7 +245,8 @@ async function providerOutput(job, target, options, metric, structured) {
     throw new OutputError(job.name, target, 'model-output', null)
   if (structured) {
     try {
-      synthesize([{ output: result, metric }])
+      if (job.validate) job.validate(result)
+      else synthesize([{ output: result, metric }])
     } catch {
       throw new OutputError(job.name, target, 'model-output validation', null)
     }
@@ -342,7 +344,10 @@ export function synthesize(results) {
       )
       const id = hash([f.file, f.line, f.issue.toLowerCase().trim()].join('|')).slice(0, 16)
       const group = groups.get(id) || { ...f, id, reviewers: [] }
-      group.reviewers.push(metric.name)
+      const severityOrder = ['critical', 'high', 'medium', 'low', 'nit']
+      if (severityOrder.indexOf(f.severity) < severityOrder.indexOf(group.severity))
+        Object.assign(group, { severity: f.severity, evidence: f.evidence, fix: f.fix })
+      if (!group.reviewers.includes(metric.name)) group.reviewers.push(metric.name)
       groups.set(id, group)
     }
   }

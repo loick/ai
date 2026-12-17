@@ -154,6 +154,7 @@ export const defaults = {
   concurrency: { max_agents: 5, max_agents_per_pr: 3 },
   review: {
     timing: 'after-publication',
+    publish: true,
     wait_for_ci: true,
     ci_start_grace_seconds: 60,
     ci_alert_seconds: 1800,
@@ -253,6 +254,7 @@ export function config(repo) {
   for (const mode of Object.values(c.review.reviewers))
     check(['always', 'adaptive', 'disabled'].includes(mode), 'Invalid reviewer activation')
   for (const flag of [
+    c.review.publish,
     c.review.wait_for_ci,
     c.providers.codex.enabled,
     c.providers.claude.enabled,

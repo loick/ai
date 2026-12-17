@@ -1,3 +1,4 @@
+import { publishReview, revisionId } from './review-publication.js'
 import { progress, originSession, summarize } from './progress.js'
 import fs from 'node:fs'
 import { spawn } from 'node:child_process'
@@ -208,6 +209,19 @@ export async function processSnapshot(p, s, c, saveNow) {
   check(!p.branch || p.branch === s.branch, 'Branch renamed. Check ownership before registering again.')
   check(!s.armed, 'External auto-merge enabled. Disable before automated corrections.')
   check(!p.pendingPush && !p.replyInProgress, 'Uncertain remote result. Inspect before resuming.')
+  if (p.publishing) {
+    check(
+      s.flowReviews.includes(p.publishing.revision) &&
+        p.publishing.ids.every((id) => s.flowFindings.includes(id)),
+      'Review publication uncertain. Check GitHub before reconcile --approve.',
+    )
+    delete p.publishing
+  }
+  if (c.review.publish && s.flowReviews?.includes(revisionId(s))) {
+    p.reviewed = s.head
+    p.reviewBase = s.base
+    p.findings = []
+  }
   if (p.parent && (s.conflict || s.behind || p.snapshot?.base !== s.base))
     return stop(p, 'Review rebase or restack before proceeding')
   if (p.disagreement && !p.pending) return stop(p, 'Confirm disagreement manually')
@@ -246,18 +260,25 @@ export async function processSnapshot(p, s, c, saveNow) {
     const report = await review(ctx, diff, { intent: p.intent, decisions: p.decisions.slice(-10) }, 1)
     p.metrics.push(...report.metrics)
     if (report.comparison) p.comparisons.push(report.comparison)
-    p.findings = report.findings
-    progress(p, c, 'Review complete · ' + p.findings.length + ' findings')
-    p.reviewed = s.head
-    p.reviewBase = s.base
-    saveNow()
-
-    // A long review may have outlived its commit, comments or checks.
-    const latest = await snapshot(p)
-    if (latest.closed || latest.head !== s.head || latest.base !== s.base) {
+    const latest = c.review.publish
+      ? await publishReview(p, s, c, report, incremental, saveNow)
+      : await snapshot(p)
+    if (!latest || latest.closed || latest.head !== s.head || latest.base !== s.base) {
       p.status = 'refreshing'
       return
     }
+    if (p.publishing) {
+      check(
+        latest.flowReviews.includes(p.publishing.revision) &&
+          p.publishing.ids.every((id) => latest.flowFindings.includes(id)),
+        'Review publication uncertain. Check GitHub before resuming.',
+      )
+      delete p.publishing
+    }
+    p.findings = c.review.publish ? [] : report.findings
+    p.reviewed = s.head
+    p.reviewBase = s.base
+    if (!c.review.publish) progress(p, c, 'Review complete · ' + p.findings.length + ' findings')
     Object.assign(s, latest)
     reportComments(p, c, s)
     if (s.armed || s.branch !== p.branch || (p.parent && (s.conflict || s.behind))) {

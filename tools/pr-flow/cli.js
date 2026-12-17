@@ -168,9 +168,10 @@ async function control(key) {
         case 'reconcile':
           check(opt.approve, 'Inspect remote results then pass --approve')
           delete p.task
+          if (!p.publishing) delete p.pending
+          delete p.publishing
           delete p.pendingPush
           delete p.replyInProgress
-          delete p.pending
           p.reviewed = null
           p.block = null
           break

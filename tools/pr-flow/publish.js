@@ -51,7 +51,15 @@ export async function publishedReview(ctx, opt, jobFile) {
       watched.reviewBase === base &&
       !watched.pending
     )
-      return { key, head, base, source: 'watcher', findings: watched.findings, status: watched.status }
+      return {
+        key,
+        head,
+        base,
+        source: 'watcher',
+        findings: watched.findings,
+        openReviewThreads: watched.snapshot?.events?.filter((e) => e.flowFinding) || [],
+        status: watched.status,
+      }
     const diff = await get('diff', '--color', 'never')
     const author = opt.author || watched?.author
     const result = opt.plan

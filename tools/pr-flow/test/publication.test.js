@@ -1,0 +1,169 @@
+import test, { after } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-publish-'))
+after(() => fs.rmSync(home, { recursive: true, force: true }))
+process.env.PR_FLOW_HOME = home
+process.env.PATH = home + path.delimiter + process.env.PATH
+const { addedLines, verified, payload } = await import('../review-publication.js')
+const { snapshot } = await import('../github.js')
+const { processSnapshot } = await import('../watcher.js')
+const { config, save, read, git } = await import('../store.js')
+const group = (nodes) => ({ nodes, totalCount: nodes.length })
+const candidate = {
+  id: 'a',
+  file: 'one.js',
+  line: 1,
+  issue: 'Missing guard',
+  severity: 'high',
+  reviewers: ['engineering', 'security'],
+}
+const decision = {
+  id: 'a',
+  line: 1,
+  issue: 'Missing guard',
+  evidence: 'Throws on null',
+  fix: 'Guard the input',
+  verdict: 'publish',
+}
+test('only verified, actionable findings anchored on added lines become threads', () => {
+  const lines = addedLines(
+    'diff --git a/one.js b/one.js\n--- a/one.js\n+++ b/one.js\n@@ -1 +1,2 @@\n+code\n context\n@@ -7 +8 @@\n-old\n+new',
+  )
+  assert.deepEqual([...lines.get('one.js')], [1, 8])
+  const findings = verified(
+    [candidate, { ...candidate, id: 'b' }, { ...candidate, id: 'c' }],
+    {
+      decisions: [
+        decision,
+        { ...decision, id: 'b', verdict: 'duplicate' },
+        { ...decision, id: 'c', verdict: 'unsupported' },
+      ],
+    },
+    lines,
+  )
+  const body = payload({ head: 'abc' }, findings, ['engineering', 'security'], 2, 'id', false)
+  assert.equal(body.comments.length, 1)
+  assert.equal(body.comments[0].side, 'RIGHT')
+  assert.match(body.comments[0].body, /🟠.*engineering \+ security/)
+  assert.match(body.body, /Round 2/)
+  assert.doesNotMatch(body.body, /Missing guard/)
+  assert.throws(() => verified([candidate], { decisions: [{ ...decision, line: 2 }] }, lines), /anchor/)
+  assert.throws(() => verified([candidate], { decisions: [] }, lines), /Incomplete/)
+  assert.equal(payload({ head: 'abc' }, [], [], 1, 'id', false).comments, undefined)
+})
+const fake = (name, body) =>
+  fs.writeFileSync(
+    home + '/' + name,
+    '#!/usr/bin/env node\n' +
+      `const fs=require('fs'),home=process.env.PR_FLOW_HOME,log=v=>console.log(JSON.stringify(v)),input=fs.readFileSync(0,'utf8')\n` +
+      body,
+    { mode: 0o700 },
+  )
+fake(
+  'codex',
+  `
+const candidates=input.includes('Verify each candidate')?JSON.parse(input.trim().split('\\n').at(-1)).candidates:null
+const result=candidates?{decisions:candidates.map(f=>({...f,verdict:'publish',evidence:'Throws on null',fix:'Guard the input'}))}:{findings:[{file:'one.js',line:1,issue:'Missing guard',severity:'high'}]}
+log({item:{type:'agent_message',text:JSON.stringify(result)}})
+`,
+)
+fake(
+  'gh',
+  `
+const pr=JSON.parse(fs.readFileSync(home+'/pr.json')),author={login:'me'}
+if(process.argv.includes('POST')){
+ const r=JSON.parse(input)
+ fs.appendFileSync(home+'/sent',input+'\\n')
+ pr.reviews.nodes.push({body:r.body,author,state:'COMMENTED'})
+ pr.reviews.totalCount++
+ for(const c of r.comments||[]){
+   const root={author,id:'inline',updatedAt:'now',body:c.body}
+   pr.reviewThreads.nodes.push({id:'thread',path:c.path,line:c.line,isResolved:false,comments:{totalCount:1,nodes:[root]}})
+   pr.reviewThreads.totalCount++
+ }
+ fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
+ if(fs.existsSync(home+'/disconnect')) process.exit(1)
+ log({id:42})
+}else log({data:{viewer:author,repository:{pullRequest:pr}}})
+`,
+)
+test('one review during CI, recover uncertain writes and return only open GitHub threads to the original agent', async () => {
+  const root = home + '/repo'
+  fs.mkdirSync(root)
+  await git(root, 'init', '-b', 'main')
+  await git(root, 'config', 'user.email', 'test@example.org')
+  await git(root, 'config', 'user.name', 'Test')
+  await git(root, 'config', 'commit.gpgsign', 'false')
+  await git(root, 'commit', '--allow-empty', '-m', 'base')
+  const base = await git(root, 'rev-parse', 'HEAD')
+  await git(root, 'switch', '-c', 'topic')
+  save(root + '/one.js', 'input.foo()\n')
+  await git(root, 'add', 'one.js')
+  await git(root, 'commit', '-m', 'test')
+  await git(root, 'remote', 'add', 'origin', root)
+  const head = await git(root, 'rev-parse', 'HEAD')
+  const data = {
+    state: 'OPEN',
+    author: { login: 'me' },
+    headRefOid: head,
+    baseRefOid: base,
+    baseRefName: 'main',
+    headRefName: 'topic',
+    reviews: group([]),
+    comments: group([]),
+    reviewThreads: group([]),
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: 'PENDING' } } }] },
+  }
+  save(home + '/pr.json', data)
+  const p = {
+    root,
+    repo: 'acme/demo',
+    key: 'acme/demo#1',
+    number: 1,
+    branch: 'topic',
+    session: 'original',
+    metrics: [],
+    findings: [],
+    requests: [],
+    seen: [],
+    decisions: [],
+    rounds: 0,
+    limit: 8,
+    intent: 'private intent',
+  }
+  const c = config()
+  c.review.reviewers = { engineering: 'always' }
+  const tick = async () => processSnapshot(p, await snapshot(p), c, () => {})
+  save(home + '/disconnect', '1')
+  await assert.rejects(tick(), /gh failed/)
+  assert.ok(p.publishing)
+  await tick()
+  assert.equal(p.status, 'waiting-for-ci')
+  assert.equal(p.task, undefined)
+  const pr = read(home + '/pr.json')
+  pr.commits.nodes[0].commit.statusCheckRollup.state = 'SUCCESS'
+  save(home + '/pr.json', pr)
+  await tick()
+  assert.equal(p.status, 'waiting-for-origin')
+  assert.deepEqual(p.findings, [])
+  assert.equal(p.task.events.length, 1)
+  assert.equal(p.task.events[0].thread, 'thread')
+  assert.equal(p.task.events[0].source, 'bot')
+  const sent = fs
+    .readFileSync(home + '/sent', 'utf8')
+    .trim()
+    .split('\n')
+  assert.equal(sent.length, 1)
+  assert.doesNotMatch(sent[0], /private intent/)
+  assert.equal(JSON.parse(sent[0]).commit_id, head)
+  assert.equal(JSON.parse(sent[0]).event, 'COMMENT')
+  pr.reviewThreads.nodes[0].isResolved = true
+  save(home + '/pr.json', pr)
+  const closed = await snapshot(p)
+  assert.equal(closed.events.length, 0)
+  assert.equal(closed.flowFindings.length, 1)
+  assert.equal(closed.flowReviews.length, 1)
+})

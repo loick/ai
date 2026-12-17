@@ -195,6 +195,7 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.equal(remoteReview.head, head)
   assert.deepEqual(remoteReview.findings, [])
   assert.equal((await json('status', '--json')).prs.length, 0)
+  await cli('config', 'set', 'review.publish','false')
   await cli('config', 'set', 'review.timing', 'before-publication')
   await assert.rejects(cli('create', '--title', 'Blocked'), /Run review/)
   const report = await json('review', '--intent', 'Change value')

@@ -39,6 +39,26 @@ export async function snapshot(p) {
     'Only your same-repository PRs are supported',
   )
   const events = []
+  const flowReviews = [],
+    flowFindings = [],
+    reviewContext = []
+  const mine = (c) => c.author?.login === data.viewer.login
+  for (const review of pr.reviews.nodes) {
+    const id = review.body.match(/<!-- pr-flow-review:([a-f0-9]{64}) -->/)?.[1]
+    if (id && mine(review) && review.body.startsWith(marker)) flowReviews.push(id)
+  }
+  for (const thread of pr.reviewThreads.nodes) {
+    const root = thread.comments.nodes[0]
+    if (!root) continue
+    const id = root.body.match(/<!-- pr-flow-finding:([a-f0-9]{16}) -->/)?.[1]
+    if (id && mine(root) && root.body.startsWith(marker)) flowFindings.push(id)
+    reviewContext.push({
+      file: thread.path,
+      line: thread.line,
+      resolved: thread.isResolved,
+      body: root.body.slice(0, 1200),
+    })
+  }
   function add(group, thread) {
     check(
       group.totalCount === group.nodes.length,
@@ -46,8 +66,14 @@ export async function snapshot(p) {
     )
     for (const c of group.nodes) {
       const mine = c.author?.login === data.viewer.login
+      const automated =
+        mine &&
+        thread &&
+        thread.comments.nodes[0] === c &&
+        c.body.startsWith(marker + 'QA Swarm · ') &&
+        /<!-- pr-flow-finding:[a-f0-9]{16} -->/.test(c.body)
       if (
-        (mine && c.body.startsWith(marker)) ||
+        (mine && c.body.startsWith(marker) && !automated) ||
         !c.body.trim() ||
         c.state === 'PENDING' ||
         c.state === 'DISMISSED'
@@ -56,8 +82,9 @@ export async function snapshot(p) {
       events.push({
         id: c.id + ':' + c.updatedAt,
         body: c.body,
-        author: c.author?.login,
-        source: mine ? 'owner' : c.author?.__typename === 'Bot' ? 'bot' : 'human',
+        ...(automated ? { flowFinding: true } : {}),
+        author: automated ? 'pr-flow' : c.author?.login,
+        source: automated ? 'bot' : mine ? 'owner' : c.author?.__typename === 'Bot' ? 'bot' : 'human',
         thread: thread?.id,
         path: thread?.path,
         line: thread?.line,
@@ -80,6 +107,9 @@ export async function snapshot(p) {
       ['PENDING', 'QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'EXPECTED'].includes(state),
   )
   return {
+    flowReviews,
+    flowFindings,
+    reviewContext,
     url: pr.url,
     title: pr.title,
     description: pr.body,
