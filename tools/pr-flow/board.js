@@ -11,6 +11,7 @@ function wrap(text, width) {
     size = 0
   for (const { segment } of segments.segment(clean(text))) {
     const n = wide.test(segment) ? 2 : 1
+    if (n > width) continue
     if (size + n > width) {
       const cut = line.lastIndexOf(' ')
       if (cut > width / 2 && !wide.test(line)) {
@@ -35,6 +36,8 @@ export function renderBoard(
   data,
   {
     live = false,
+    details = false,
+    showPlan = false,
     columns = process.stdout.columns || 100,
     tty = process.stdout.isTTY && process.env.TERM !== 'dumb',
     color = tty && !process.env.NO_COLOR,
@@ -42,7 +45,7 @@ export function renderBoard(
 ) {
   const { watcher, error, historyError, prs, queue, planned, development, batches } = data
   const lines = []
-  const width = Math.max(12, Math.min(columns, 112) - 4)
+  const width = Math.max(1, Math.min(columns - (live ? 1 : 0), 120) - 4)
   const paint = (code, s) => (color && code ? '\x1b[' + code + 'm' + s + '\x1b[0m' : s)
   const red = '1;91',
     green = '1;92',
@@ -63,6 +66,19 @@ export function renderBoard(
     lines.push(edge('╰' + '─'.repeat(width + 2) + '╯'))
   }
   function agents(row, items) {
+    if (!details && items.length) {
+      for (const t of items) assigned.add(t)
+      for (const active of [true, false]) {
+        const group = items.filter((t) => !!t.active === active)
+        if (group.length)
+          row(
+            (active ? '▶ Running · ' : '○ Queued · ') +
+              group.map((t) => t.name + ' (' + (t.model || t.provider) + ')').join('   '),
+            active ? blue : undefined,
+          )
+      }
+      return
+    }
     for (const t of items) {
       assigned.add(t)
       row(
@@ -86,40 +102,82 @@ export function renderBoard(
         'PR FLOW',
         live ? 'LIVE 3s' : 'Snapshot',
         new Date().toLocaleTimeString(),
-        watcher ? 'Watcher ' + watcher : prs.length ? 'Watcher offline' : 'Watcher idle',
+        watcher
+          ? details
+            ? 'Watcher ' + watcher
+            : 'Watcher online'
+          : prs.length
+            ? 'Watcher offline'
+            : 'Watcher idle',
       ].join('  ·  '),
-      !watcher && prs.length ? red : blue,
+      !watcher && prs.length ? amber : blue,
     )
     row(
-      'Planned  ' +
-        planned.length +
-        '   /   Development  ' +
-        development.length +
-        '   /   Tracked PRs  ' +
-        prs.length +
-        '   /   Decisions  ' +
-        decisions +
-        '   /   Errors  ' +
-        blocked,
+      [
+        prs.length + ' tracked PRs',
+        development.length + ' in development',
+        planned.length + ' not started',
+        decisions ? decisions + ' decisions' : null,
+        blocked ? blocked + ' errors' : null,
+      ]
+        .filter(Boolean)
+        .join('   /   '),
       blocked ? red : decisions ? amber : '1',
     )
-    if (!live) row('Live view in a terminal: pr-flow board')
+    if (!watcher && prs.length) row('Start watching · pr-flow start', amber)
+    if (!live) row('Live view · pr-flow board')
     if (error) row('Last watcher error · ' + error.message, red)
     if (historyError) row('History sync deferred · pr-flow sync', amber)
-    for (const b of batches)
-      row(b.repo + ' / ' + b.initiative + ' · ' + b.published + '/' + b.total + ' published')
+    if (!prs.length && !development.length && !planned.length && !queue.length)
+      row('Nothing tracked yet · Start with pr-flow watch NUMBER')
   })
-  for (const p of [...prs].sort((a, b) => Number(!!b.block) - Number(!!a.block))) {
+  const priority = (p) =>
+    p.block
+      ? 0
+      : p.status === 'waiting-for-origin'
+        ? 1
+        : p.status === 'ready-for-you'
+          ? 2
+          : p.agents.length || p.status === 'with-origin'
+            ? 3
+            : 4
+  const labels = {
+    'waiting-for-ci': 'Waiting for CI',
+    'ci-delayed': 'CI delayed',
+    'waiting-for-origin': 'Queued for original agent',
+    'with-origin': 'Claimed by original agent',
+    'ready-for-you': 'Ready for your review',
+    'waiting-for-reviewer': 'Waiting for reviewer',
+    reviewing: 'Review in progress',
+    pause: 'Paused',
+    takeover: 'Manual takeover',
+    verifying: 'Verifying push',
+    refreshing: 'Refreshing GitHub',
+    'merge-requested': 'Merge requested',
+  }
+  for (const p of [...prs].sort((a, b) => priority(a) - priority(b))) {
     const waiting = decision(p)
-    const accent = waiting ? amber : p.block ? red : p.status === 'ready-for-you' ? green : blue
+    const accent = waiting
+      ? amber
+      : p.block
+        ? red
+        : p.status === 'ready-for-you'
+          ? green
+          : ['waiting-for-ci', 'ci-delayed', 'waiting-for-reviewer'].includes(p.status)
+            ? '1;95'
+            : blue
     const link = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(p.url) ? p.url : null
     card(accent, (row) => {
       row(
         [
-          waiting ? 'DECISION NEEDED' : p.block ? '! BLOCKED' : p.status.toUpperCase(),
+          waiting
+            ? 'DECISION NEEDED'
+            : p.block
+              ? '! BLOCKED'
+              : labels[p.status] || p.status.replaceAll('-', ' '),
           p.key,
           p.draft ? 'Draft' : null,
-          p.mode,
+          p.mode === 'auto-merge' ? 'Auto-merge' : null,
         ]
           .filter(Boolean)
           .join('  ·  '),
@@ -162,16 +220,17 @@ export function renderBoard(
           p.rounds,
         ['FAILURE', 'ERROR'].includes(p.ci) ? amber : undefined,
       )
-      row(
-        'Pending · ' +
-          p.pendingComments +
-          ' comments · ' +
-          p.pendingFindings +
-          ' internal findings' +
-          (p.threads == null ? '' : ' · ' + p.threads + ' open threads'),
-        p.pendingComments ? amber : undefined,
-      )
-      if (p.pendingAuthors.length) row('From · ' + p.pendingAuthors.join(', '))
+      const pending = [
+        p.threads ? p.threads + ' open thread' + (p.threads === 1 ? '' : 's') : null,
+        p.pendingFindings ? p.pendingFindings + ' internal findings' : null,
+        p.pendingStandalone ? p.pendingStandalone + ' standalone comments' : null,
+        p.pendingReports ? p.pendingReports + ' bot reports' : null,
+        details && p.pendingComments ? p.pendingComments + ' comments total' : null,
+      ].filter(Boolean)
+      if (pending.length) row(pending.join('  ·  '), p.threads ? amber : undefined)
+      if (details && p.pendingAuthors.length) row('From · ' + p.pendingAuthors.join(', '))
+      if (!p.block && watcher && p.status === 'waiting-for-ci')
+        row('Next · Check CI results and feedback together when checks finish', accent)
       if (p.status === 'waiting-for-origin')
         row(
           p.originLinked
@@ -179,17 +238,22 @@ export function renderBoard(
             : 'Link from original session · pr-flow bind ' + p.key,
           amber,
         )
-      if (p.status === 'with-origin') row('Claimed by original session · pr-flow next to inspect', blue)
-      for (const event of (p.activity || []).slice(-2))
-        row(new Date(event.time).toLocaleTimeString() + ' · ' + event.text.slice(p.key.length + 3))
+      if (p.status === 'with-origin' && details) row('Inspect in original session · pr-flow next', blue)
+      if (details)
+        for (const event of (p.activity || []).slice(-2))
+          row(new Date(event.time).toLocaleTimeString() + ' · ' + event.text.slice(p.key.length + 3))
       agents(row, p.agents)
       if (p.parent) row('Base · ' + p.parent)
-      row('GitHub sync · ' + (p.updated ? new Date(p.updated).toLocaleString() : 'pending'))
+      if (details || !p.updated || Date.now() - Date.parse(p.updated) > 180000)
+        row(
+          'Last GitHub sync · ' + (p.updated ? new Date(p.updated).toLocaleString() : 'pending'),
+          details ? undefined : amber,
+        )
     })
   }
   for (const item of development)
     card(item.stale ? amber : blue, (row) => {
-      row('Development · ' + item.id + ' · ' + item.key, blue)
+      row('Development · ' + item.key + (details ? ' · ' + item.id : ''), blue)
       row(item.title, '1')
       const age = Math.max(0, Math.floor((Date.now() - item.updated) / 60000))
       row(
@@ -200,16 +264,56 @@ export function renderBoard(
       )
       agents(row, item.agents)
     })
-  if (planned.length)
-    card('90', (row) => {
-      row('Planned', '1')
-      for (const t of planned)
-        row(t.id + ' · ' + t.repo + ' / ' + t.initiative + ' #' + t.position + ' · ' + t.title)
-    })
   for (const t of queue.filter((t) => !assigned.has(t)))
     card(blue, (row) => {
       row(t.key)
       agents(row, [t])
     })
+  const planStart = lines.length
+  if (planned.length || batches.length)
+    card('90', (row) => {
+      row('Batch plans  ·  ' + planned.length + ' tasks not started (no branch yet)', '1')
+      for (const batch of batches) {
+        const matches = (t) => t.repo === batch.repo && t.initiative === batch.initiative
+        const tasks = planned.filter(matches).sort((a, b) => a.position - b.position)
+        const active = development.filter(matches)
+        const linked = prs.filter(
+          (p) => p.key.startsWith(batch.repo + '#') && p.initiative === batch.initiative,
+        )
+        const filled = Math.min(16, Math.floor((16 * batch.published) / Math.max(1, batch.total)))
+        row(batch.repo + ' / ' + batch.initiative, '1')
+        row(
+          '━'.repeat(filled) +
+            '┄'.repeat(16 - filled) +
+            '  ' +
+            batch.published +
+            '/' +
+            batch.total +
+            ' published',
+          blue,
+        )
+        const claimed = linked.find((p) => p.status === 'with-origin')
+        if (claimed) row('Correction claimed · ' + claimed.key, blue)
+        for (const item of active) row('In development · #' + item.position + ' ' + item.title, blue)
+        const visible = showPlan ? tasks : tasks.slice(0, 1)
+        for (const item of visible)
+          row(
+            (showPlan ? '' : 'Next planned · ') +
+              '#' +
+              item.position +
+              '  ' +
+              item.title +
+              (details ? '  ·  ' + item.id : ''),
+          )
+        if (tasks.length > visible.length) row('+ ' + (tasks.length - visible.length) + ' more planned')
+      }
+      if (showPlan)
+        for (const item of planned.filter(
+          (t) => !batches.some((b) => b.repo === t.repo && b.initiative === t.initiative),
+        ))
+          row(item.id + ' · ' + item.title)
+      if (planned.length && !live && !showPlan) row('List tasks · pr-flow board --once --planned')
+    })
+  if (live && showPlan && lines.length > planStart) lines.unshift(...lines.splice(planStart))
   return lines.join('\n')
 }

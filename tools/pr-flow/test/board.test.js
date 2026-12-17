@@ -29,7 +29,7 @@ const data = {
   ],
 }
 test('live board exposes actionable errors and explicit terminal links', () => {
-  const text = renderBoard(data, { live: true, tty: true, color: true, columns: 96 })
+  const text = renderBoard(data, { live: true, details: true, tty: true, color: true, columns: 96 })
   for (const s of [
     'LIVE 3s',
     'BLOCKED',
@@ -86,6 +86,81 @@ test('human disagreements are decisions and handoff is a normal wait', () => {
     blockKind: 'decision',
     originLinked: true,
   })
-  assert.match(queued, /WAITING-FOR-ORIGIN/)
+  assert.match(queued, /Queued for original agent/)
   assert.doesNotMatch(queued, /DECISION NEEDED|BLOCKED/)
+})
+
+import { frame, liveBoard } from '../live-board.js'
+import { PassThrough } from 'node:stream'
+
+const batch = { repo: 'stocklineapp/website', initiative: 'oxlint', published: 0, total: 21 }
+const many = {
+  ...data,
+  batches: [batch],
+  planned: Array.from({ length: 21 }, (_, i) => ({
+    ...batch,
+    id: 'id' + i,
+    position: i + 1,
+    title: 'Task ' + (i + 1),
+  })),
+  prs: [
+    { ...data.prs[0], status: 'waiting-for-ci', block: null, pendingReports: 3, pendingStandalone: 0 },
+    {
+      ...data.prs[0],
+      key: 'stocklineapp/website#9452',
+      status: 'reviewing',
+      block: null,
+      agents: [{ active: true, name: 'engineering', model: 'opus' }],
+    },
+  ],
+}
+test('batch tasks collapse and active reviews precede waiting PRs', () => {
+  const text = renderBoard(many, { tty: false })
+  assert.match(text, /21 not started/)
+  assert.match(text, /Next planned · #1  Task 1/)
+  assert.match(text, /20 more planned/)
+  assert.match(text, /0\/21 published/)
+  assert.match(text, /3 bot reports/)
+  assert.doesNotMatch(text, /Task 21|0 internal findings/)
+  assert.ok(text.indexOf('#9452') < text.indexOf('#9415'))
+  assert.match(renderBoard(many, { showPlan: true }), /Task 21/)
+})
+test('live view never scrolls past the terminal or appends a newline', () => {
+  const view = { offset: 0 }
+  for (const rows of [8, 12, 24, 80]) {
+    const output = { rows, columns: 58 }
+    const text = frame(many, view, output)
+    assert.equal(text.split('\n').length, rows)
+    assert.ok(text.startsWith('\x1b[H'))
+    assert.ok(!text.endsWith('\n'))
+    assert.equal((text.match(/PR FLOW/g) || []).length, 1)
+  }
+})
+test('keyboard navigation, resize and exit restore the terminal', async () => {
+  const input = new PassThrough()
+  input.isTTY = true
+  input.setRawMode = (value) => {
+    input.isRaw = value
+  }
+  const output = new PassThrough()
+  output.columns = 95
+  output.rows = 12
+  const frames = []
+  output.on('data', (d) => frames.push(d.toString()))
+  const running = liveBoard(() => many, {}, input, output)
+  try {
+    assert.ok(frames[0].includes('\x1b[?1049h'))
+    input.write('p')
+    assert.match(frames.at(-1), /Task 1/)
+    input.emit('keypress', '', { name: 'end' })
+    assert.doesNotMatch(frames.at(-1), /Task 1\b/)
+    output.rows = 9
+    output.emit('resize')
+    assert.equal(frames.at(-1).split('\n').length, 9)
+  } finally {
+    input.write('q')
+  }
+  await running
+  assert.equal(input.isRaw, false)
+  assert.ok(frames.at(-1).includes('\x1b[?1049l'))
 })

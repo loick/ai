@@ -6,7 +6,7 @@ import { planWork, begin, dropWork, workRows, stage } from './work.js'
 import { initialize } from './init.js'
 import { randomUUID } from 'node:crypto'
 import { parseArgs } from 'node:util'
-import { setTimeout as sleep } from 'node:timers/promises'
+import { liveBoard } from './live-board.js'
 import {
   check,
   config,
@@ -42,14 +42,16 @@ for (const key of 'pr timeout lesson reproduced repo org company since base bran
   ' ',
 ))
   options[key] = { type: 'string' }
-for (const key of 'json plan again approve config effective once interactive non-interactive'.split(' '))
+for (const key of 'json plan again approve config effective once planned details interactive non-interactive'.split(
+  ' ',
+))
   options[key] = { type: 'boolean' }
 const {
   positionals: [cmd, arg, ...args],
   values: opt,
 } = parseArgs({ allowPositionals: true, options })
 const help = `pr-flow
-  board [--once]     Live dashboard every 3s in a terminal · Ctrl+C to exit
+  board [--once] [--planned] [--details]   Live dashboard · q to exit
   status [--json]    Snapshot of PRs, agents and blockers
   next | wait [--timeout SECONDS]    One queue per original session
   bind OWNER/REPO#N | release OWNER/REPO#N
@@ -114,6 +116,12 @@ function rows() {
       threads: p.snapshot?.threads,
       ci: p.snapshot?.ciRunning ? 'PENDING' : p.snapshot?.ci,
       pendingFindings: p.findings?.length || 0,
+      pendingStandalone:
+        p.snapshot?.events?.filter((e) => !e.thread && e.source !== 'bot' && !p.seen.includes(e.id))
+          .length || 0,
+      pendingReports:
+        p.snapshot?.events?.filter((e) => !e.thread && e.source === 'bot' && !p.seen.includes(e.id))
+          .length || 0,
       pendingComments: p.snapshot?.events?.filter((e) => !p.seen.includes(e.id)).length || 0,
       rounds: p.rounds,
       blockKind: p.block ? p.blockKind : null,
@@ -126,8 +134,8 @@ function rows() {
     queue,
   }
 }
-function display(live = false) {
-  console.log(renderBoard(rows(), { live }))
+function display() {
+  console.log(renderBoard(rows(), { showPlan: opt.planned, details: opt.details }))
 }
 async function control(key) {
   return locked(
@@ -230,12 +238,8 @@ async function main() {
     case 'status':
       return opt.json ? rows() : display()
     case 'board':
-      for (;;) {
-        if (process.stdout.isTTY && !opt.once) console.clear()
-        display(process.stdout.isTTY && !opt.once)
-        if (opt.once || !process.stdout.isTTY) return
-        await sleep(3000)
-      }
+      if (opt.once || !process.stdout.isTTY || process.env.TERM === 'dumb') return display()
+      return liveBoard(rows, opt)
     case 'daemon':
       return serve()
     case 'start':

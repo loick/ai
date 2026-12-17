@@ -88,7 +88,7 @@ Planned shows work awaiting a branch. Development shows the last reported phase 
 
 ## Operate
 
-Run `pr-flow board` in a persistent interactive terminal. It redraws local state every three seconds with URLs, latest successful synchronization, active and queued agents, CI and blockers. The default GitHub interval is 60 seconds. A chat snapshot via **pr-board** or `pr-flow status --json` stays static. Refreshing the board never calls an LLM.
+Run `pr-flow board` in a persistent interactive terminal. It redraws in place every three seconds. Use ↑/↓ or Page Up/Down to scroll, Home/End to jump, p to expand batch plans, d for activity, authors and sync times, q or Ctrl+C to exit. Batch counts represent tasks without a registered branch. Use `pr-flow board --once --planned --details` for a complete snapshot. The default GitHub interval is 60 seconds. A chat snapshot via **pr-board** or `pr-flow status --json` stays static. Refreshing the board never calls an LLM.
 
 ```sh
 pr-flow show 'owner/repo#124'

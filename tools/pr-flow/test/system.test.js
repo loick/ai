@@ -173,7 +173,7 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.equal(before.development[0].status, 'implementing')
   assert.equal(before.watcher, null)
   assert.equal(before.prs.length, 0)
-  assert.match(await cli('board', '--once'), /Planned  9[\s\S]*Development  1[\s\S]*Tracked PRs  0/)
+  assert.match(await cli('board', '--once'), /0 tracked PRs[\s\S]*1 in development[\s\S]*9 not started/)
   const head = await commit('const value = 1')
   const pr = {
     author: { login: 'me' },
