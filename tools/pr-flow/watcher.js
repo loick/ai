@@ -226,6 +226,12 @@ export async function processSnapshot(p, s, c, saveNow) {
     return stop(p, 'Review rebase or restack before proceeding')
   if (p.disagreement && !p.pending) return stop(p, 'Confirm disagreement manually')
   if (s.conflict || s.behind) return queueIntegration(p, s, c)
+  // Close the previous round on the confirmed revision before starting another
+  // review. New CI results and new threads belong to the next task.
+  if (p.pending?.messages.some((m) => m.event.thread)) {
+    await finishResponses(p, s, saveNow, c, true)
+    return
+  }
   const ctx = { ...p, c }
   const started = Date.now()
   if (

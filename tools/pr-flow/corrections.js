@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { state, check, git, read, save, locked } from './store.js'
-import { fresh, reply, resolve, needsReply } from './github.js'
+import { snapshot, reply, resolve, needsReply } from './github.js'
 import { initiative } from './publish.js'
 
 export async function worktree(p, s, fn) {
@@ -28,7 +28,6 @@ export async function restack(p, s, oldBase) {
   return worktree(p, s, async (dir) => {
     await git(dir, 'rebase', '--onto', s.base, oldBase)
     const sha = await git(dir, 'rev-parse', 'HEAD')
-    await fresh(p, s)
     await git(
       dir,
       'push',
@@ -57,18 +56,36 @@ export async function learn(p, text) {
     5000,
   )
 }
-export async function finishResponses(p, s, checkpoint, c) {
+// CI and unrelated discussions can change while a batch of replies is in flight.
+async function responseSnapshot(p, s) {
+  const current = await snapshot(p)
+  check(
+    !current.closed &&
+      !current.armed &&
+      current.head === s.head &&
+      current.base === s.base &&
+      current.branch === s.branch &&
+      current.baseBranch === s.baseBranch,
+    'Revision changed before response',
+  )
+  return current
+}
+
+export async function finishResponses(p, s, checkpoint, c, threadsOnly = false) {
   const pending = p.pending
   if (!pending) return
-  await fresh(p, s)
   check(s.head === pending.head && s.base === pending.base, 'Revision changed before response')
+  const before = await responseSnapshot(p, s)
+  const messages = pending.messages.filter((m) => !threadsOnly || m.event.thread)
   const threads = new Set()
   const published = []
-  for (const { event, body } of pending.messages) {
+  for (const { event, body } of messages) {
+    // A reviewer may have resolved the thread independently after the push.
+    if (event.thread && !before.events.some((e) => e.thread === event.thread)) continue
     if (event.thread) threads.add(event.thread)
     if (p.seen.includes(event.id)) continue
     check(
-      s.events.some((e) => e.id === event.id),
+      before.events.some((e) => e.id === event.id),
       'Comment changed during correction',
     )
     // Older versions may have queued public replies to bot summaries.
@@ -85,9 +102,10 @@ export async function finishResponses(p, s, checkpoint, c) {
     checkpoint()
   }
   if (c && published.length) progress(p, c, 'Replies published · ' + summarize(published))
-  const current = await fresh(p, s)
+  const current = await responseSnapshot(p, s)
   for (const thread of threads) {
-    if (current.events.filter((e) => e.thread === thread).every((e) => p.seen.includes(e.id))) {
+    const open = current.events.filter((e) => e.thread === thread)
+    if (open.length && open.every((e) => p.seen.includes(e.id))) {
       await resolve(p, thread)
       if (c)
         progress(
@@ -96,6 +114,13 @@ export async function finishResponses(p, s, checkpoint, c) {
           'Thread resolved · ' +
             summarize(pending.messages.filter((m) => m.event.thread === thread).map((m) => m.event)),
         )
+    }
+  }
+  if (threadsOnly) {
+    pending.messages = pending.messages.filter((m) => !m.event.thread)
+    if (pending.messages.length) {
+      p.status = 'refreshing'
+      return
     }
   }
   p.requests = p.requests.filter((r) => !pending.requests.includes(r))

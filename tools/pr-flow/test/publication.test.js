@@ -74,7 +74,18 @@ fake(
   'gh',
   `
 const pr=JSON.parse(fs.readFileSync(home+'/pr.json')),author={login:'me'}
-if(process.argv.includes('POST')){
+if(process.argv.some(arg=>arg.includes('addPullRequestReviewThreadReply'))){
+ const thread=pr.reviewThreads.nodes.find(t=>process.argv.includes('id='+t.id))
+ thread.comments.nodes.push({author,id:'reply',body:process.argv.find(a=>a.startsWith('body=')).slice(5)})
+ thread.comments.totalCount++
+ fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
+ log({data:{}})
+}else if(process.argv.some(arg=>arg.includes('resolveReviewThread'))){
+ const thread=pr.reviewThreads.nodes.find(t=>process.argv.includes('id='+t.id))
+ thread.isResolved=true
+ fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
+ log({data:{resolveReviewThread:{thread:{isResolved:true}}}})
+}else if(process.argv.includes('POST')){
  const r=JSON.parse(input)
  fs.appendFileSync(home+'/sent',input+'\\n')
  pr.reviews.nodes.push({body:r.body,author,state:'COMMENTED'})
@@ -171,4 +182,71 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   assert.equal(closed.events.length, 0)
   assert.equal(closed.flowFindings.length, 1)
   assert.equal(closed.flowReviews.length, 1)
+})
+
+test('confirmed push closes staged threads before CI or another review, leaving new feedback open', async () => {
+  const root = home + '/repo'
+  const author = { login: 'peer' }
+  const thread = (id) => ({
+    id,
+    isResolved: false,
+    comments: group([{ id, author, updatedAt: 'now', body: 'check' }]),
+  })
+  const pr = {
+    state: 'OPEN',
+    author: { login: 'me' },
+    headRefOid: 'new',
+    baseRefOid: 'base',
+    headRefName: 'topic',
+    baseRefName: 'main',
+    reviews: group([]),
+    comments: group([]),
+    reviewThreads: group([thread('first'), thread('second')]),
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: 'PENDING' } } }] },
+  }
+  save(home + '/pr.json', pr)
+  const p = {
+    root,
+    repo: 'acme/demo',
+    key: 'acme/demo#2',
+    number: 2,
+    branch: 'topic',
+    seen: [],
+    requests: [],
+    rounds: 4,
+    limit: 4,
+    reviewed: 'old',
+  }
+  const s = await snapshot(p)
+  p.pending = {
+    head: 'new',
+    base: 'base',
+    requests: [],
+    messages: s.events.map((event) => ({ event, body: 'Fixed in new' })),
+  }
+  pr.reviewThreads.nodes.push(thread('third'))
+  pr.reviewThreads.totalCount++
+  const comments = pr.reviewThreads.nodes[1].comments
+  comments.nodes.push({ id: 'extra', author, body: 'another question', updatedAt: 'later' })
+  comments.totalCount++
+  save(home + '/pr.json', pr)
+  const tick = async () => processSnapshot(p, await snapshot(p), config(), () => {})
+  p.pending.head = 'wrong'
+  await assert.rejects(tick(), /Revision changed/)
+  assert.equal(read(home + '/pr.json').reviewThreads.nodes[0].comments.totalCount, 1)
+  p.pending.head = 'new'
+  await tick()
+  const threads = read(home + '/pr.json').reviewThreads.nodes
+  assert.deepEqual(
+    threads.map((t) => [t.isResolved, t.comments.totalCount]),
+    [
+      [true, 2],
+      [false, 3],
+      [false, 1],
+    ],
+  )
+  assert.match(threads[0].comments.nodes[1].body, /Fixed in new/)
+  assert.equal(p.pending, undefined)
+  assert.equal(p.status, 'refreshing')
+  assert.equal(p.reviewed, 'old')
 })
