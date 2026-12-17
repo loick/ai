@@ -20,7 +20,7 @@ import {
   alive,
 } from './store.js'
 import { localWork, published } from './work.js'
-import { review } from './review.js'
+import { review, reviewInputs, validationJob } from './review.js'
 import { snapshot, fetchRefs, advance, manualFeedback, humanReview } from './github.js'
 import { budgetReached, enqueue, ordered, resetBudget } from './origin.js'
 import { stop, finishResponses } from './corrections.js'
@@ -47,8 +47,17 @@ export function running() {
   const pid = read(daemon)?.pid
   return pid && alive(pid) ? pid : null
 }
-export function start(manual = false) {
-  if (manual) fs.rmSync(stopped, { force: true })
+export async function startManually() {
+  // Keep the stop request visible while the previous watcher drains its work.
+  const deadline = Date.now() + 60000
+  while (read(stopped) && running()) {
+    check(Date.now() < deadline, 'Watcher still stopping. Run pr-flow start again after it exits.')
+    await sleep(200)
+  }
+  fs.rmSync(stopped, { force: true })
+  return start()
+}
+export function start() {
   if (read(stopped) || running()) return running()
   const child = spawn(process.execPath, [process.argv[1], 'daemon'], {
     detached: true,
@@ -173,9 +182,24 @@ async function notify(p, c) {
 export async function unaffectedBase(p, s) {
   try {
     await git(p.root, 'merge-base', '--is-ancestor', p.reviewBase, s.base)
-    const changed = await git(p.root, 'diff', '--no-renames', '--name-only', '-z', p.reviewBase, s.base)
+    const changed = await git(
+      p.root,
+      'diff',
+      '--no-renames',
+      '--name-only',
+      '-z',
+      p.reviewBase,
+      s.base,
+    )
     const touched = new Set(changed.split('\0').filter(Boolean))
-    const files = await git(p.root, 'diff', '--no-renames', '--name-only', '-z', s.base + '...' + s.head)
+    const files = await git(
+      p.root,
+      'diff',
+      '--no-renames',
+      '--name-only',
+      '-z',
+      s.base + '...' + s.head,
+    )
     return !files.split('\0').some((file) => touched.has(file))
   } catch {
     return false
@@ -215,7 +239,10 @@ async function queueIntegration(p, s, c) {
 
 export async function processSnapshot(p, s, c, saveNow) {
   if (s.closed) return
-  check(!p.branch || p.branch === s.branch, 'Branch renamed. Check ownership before registering again.')
+  check(
+    !p.branch || p.branch === s.branch,
+    'Branch renamed. Check ownership before registering again.',
+  )
   if (s.mergeQueue) {
     p.status = 'in-merge-queue'
     return
@@ -241,6 +268,8 @@ export async function processSnapshot(p, s, c, saveNow) {
     delete p.reviewDraft
   }
   if (c.review.publish && s.flowReviews?.includes(revisionId(s))) {
+    delete p.reviewCache
+    if (p.validationFix?.head === s.head) delete p.validationFix
     p.reviewed = s.head
     p.reviewBase = s.base
     p.findings = []
@@ -328,16 +357,77 @@ export async function processSnapshot(p, s, c, saveNow) {
     )
     ctx.reviewRound = round
     ctx.reviewLevels = levels
+    const fix = p.validationFix
+    if (
+      incremental &&
+      fix?.head === s.head &&
+      fix.base === s.base &&
+      s.cleanFlowReviews?.includes(revisionId({ head: p.reviewed, base: s.base }))
+    )
+      ctx.validationJob = validationJob(ctx, diff)
     ctx.onReviewStart = (count) =>
       progress(
         p,
         c,
-        'Review started · round ' + round + ' · ' + count + ' reviewers · ' + levels.join(', '),
+        ctx.validationJob
+          ? 'Targeted validation · engineering · ' + levels.join(', ')
+          : 'Review started · round ' + round + ' · ' + count + ' reviewers · ' + levels.join(', '),
       )
-    const report = await review(ctx, diff, { intent: p.intent, decisions: p.decisions.slice(-10) }, 1)
-    report.findings = report.findings.filter((f) => levels.includes(f.severity))
-    p.metrics.push(...report.metrics)
-    if (report.comparison) p.comparisons.push(report.comparison)
+    const intent = ctx.validationJob
+      ? { intent: p.intent, issues: fix.issues }
+      : { intent: p.intent, decisions: p.decisions.slice(-10) }
+    const inputs = reviewInputs(ctx, diff, intent)
+    const cache = p.reviewCache
+    const reason = !cache
+      ? !p.reviewed
+        ? 'initial'
+        : p.reviewed !== s.head
+          ? 'new-head'
+          : 'base-or-policy'
+      : cache.head !== s.head
+        ? 'new-head'
+        : cache.base !== s.base
+          ? 'new-base'
+          : cache.inputs !== inputs
+            ? 'review-inputs'
+            : 'reuse'
+    const trace = {
+      at: Date.now(),
+      head: s.head,
+      base: s.base,
+      round,
+      reason,
+      validation: Boolean(ctx.validationJob),
+    }
+    p.reviewRuns ??= []
+    p.reviewRuns.push(trace)
+    let report
+    if (reason === 'reuse') {
+      report = {
+        findings: cache.findings,
+        plan: cache.plan,
+        metrics: p.metrics.slice(cache.offset, cache.end),
+      }
+      progress(p, c, 'Review reused · round ' + round + ' · checking publication')
+    } else {
+      progress(p, c, 'Review reason · ' + reason)
+      report = await review(ctx, diff, intent, 1)
+      report.findings = report.findings.filter((f) => levels.includes(f.severity))
+      const offset = p.metrics.length
+      p.metrics.push(...report.metrics)
+      if (report.comparison) p.comparisons.push(report.comparison)
+      p.reviewCache = {
+        head: s.head,
+        base: s.base,
+        inputs,
+        offset,
+        end: p.metrics.length,
+        findings: report.findings,
+        plan: report.plan,
+        triage: {},
+      }
+      saveNow()
+    }
     const latest = c.review.publish
       ? await publishReview(p, s, c, report, incremental, saveNow)
       : await snapshot(p)
@@ -354,6 +444,8 @@ export async function processSnapshot(p, s, c, saveNow) {
       delete p.reviewDraft
       delete p.publishing
     }
+    delete p.reviewCache
+    delete p.validationFix
     if (!c.review.publish) p.privateReviewRounds = round
     p.findings = c.review.publish ? [] : report.findings
     p.reviewed = s.head
@@ -581,10 +673,15 @@ export function checkpoint(busy = [], scope = {}) {
       ['queued', 'correcting', 'reviewing', 'verifying', 'refreshing'].includes(p.status),
   )
   const lessons =
-    scope.repo && scope.initiative ? read(initiative(scope.repo, scope.initiative))?.lessons || [] : []
+    scope.repo && scope.initiative
+      ? read(initiative(scope.repo, scope.initiative))?.lessons || []
+      : []
   const requested = active.filter(
     (p) =>
-      !p.paused && !p.block && p.session === session && files(state + '/requests/' + hash(p.key)).length,
+      !p.paused &&
+      !p.block &&
+      p.session === session &&
+      files(state + '/requests/' + hash(p.key)).length,
   )
   const priority = [
     ...new Set([
@@ -640,7 +737,10 @@ export async function serve() {
     while (!read(stopped)) {
       try {
         const c = config()
-        if (c.watcher.discover_untracked_prs && Date.now() - lastDiscovery > c.watcher.interval * 1000) {
+        if (
+          c.watcher.discover_untracked_prs &&
+          Date.now() - lastDiscovery > c.watcher.interval * 1000
+        ) {
           lastDiscovery = Date.now()
           await discover(c)
         }

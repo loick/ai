@@ -43,6 +43,7 @@ export async function snapshot(p, verify) {
   if (verify) return verify(pr, data.viewer.login)
   const events = []
   const flowReviews = [],
+    cleanFlowReviews = [],
     flowFindings = [],
     reviewContext = []
   const mine = (c) => c.author?.login === data.viewer.login
@@ -59,8 +60,11 @@ export async function snapshot(p, verify) {
       requested.add(review.author?.login || 'unknown')
     }
     const id = review.body.match(/<!-- pr-flow-review:([a-f0-9]{64}) -->/)?.[1]
-    if (id && mine(review) && review.state !== 'PENDING' && review.body.startsWith(marker))
+    if (id && mine(review) && review.state !== 'PENDING' && review.body.startsWith(marker)) {
       flowReviews.push(id)
+      if (review.state === 'COMMENTED' && review.body.includes('\n\nNo new verified findings.\n\n'))
+        cleanFlowReviews.push(id)
+    }
   }
   for (const thread of pr.reviewThreads.nodes) {
     const root = thread.comments.nodes[0]
@@ -100,7 +104,13 @@ export async function snapshot(p, verify) {
         body: c.body,
         ...(automated ? { flowFinding: true } : {}),
         author: automated ? 'pr-flow' : c.author?.login,
-        source: automated ? 'bot' : mine ? 'owner' : c.author?.__typename === 'Bot' ? 'bot' : 'human',
+        source: automated
+          ? 'bot'
+          : mine
+            ? 'owner'
+            : c.author?.__typename === 'Bot'
+              ? 'bot'
+              : 'human',
         thread: thread?.id,
         path: thread?.path,
         line: thread?.line,
@@ -112,7 +122,9 @@ export async function snapshot(p, verify) {
   check(pr.reviewThreads.nodes.length === pr.reviewThreads.totalCount, 'Too many threads')
   const open = pr.reviewThreads.nodes.filter((t) => !t.isResolved)
   for (const t of open) add(t.comments, t)
-  const manualThreads = [...new Set(open.filter((t) => t.comments.nodes.some(human)).map((t) => t.id))]
+  const manualThreads = [
+    ...new Set(open.filter((t) => t.comments.nodes.some(human)).map((t) => t.id)),
+  ]
   const rollup = pr.commits.nodes[0]?.commit.statusCheckRollup
   const states = [
     ...(rollup?.contexts?.checkRunCountsByState || []),
@@ -130,6 +142,7 @@ export async function snapshot(p, verify) {
     approvals: [...approvals],
     requested: pr.reviewDecision === 'CHANGES_REQUESTED' ? [...requested] : [],
     flowReviews,
+    cleanFlowReviews,
     flowFindings,
     reviewContext,
     createdAt: pr.createdAt,
@@ -214,7 +227,8 @@ export function needsReply(event) {
 export async function reply(p, event, body) {
   check(!manualFeedback(p.snapshot, event), 'Human review requires manual handling')
   check(needsReply(event), 'Standalone bot reports are internal only')
-  const token = '<!-- pr-flow-response:' + hash(JSON.stringify([event.id, body])).slice(0, 24) + ' -->'
+  const token =
+    '<!-- pr-flow-response:' + hash(JSON.stringify([event.id, body])).slice(0, 24) + ' -->'
   const message = marker + body + '\n\n' + token
   const confirm = () =>
     snapshot(p, (pr, login) => {
@@ -345,7 +359,11 @@ export function ready(p, s) {
     p.requests.length
   )
     return false
-  if (s.events.some((e) => !p.seen.includes(e.id)) || s.head !== p.reviewed || s.base !== p.reviewBase)
+  if (
+    s.events.some((e) => !p.seen.includes(e.id)) ||
+    s.head !== p.reviewed ||
+    s.base !== p.reviewBase
+  )
     return false
   return s.ci === 'SUCCESS' || (s.ci === 'NONE' && s.draft === true)
 }

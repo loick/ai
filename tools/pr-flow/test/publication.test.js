@@ -50,7 +50,10 @@ test('only verified, actionable findings anchored on added lines become threads'
   assert.match(body.comments[0].body, /🟠.*engineering \+ security/)
   assert.match(body.body, /Round 2/)
   assert.doesNotMatch(body.body, /Missing guard/)
-  assert.throws(() => verified([candidate], { decisions: [{ ...decision, line: 2 }] }, lines), /anchor/)
+  assert.throws(
+    () => verified([candidate], { decisions: [{ ...decision, line: 2 }] }, lines),
+    /anchor/,
+  )
   assert.throws(() => verified([candidate], { decisions: [] }, lines), /Incomplete/)
   assert.equal(payload({ head: 'abc' }, [], [], 1, 'id', false).comments, undefined)
 })
@@ -242,7 +245,29 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   await processSnapshot(changed, await snapshot(changed), c, () => {})
   assert.equal(changed.reviewDraft, undefined)
   assert.equal(read(home + '/pr.json').reviews.totalCount, 0)
-  save(home + '/pr.json', data)
+  // A new relevant thread invalidates triage, not the underlying review.
+  const interrupted = structuredClone(restored)
+  const bot = { id: 'new', author: { login: 'bot', __typename: 'Bot' }, body: 'Check the guard' }
+  save(home + '/pr.json', {
+    ...data,
+    reviewThreads: group([
+      { id: 'late', path: 'one.js', line: 1, isResolved: false, comments: group([bot]) },
+    ]),
+  })
+  const retry = async () => processSnapshot(interrupted, await snapshot(interrupted), c, () => {})
+  const before = interrupted.metrics.length
+  await retry()
+  assert.equal(interrupted.reviewDraft, undefined)
+  assert.equal(interrupted.reviewRuns.at(-1).deferred, 'publication-context')
+  await retry()
+  assert.equal(interrupted.reviewRuns.at(-1).reason, 'reuse')
+  assert.deepEqual(
+    interrupted.metrics.slice(before).map((m) => m.name),
+    ['triage'],
+  )
+  assert.equal(read(home + '/pr.json').reviews.totalCount, 1)
+  // Ordinary bot summaries do not prevent publication of a verified draft.
+  save(home + '/pr.json', { ...data, comments: group([bot]) })
   const runs = restored.metrics.length
   const expected = restored.reviewDraft.body
   await processSnapshot(restored, await snapshot(restored), c, () => {})
@@ -260,6 +285,46 @@ test('one review during CI, recover uncertain writes and return only open GitHub
     ),
     expected,
   )
+
+  const { revisionId } = await import('../review-publication.js')
+  const prior = payload(
+    { head: base },
+    [],
+    ['engineering'],
+    1,
+    revisionId({ head: base, base }),
+    false,
+  )
+  save(home + '/pr.json', {
+    ...data,
+    reviews: group([{ body: prior.body, author: { login: 'me' }, state: 'COMMENTED' }]),
+  })
+  const targeted = {
+    ...p,
+    key: 'acme/demo#42',
+    reviewed: base,
+    reviewBase: base,
+    reviewRound: 1,
+    task: undefined,
+    metrics: [],
+    seen: [],
+    reviewRuns: [],
+    validationFix: {
+      previous: base,
+      head,
+      base,
+      issues: [{ file: 'one.js', issue: 'guard input' }],
+    },
+  }
+  c.routing.strategy = 'thorough'
+  c.review.reviewers = { engineering: 'always', 'second-opinion': 'adaptive' }
+  await processSnapshot(targeted, await snapshot(targeted), c, () => {})
+  assert.deepEqual(
+    targeted.metrics.map((m) => m.name),
+    ['engineering', 'triage'],
+  )
+  assert.match(read(home + '/pr.json').reviews.nodes.at(-1).body, /Targeted fix validation/)
+  assert.equal(targeted.validationFix, undefined)
 })
 
 test('confirmed push closes staged threads before CI or another review, leaving new feedback open', async () => {
@@ -460,7 +525,12 @@ test('deletion-only review uses original lines, including a fully removed file',
     const [batch] = triageBatches(patch, [candidate], 120000)
     assert.deepEqual([...batch.removed.get('one.js')], [12, 58, 66, 67])
     const verify = (side) =>
-      verified([candidate], { decisions: [{ ...decision, line: 58, side }] }, batch.lines, batch.removed)
+      verified(
+        [candidate],
+        { decisions: [{ ...decision, line: 58, side }] },
+        batch.lines,
+        batch.removed,
+      )
     assert.throws(() => verify('RIGHT'), /anchor/)
     const body = payload({ head: 'abc' }, verify('LEFT'), ['engineering'], 1, 'rev', false)
     assert.equal(body.comments[0].side, 'LEFT')
@@ -546,7 +616,12 @@ test('moving main preserves replies only for disjoint changes', async () => {
           id: 't',
           isResolved: false,
           comments: group([
-            { id: 'x', body: 'check', updatedAt: 'now', author: { login: 'bot', __typename: 'Bot' } },
+            {
+              id: 'x',
+              body: 'check',
+              updatedAt: 'now',
+              author: { login: 'bot', __typename: 'Bot' },
+            },
           ]),
         },
       ]),

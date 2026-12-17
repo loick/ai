@@ -124,7 +124,11 @@ test('adaptive specialists taper while mandatory and risky reviews remain', () =
 test('explicit evidence stays separate from public text and rates use only attributed outcomes', async () => {
   const p = {
     session: 'me',
-    task: { claimed: true, answers: [], events: [{ flowFinding: true, thread: 't', source: 'bot' }] },
+    task: {
+      claimed: true,
+      answers: [],
+      events: [{ flowFinding: true, thread: 't', source: 'bot' }],
+    },
   }
   await handleTask(p, 'me', 'decide', ['1', 'apply', 'fixed'], () => {}, {
     reproduced: 'regression test',
@@ -154,7 +158,12 @@ test('explicit evidence stays separate from public text and rates use only attri
       },
     ],
   })
-  save(state + '/history/one.json', { metrics, comparisons: [], time: Date.now(), repo: 'org/project' })
+  save(state + '/history/one.json', {
+    metrics,
+    comparisons: [],
+    time: Date.now(),
+    repo: 'org/project',
+  })
   const q = Object.values(insights().reviewers)[0].quality
   assert.equal(q.unanswered, 1)
   assert.equal(q.acceptanceRate, 2 / 3)
@@ -176,7 +185,8 @@ test('external misses and exclusive yield use explicit labels and complete usage
       ],
     },
   }
-  const decide = (i, action, opt) => handleTask(p, 'me', 'decide', [i, action, 'text'], () => {}, opt)
+  const decide = (i, action, opt) =>
+    handleTask(p, 'me', 'decide', [i, action, 'text'], () => {}, opt)
   await assert.rejects(decide('1', 'apply', { miss: 'cache' }))
   await assert.rejects(decide('1', 'reject', { rejection: 'invalid' }))
   await decide('1', 'reject', { rejection: 'duplicate' })
@@ -225,4 +235,42 @@ test('external misses and exclusive yield use explicit labels and complete usage
     insights({ repo: row.repo }).reviewers['test/codex/actual/v'].quality.tokensPerAccepted,
     null,
   )
+})
+
+test('performance skips simple transforms and still covers expensive loops', () => {
+  const active = (line) => plan('+' + line, config()).some((j) => j.name === 'performance')
+  assert.equal(active('values.map(x => x.name)'), false)
+  assert.equal(active('values.map(x => other.find(y => y.id === x.id))'), true)
+  assert.equal(active('await Promise.all(values)'), true)
+  assert.equal(active('for (const item of values) fetch(item)'), true)
+})
+
+test('targeted validation respects scope, size, sensitive code and mandatory reviewers', async () => {
+  const { validationJob, preview } = await import('../review.js')
+  const c = config()
+  c.routing.strategy = 'thorough'
+  c.providers.claude.enabled = true
+  const ctx = {
+    reviewed: 'old',
+    reviewBase: 'base',
+    validationFix: {
+      previous: 'old',
+      head: 'new',
+      base: 'base',
+      issues: [{ file: 'item.ts', issue: 'missing guard' }],
+    },
+    reviewRound: 7,
+    c,
+  }
+  const text = diff('item.ts', 3)
+  const job = validationJob(ctx, text)
+  assert.equal(job.name, 'engineering')
+  assert.equal(job.tier, 'standard')
+  assert.equal(preview(text, c, 'codex', [job])[0].model, 'sonnet')
+  assert.match(validationJob(ctx, diff('item.test.ts', 3)).instructions, /assertions/)
+  for (const d of [text + diff('other.ts', 2), text + '+secret', diff('item.ts', 121)])
+    assert.equal(validationJob(ctx, d), undefined)
+  assert.equal(validationJob({ ...ctx, reviewBase: 'other' }, text), undefined)
+  c.review.reviewers.architecture = 'always'
+  assert.equal(validationJob(ctx, text), undefined)
 })

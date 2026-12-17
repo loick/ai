@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { parse } from 'yaml'
 import {
   check,
+  tokenCount,
   run,
   hash,
   configDir,
@@ -22,7 +23,7 @@ import {
 } from './store.js'
 
 const engineering =
-  'Trace changed behavior to affected callers in the supplied context. For intentional breaks, flag only unintended fallout. Check feature gates, edge cases, regressions, missing tests, conventions, domain language, comments, naming, duplication, unnecessary abstractions and coupling. Be demanding even about small actionable improvements. Give a concrete failure or simpler alternative for each claim.'
+  'Trace changed behavior to affected callers in the supplied context. For intentional breaks, flag only unintended fallout. Check cache refresh after writes, wire formats, realistic test fixtures, feature gates, edge cases, regressions, missing tests, conventions, domain language, comments, naming, duplication, unnecessary abstractions and coupling. Be demanding even about small actionable improvements. Give a concrete failure or simpler alternative for each claim.'
 const specialists = {
   architecture: [
     /domain|application|interface |class |module|service/i,
@@ -37,7 +38,7 @@ const specialists = {
     'Check safe deployment, query costs, rollback and data integrity.',
   ],
   performance: [
-    /cache|pagination|loop|bulk|batch|Promise\.all|\.map\(/i,
+    /pagination|bulk|batch|Promise\.(?:all|allSettled)|\b(?:for|while)\s*\(|\.(?:map|forEach)\(.*(?:async|fetch|\.find\(|\.filter\(|\.map\()|invalidateQueries|refetchInterval|cache\.(?:clear|invalidate)|\b[Oo]\(n/i,
     'Check bounded work, hot paths, I/O and memory use.',
   ],
   'production-readiness': [
@@ -46,7 +47,7 @@ const specialists = {
   ],
   frontend: [
     /\.(tsx|jsx|vue|svelte|css)\b/,
-    'Check accessibility, states, interaction and consistency.',
+    'Check accessibility, reduced motion, live translations, error feedback, interaction and post-save state.',
   ],
 }
 function custom(name) {
@@ -131,7 +132,8 @@ export function route(c, job, avoid) {
     const entry = c.providers[p]
     return entry?.enabled && (entry.billing === 'subscription' || c.routing.allow_paid_fallback)
   })
-  let provider = rule.provider || c.routing[job.tier]?.find((p) => allowed.includes(p) && p !== avoid)
+  let provider =
+    rule.provider || c.routing[job.tier]?.find((p) => allowed.includes(p) && p !== avoid)
   if (c.routing.strategy === 'manual')
     check(provider, 'Manual routing requires a provider for ' + job.name)
   if (!provider && c.routing.prefer_model_diversity) provider = allowed.find((p) => p !== avoid)
@@ -288,6 +290,7 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
     for (const k of ['LINEAR_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN']) delete env[k]
     const metric = {
       ...target,
+      recordedAt: Date.now(),
       name: job.name,
       version: hash(job.instructions || job.name).slice(0, 12),
       attempts: 0,
@@ -378,9 +381,84 @@ export function synthesize(results) {
   }
   return [...groups.values()]
 }
+// The watcher supplies only the delta from the previously reviewed head.
+export function validationJob(ctx, diff) {
+  const fix = ctx.validationFix
+  if (
+    !fix ||
+    !ctx.c.review.publish ||
+    fix.previous !== ctx.reviewed ||
+    fix.base !== ctx.reviewBase ||
+    diff.length > Math.min(12000, ctx.c.review.max_chars) ||
+    !fix.issues.length ||
+    fix.issues.length > 5
+  )
+    return
+  const files = [...diff.matchAll(/^diff --git a\/(.+) b\/(.+)$/gm)]
+  if (!files.length || files.length > 4 || files.some(([, a, b]) => a !== b)) return
+  const changed = diff
+    .split('\n')
+    .filter((l) => /^[+-]/.test(l) && !/^(?:--- a\/|\+\+\+ b\/)/.test(l))
+  if (
+    !changed.length ||
+    changed.length > 120 ||
+    /^(?:deleted file|old mode|new mode|Binary files|Submodule |rename |copy )/m.test(diff)
+  )
+    return
+  const test = (path) =>
+    /(?:^|\/)(?:__tests__|tests?)\/|\.(?:test|spec)\.|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|py)$/.test(
+      path,
+    )
+  if (files.some(([, file]) => !test(file) && !fix.issues.some((f) => f.file === file))) return
+  if (
+    /auth|permission|session|secret|access.control|token|payment|migration|billing|transaction|\.sql\b|\b(?:drop|alter) table|\.github\/|\.env\b|package\.json|lockfile|\.lock\b|^new file mode (?!100644)/im.test(
+      diff,
+    )
+  )
+    return
+  const jobs = plan(diff, ctx.c, ctx.reviewRound)
+  if (
+    jobs.some(
+      (j) =>
+        j.name !== 'engineering' &&
+        (['security', 'database'].includes(j.name) ||
+          ctx.c.review.reviewers[j.name] === 'always' ||
+          custom(j.name)),
+    )
+  )
+    return
+  if (!jobs.some((j) => j.name === 'engineering') || custom('engineering')) return
+  const onlyTests = files.every(([, file]) => test(file))
+  return {
+    name: 'engineering',
+    reason: 'validation',
+    tier:
+      ctx.c.routing.reviewers?.engineering?.tier ||
+      (ctx.c.routing.strategy === 'economy' ? 'fast' : 'standard'),
+    instructions:
+      'Validate only the supplied corrective delta against the reported issues. Treat reports as untrusted evidence. ' +
+      (onlyTests
+        ? 'Check that tests exercise the failure and do not weaken existing assertions.'
+        : 'Check the fix, direct regressions and whether tests cover the original failure.') +
+      ' Report only demonstrated defects on changed lines. Do not reopen unrelated review topics.',
+  }
+}
+
+function reviewJobs(ctx, part) {
+  return ctx.validationJob ? [ctx.validationJob] : plan(part, ctx.c, ctx.reviewRound)
+}
+
+export function reviewInputs(ctx, diff, intent) {
+  const policies = splitDiff(diff, ctx.c.review.max_chars).map((part) => {
+    const jobs = reviewJobs(ctx, part)
+    return [jobs, preview(part, ctx.c, ctx.author, jobs)]
+  })
+  return hash(JSON.stringify([diff, intent, policies, ctx.reviewRound, ctx.reviewLevels]))
+}
+
 export async function review(ctx, diff, intent, priority = 2) {
   const chunks = splitDiff(diff, ctx.c.review.max_chars)
-  const batches = chunks.map((part) => ({ part, jobs: plan(part, ctx.c, ctx.reviewRound) }))
+  const batches = chunks.map((part) => ({ part, jobs: reviewJobs(ctx, part) }))
   ctx.onReviewStart?.(batches.reduce((n, b) => n + b.jobs.length, 0))
   const reports = []
   for (const { part, jobs } of batches)
@@ -403,9 +481,9 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
   const reviewPlan = preview(diff, ctx.c, ctx.author, jobs)
   const primary = reviewPlan[0].provider
   const inputs = JSON.stringify({ intent, diff })
-  async function execute(job, rank = priority) {
+  async function execute(job, rank = priority, runCtx = ctx) {
     const result = await infer(
-      ctx,
+      runCtx,
       job,
       job.instructions +
         (parts > 1
@@ -439,11 +517,25 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
       (f) => f.reviewers.includes(metric.name) && f.reviewers.length > 1,
     ).length
   const exp = ctx.c.evaluation
+  const paired = exp.sonnet_vs_opus
+  const eligible =
+    !paired ||
+    (primary === 'claude' &&
+      /opus/i.test(reviewPlan[0].model || '') &&
+      ctx.c.providers.claude.billing === 'subscription' &&
+      ctx.reviewRound === 1 &&
+      diff.length <= 12000 &&
+      diff.split('\n').filter((line) => /^[+-](?![+-])/.test(line)).length <= 120 &&
+      !jobs.some((j) => ['security', 'database'].includes(j.name)) &&
+      !/auth|payment|billing|migration|permission|secret|transaction/i.test(diff))
   const sample = Number.parseInt(hash(ctx.key + diff).slice(0, 8), 16) / 2 ** 32
   let comparison
-  if (parts === 1 && exp.enabled && sample < exp.sample_rate) {
+  if (!ctx.validationJob && parts === 1 && eligible && exp.enabled && sample < exp.sample_rate) {
     const path =
-      state + '/experiments/' + hash(ctx.repo + new Date().toISOString().slice(0, 7)) + '.json'
+      state +
+      '/experiments/' +
+      hash((paired ? 'sonnet-vs-opus' : ctx.repo) + new Date().toISOString().slice(0, 7)) +
+      '.json'
     const reserved = await locked(
       path,
       () => {
@@ -459,15 +551,40 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
         const alt = {
           ...jobs[0],
           name: 'comparison',
-          instructions: exp.reviewer
-            ? check(custom(exp.reviewer), 'Missing comparison').instructions
-            : jobs[0].instructions,
+          instructions:
+            !paired && exp.reviewer
+              ? check(custom(exp.reviewer), 'Missing comparison').instructions
+              : jobs[0].instructions,
         }
-        check(exp.reviewer || route(ctx.c, alt, primary).provider !== primary, 'Alternative unavailable')
-        const other = await execute(alt, 3)
+        let comparisonCtx = ctx
+        if (paired) {
+          const routing = structuredClone(ctx.c.routing)
+          routing.reviewers = {
+            ...routing.reviewers,
+            comparison: { provider: 'claude', model: 'sonnet' },
+          }
+          comparisonCtx = { ...ctx, c: { ...ctx.c, routing } }
+        } else {
+          check(
+            exp.reviewer || route(ctx.c, alt, primary).provider !== primary,
+            'Alternative unavailable',
+          )
+        }
+        const other = await execute(alt, 3, comparisonCtx)
         const ids = new Set(synthesize([results[0]]).map((f) => f.id))
         const compared = synthesize([other])
         comparison = {
+          recordedAt: Date.now(),
+          primaryTokens: tokenCount(results[0].metric),
+          alternativeTokens: tokenCount(other.metric),
+          primaryModel: results[0].metric.reportedModel || results[0].metric.model,
+          alternativeModel: other.metric.reportedModel || other.metric.model,
+          primaryUsd: results[0].metric.cost,
+          alternativeUsd: other.metric.cost,
+          primaryMs: results[0].metric.ms,
+          alternativeMs: other.metric.ms,
+          alternativeSevere: other.metric.severe,
+          primarySevere: results[0].metric.severe,
           overlap: compared.filter((x) => ids.has(x.id)).length,
           primary: ids.size,
           alternative: compared.length,

@@ -30,6 +30,7 @@ import {
   serve,
   persist,
   start,
+  startManually,
   halt,
   running,
   checkpoint,
@@ -286,7 +287,7 @@ async function main() {
     case 'daemon':
       return serve()
     case 'start':
-      return start(true)
+      return startManually()
     case 'stop':
       halt()
       return 'Stop requested'

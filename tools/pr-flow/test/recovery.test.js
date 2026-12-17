@@ -7,7 +7,8 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-recovery-'))
 process.env.PR_FLOW_HOME = home
 after(() => fs.rmSync(home, { force: true, recursive: true }))
 const { state, configDir, files, read, save } = await import('../store.js')
-const { withRecovery, readWithRetry, recovering, verifiedWrite, gh } = await import('../recovery.js')
+const { withRecovery, readWithRetry, recovering, verifiedWrite, gh } =
+  await import('../recovery.js')
 const { incident } = await import('../diagnostics.js')
 const key = 'private/source#42'
 const reports = () => files(state + '/diagnostics').map((f) => read(f))
@@ -151,4 +152,14 @@ exec "${git}" "$@"
   const commit = run('-C', 'remote', 'rev-parse', 'HEAD').toString()
   await sync(false)
   assert.equal(run('-C', 'remote', 'rev-parse', 'HEAD').toString(), commit)
+})
+
+test('repeat diagnostics count occurrences separately by outcome and PR', async () => {
+  const emit = (pr, recovered) =>
+    incident(Error('missing executable'), 'checkout', recovered, 1, pr)
+  await Promise.all([emit(key, false), emit(key, false)])
+  await emit(key, true)
+  await emit('private/source#43', false)
+  const rows = reports().filter((r) => r.operation === 'checkout')
+  assert.deepEqual(rows.map((r) => r.occurrences).sort(), [1, 1, 2])
 })

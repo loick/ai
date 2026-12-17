@@ -173,7 +173,10 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.equal(before.development[0].status, 'implementing')
   assert.equal(before.watcher, null)
   assert.equal(before.prs.length, 0)
-  assert.match(await cli('board', '--once'), /0 tracked PRs[\s\S]*1 in development[\s\S]*9 not started/)
+  assert.match(
+    await cli('board', '--once'),
+    /0 tracked PRs[\s\S]*1 in development[\s\S]*9 not started/,
+  )
   const head = await commit('const value = 1')
   const pr = {
     author: { login: 'me' },
@@ -252,7 +255,10 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.equal(conflictTask.base, base)
   assert.match(await cli('board', '--once'), /Merge conflict/)
   await assert.rejects(cli('done', key, 'answer', 'skip'), /integrate/)
-  await assert.rejects(cli('done', key, await commit('const value = 5'), 'incomplete'), /base commit/)
+  await assert.rejects(
+    cli('done', key, await commit('const value = 5'), 'incomplete'),
+    /base commit/,
+  )
   await assert.rejects(git(root, 'merge', '--no-commit', base))
   assert.equal(await git(root, 'diff', '--name-only', '--diff-filter=U'), 'code.js')
   await cli('tick')
@@ -559,6 +565,23 @@ test('sampled blind comparison respects monthly run limit', async () => {
   const second = await review(ctx, '+ok', 'second')
   assert.equal(second.comparison, undefined)
 })
+test('paired experiment runs Sonnet only alongside eligible small Opus reviews', async () => {
+  const { review } = await import('../review.js')
+  const c = config()
+  c.providers.claude.enabled = true
+  c.routing.strategy = 'thorough'
+  c.evaluation = { enabled: true, sonnet_vs_opus: true, sample_rate: 1, max_runs: 1 }
+  const ctx = { c, key: 'paired', reviewRound: 1, author: 'codex', repo: 'paired/repo' }
+  assert.equal((await review(ctx, '+payment', 'risk')).comparison, undefined)
+  assert.equal((await review({ ...ctx, reviewRound: 2 }, '+ok', 'later')).comparison, undefined)
+  const first = await review(ctx, '+ok', 'simple')
+  assert.deepEqual(
+    first.metrics.filter((m) => m.provider === 'claude').map((m) => m.model),
+    ['opus', 'sonnet'],
+  )
+  assert.equal(first.metrics.at(-1).name, 'comparison')
+  assert.equal((await review(ctx, '+ok', 'again')).comparison, undefined)
+})
 test('inactive history stores nothing', async () => {
   const { archive } = await import('../history.js')
   const c = config()
@@ -611,6 +634,10 @@ test('detached watcher is a singleton, watches six paused PRs and exits on closu
       (s) => s.watcher && s.prs.length === 6 && s.prs.every((p) => p.updated),
     )
     assert.equal(Number(await cli('start')), snapshot.watcher)
+    await cli('stop')
+    const restarted = Number(await cli('start'))
+    assert.notEqual(restarted, snapshot.watcher)
+    await waitFor((s) => s.watcher === restarted && s.prs.length === 6)
     pr.state = 'CLOSED'
     save(temp + '/pr.json', pr)
     await waitFor((s) => !s.watcher && s.prs.length === 0)

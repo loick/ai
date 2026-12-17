@@ -50,6 +50,10 @@ By default the watcher reviews each new revision while CI runs. It posts one Git
 
 The watcher reads the published threads back from GitHub. On every push, including corrective pushes, the board shows waiting-for-ci until all running checks finish. Even a failed rollup may still have running jobs. This wait frees agent slots and does not consume a correction round. After CI settles, the watcher considers unresolved comments, findings and available failure logs together. It queues one combined task for the originating conversation. The original agent handles conflicts and behind branches by merging the pinned base into the current PR head. Both commits must be ancestors of the result. Ambiguous conflicts and stacked branches require inspection. Comments remain pending until verification.
 
+After a published review with no new verified findings and green CI, a PR Flow push addressing up to five external bot threads can use Engineering alone to validate the corrective diff. The base must be unchanged. The diff must stay within the reported files and tests, four files, 120 changed lines and 12,000 characters. Sensitive changes, mandatory specialists and broader fixes keep normal routing. The recap identifies targeted validation.
+
+The watcher checkpoints completed reviewers and verified triage batches in local PR state. A retry reuses them only for the same head, base and review inputs. CI status and standalone bot reports do not invalidate publication. Relevant inline discussion changes refresh triage against the latest snapshot. Review markers and uncertain writes are still checked before publishing.
+
 ### Session ownership
 
 One daemon watches GitHub across repositories. Only specialist reviews launch independent model processes. Corrections belong to the conversation that registered the work. CLI session IDs coordinate local clients and are not an authentication boundary. A worktree locates code. It cannot identify an agent. If no session was recorded, run `pr-flow bind OWNER/REPO#N` from the creator. A linked session cannot be replaced with bind.
@@ -213,11 +217,15 @@ pr-flow insights --org owner --since 30d
 pr-flow insights --repo owner/repo
 ```
 
+Insights includes active PR memory alongside archives, deduplicated by repository and PR number. The open count reflects the latest tracked status in the clone. Unwatched PRs still contribute historical usage. New metrics use the call timestamp for time filters. Legacy metrics fall back to the PR's last update or closure. Cached reads are included in total tokens. Reported USD excludes unpriced calls and does not represent subscription invoices. Review reasons and deferrals are recorded from this version onwards.
+
+To compare Sonnet with Opus, set `evaluation.sonnet_vs_opus` and `evaluation.enabled` to true. Only first-round single-batch Opus subscription reviews with at most 120 changed lines and 12,000 characters are eligible. Sensitive and database changes are excluded by heuristic. The default sample is 5%, capped at five comparisons per machine per UTC month across repositories. Each comparison adds a Sonnet call on the same input. It never publishes alternate findings or changes the primary model. Compare cost, duration and exact finding overlap in insights. Different wording can hide equivalent findings.
+
 Label human misses and accepted or rejected suggestions before closure. Cost is reported only when supplied by the CLI. Empty reviews and exact duplicates are signals for investigation. Comparisons use the same diff and isolated prompts. Set evaluation.reviewer to compare a custom prompt instead of a different provider. Recommendations never modify configuration.
 
 Archives use `memory/OWNER/REPO/YYYY/MM/NUMBER/` in both local and Git storage. Dates use UTC, bucketed by PR creation or first observation when unavailable. The folder stays stable across reopenings and configuration changes. Each README links to context.json (identity, intent, Linear links and timestamps) and three JSONL streams for events, reviews and model usage. Records share a timeline index. Array extensions store only new elements. Use `pr-flow show OWNER/REPO#N` for reconstructed archived state after closure.
 
-Optionally run `pr-flow config set company stockline --repo stocklineapp/website` before migrating. A custom company groups new folders under `memory/COMPANY/OWNER/REPO/`. Use `pr-flow insights --company stockline --since 30d` to group closed PR statistics by current mapping. The default company is the GitHub owner.
+Optionally run `pr-flow config set company stockline --repo stocklineapp/website` before migrating. A custom company groups new folders under `memory/COMPANY/OWNER/REPO/`. Use `pr-flow insights --company stockline --since 30d` to group PR statistics by current mapping. The default company is the GitHub owner.
 
 Legacy files remain readable. Stop older watchers on all machines and wait for shutdown. Run `pr-flow migrate-history` once per machine, then `pr-flow start`. Migration verifies reconstructed timelines before removing legacy files. In Git mode this also synchronizes pending exports and commits and pushes the migration to the configured private clone. Keep the clone clean. Git retains prior versions.
 
@@ -226,6 +234,8 @@ For Git archival configure history.storage as git and history.directory as the a
 ## Technical diagnostics and recovery
 
 Reviews request native structured output from Codex and Claude. Plain JSON or a single fenced JSON block is also accepted. Ambiguous model output retries only the affected reviewer once. A second invalid response blocks the round. Transport failures and correction requests do not trigger this retry.
+
+Repeated technical failures in local and Git history share one daily record per machine, PR, operation, error fingerprint and recovery outcome. The record includes first and last occurrence times and a count. Direct delivery to a separate diagnostics repository and model output reports remain individual.
 
 With history enabled, PR Flow saves technical incidents under diagnostics/ in the local state directory. Git history batches reports with the regular private archive sync. Set history.diagnostics_repo to an explicit private owner/repo for direct delivery instead. Failed direct delivery leaves the local report. Disabled history skips collection. Report files contain operation, time, failure category, attempt count, recovery outcome and hashes when available. They omit raw command arguments, stderr, PR text and model output. Reviewer incidents also include role, provider, model and parsing stage.
 

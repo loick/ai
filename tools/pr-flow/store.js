@@ -43,7 +43,9 @@ export function files(dir) {
 export function save(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const temp = file + '.' + randomUUID()
-  fs.writeFileSync(temp, typeof data === 'string' ? data : JSON.stringify(data, null, 2), { flag: 'wx' })
+  fs.writeFileSync(temp, typeof data === 'string' ? data : JSON.stringify(data, null, 2), {
+    flag: 'wx',
+  })
   fs.renameSync(temp, file)
 }
 export function alive(pid) {
@@ -147,6 +149,18 @@ export async function current(cwd = process.cwd()) {
   )
   return { root, repo: repoName(check(m, 'Expected a github.com origin')[1]) }
 }
+export function tokenCount(metric) {
+  const u = metric.usage
+  if (!Number.isFinite(u?.input_tokens) || !Number.isFinite(u?.output_tokens)) return null
+  return (
+    u.input_tokens +
+    u.output_tokens +
+    (metric.provider === 'claude'
+      ? (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0)
+      : 0)
+  )
+}
+
 export const defaults = {
   company: null,
   lifecycle: { mode: 'draft' },
@@ -186,7 +200,7 @@ export const defaults = {
     mistral: { enabled: false, billing: 'api' },
   },
   history: { enabled: true, storage: 'local' },
-  evaluation: { enabled: false, sample_rate: 0.05, max_runs: 5 },
+  evaluation: { enabled: false, sonnet_vs_opus: false, sample_rate: 0.05, max_runs: 5 },
   linear: { enabled: false, mcp: false, strategy: 'create_subissues' },
   notifications: { progress: true },
   out_of_scope: { corrective_pr: 'suggest' },
@@ -248,14 +262,23 @@ export function config(repo) {
     'Invalid Linear strategy',
   )
   check(!(c.linear.mcp && c.linear.enabled), 'Use either Linear MCP or Linear API')
-  check(['before-publication', 'after-publication'].includes(c.review.timing), 'Invalid review.timing')
+  check(
+    ['before-publication', 'after-publication'].includes(c.review.timing),
+    'Invalid review.timing',
+  )
   check(
     Number.isSafeInteger(c.review.ci_start_grace_seconds) && c.review.ci_start_grace_seconds >= 0,
     'Invalid CI grace period',
   )
   check(['draft', 'ready', 'auto-merge'].includes(c.lifecycle.mode), 'Invalid lifecycle.mode')
-  check(['balanced', 'economy', 'thorough', 'manual'].includes(c.routing.strategy), 'Invalid strategy')
-  check(['suggest', 'automatic'].includes(c.out_of_scope.corrective_pr), 'Invalid corrective PR policy')
+  check(
+    ['balanced', 'economy', 'thorough', 'manual'].includes(c.routing.strategy),
+    'Invalid strategy',
+  )
+  check(
+    ['suggest', 'automatic'].includes(c.out_of_scope.corrective_pr),
+    'Invalid corrective PR policy',
+  )
   check(['local', 'git', 'disabled'].includes(c.history.storage), 'Invalid history storage')
   const thresholds = c.review.minimum_severity_by_round
   check(
@@ -276,6 +299,7 @@ export function config(repo) {
     c.linear.enabled,
     c.linear.mcp,
     c.evaluation.enabled,
+    c.evaluation.sonnet_vs_opus,
     c.routing.allow_paid_fallback,
     c.history.enabled,
     c.watcher.auto_start,

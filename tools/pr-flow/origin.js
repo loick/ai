@@ -48,11 +48,12 @@ export function budgetReached(p, c) {
   const { max_corrections: rounds, max_minutes: minutes } = c.review
   const used = (p.originRounds || 0) - (p.budget?.baseline || 0)
   const elapsed = Date.now() - (p.budget?.started ?? Date.now())
-  const reason = rounds && used >= rounds
-    ? rounds + ' corrections completed'
-    : minutes && elapsed >= minutes * 60000
-      ? minutes + ' minutes elapsed'
-      : null
+  const reason =
+    rounds && used >= rounds
+      ? rounds + ' corrections completed'
+      : minutes && elapsed >= minutes * 60000
+        ? minutes + ' minutes elapsed'
+        : null
   if (!reason) return false
   delete p.task
   p.budgetReached = true
@@ -148,7 +149,10 @@ async function waitForSession(list, running, session, seconds) {
           ),
       )
     )
-      return { watcher: running(), prs: mine.map(({ key, status, block }) => ({ key, status, block })) }
+      return {
+        watcher: running(),
+        prs: mine.map(({ key, status, block }) => ({ key, status, block })),
+      }
     await sleep(followActive ? 1000 : Math.min(1000, until - Date.now()))
   }
 }
@@ -174,7 +178,10 @@ export function nextTask(list, jobFile, persist, session) {
               !task.events.some((e) => manualFeedback(p.snapshot, e)),
               'Human feedback entered this task. Preserve changes, release and refresh.',
             )
-            check(task.revision === fingerprint(p.snapshot), 'Revision changed. Release and refresh')
+            check(
+              task.revision === fingerprint(p.snapshot),
+              'Revision changed. Release and refresh',
+            )
             if (task.integration && !task.claimed) await fetchRefs(p, p.snapshot)
             const evidence = task.failed
               ? await ciEvidence(p, p.snapshot).catch((error) => {
@@ -280,7 +287,9 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
     if (opt?.rejection !== undefined)
       check(
         decision === 'reject' &&
-          ['false-positive', 'duplicate', 'out-of-scope', 'preference', 'other'].includes(opt.rejection),
+          ['false-positive', 'duplicate', 'out-of-scope', 'preference', 'other'].includes(
+            opt.rejection,
+          ),
         'Invalid rejection category',
       )
     if (opt?.miss !== undefined)
@@ -361,7 +370,10 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
       return { event, ...answer }
     })
     if (fix) {
-      check(/^[0-9a-f]{40}$/.test(result) && result !== s.head, 'Provide the full new local commit SHA')
+      check(
+        /^[0-9a-f]{40}$/.test(result) && result !== s.head,
+        'Provide the full new local commit SHA',
+      )
       await git(p.root, 'merge-base', '--is-ancestor', s.head, result)
       if (t.integration) {
         await git(p.root, 'merge-base', '--is-ancestor', s.base, result).catch(() => {
@@ -386,6 +398,31 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
         throw error
       }
       delete p.pendingPush
+      delete p.validationFix
+      const applied = messages.filter((m) => m.decision === 'apply')
+      if (
+        !t.failed &&
+        !t.integration &&
+        !t.requests.length &&
+        !p.findings?.length &&
+        s.ci === 'SUCCESS' &&
+        !s.ciRunning &&
+        applied.length &&
+        applied.every(
+          ({ event }) => event.source === 'bot' && event.thread && event.path && !event.flowFinding,
+        )
+      ) {
+        p.validationFix = {
+          previous: s.head,
+          head: result,
+          base: s.base,
+          issues: applied.map(({ event }) => ({
+            file: event.path,
+            line: event.line,
+            issue: String(event.body || '').slice(0, 1000),
+          })),
+        }
+      }
       progress(p, c, 'Pushed ' + result.slice(0, 8) + ' · verification pending')
     }
     const reports = messages.filter((m) => !needsReply(m.event))

@@ -2,7 +2,19 @@ import { incident } from './diagnostics.js'
 import { gh } from './recovery.js'
 import fs from 'node:fs'
 import path from 'node:path'
-import { state, configDir, files, config, save, read, locked, hash, check, git } from './store.js'
+import {
+  tokenCount,
+  state,
+  configDir,
+  files,
+  config,
+  save,
+  read,
+  locked,
+  hash,
+  check,
+  git,
+} from './store.js'
 import { readMemory, writeMemory, migrateMemory } from './memory.js'
 
 export function recall(key) {
@@ -38,6 +50,7 @@ export function remember(p, closed) {
     activity: p.activity,
     findings: p.findings,
     requests: p.requests,
+    reviewRuns: p.reviewRuns,
     metrics: p.metrics,
     comparisons: p.comparisons,
     outcomes: p.outcomes,
@@ -126,6 +139,7 @@ export function archive(p, c, closed) {
     number: p.number,
     closed,
     time: Date.now(),
+    reviewRuns: p.reviewRuns,
     metrics: outcomeMetrics(p),
     externalMisses: externalMisses(p.decisions),
     comparisons: p.comparisons,
@@ -182,7 +196,8 @@ export async function sync(includeConfig, migrate = false) {
   }
   const migrated = migrate ? migrateMemory(dir) : 0
   for (const [, entry] of memories) writeMemory(dir, entry)
-  for (const file of diagnostics) save(dir + '/diagnostics/' + path.basename(file), read(file))
+  const reports = diagnostics.map((file) => [file, read(file)])
+  for (const [file, report] of reports) save(dir + '/diagnostics/' + path.basename(file), report)
   for (const file of entries) save(dir + '/history/' + path.basename(file), read(file))
   if (includeConfig) {
     for (const f of fs.readdirSync(configDir, { recursive: true })) {
@@ -210,7 +225,9 @@ export async function sync(includeConfig, migrate = false) {
     await git(dir, 'commit', '-m', 'Update PR review history')
   }
   await git(dir, 'push', 'origin', 'HEAD')
-  for (const f of [...entries, ...diagnostics]) fs.unlinkSync(f)
+  for (const f of entries) fs.unlinkSync(f)
+  for (const [file, report] of reports)
+    if (JSON.stringify(read(file)) === JSON.stringify(report)) fs.unlinkSync(file)
   for (const [file, entry] of memories) {
     if (JSON.stringify(read(file)) === JSON.stringify(entry)) fs.unlinkSync(file)
   }
@@ -229,22 +246,62 @@ export function insights({ repo, org, company, since } = {}) {
     if (!companies.has(repo)) companies.set(repo, config(repo).company || repo.split('/')[0])
     return companies.get(repo)
   }
-  const rows = [
-    ...new Map(sources.flatMap(files).map((f) => [path.basename(f), read(f)])).values(),
-  ].filter(
+  const sinceTime = Date.now() - days * 86400000
+  const byPR = new Map()
+  for (const file of sources.flatMap(files)) {
+    const row = read(file)
+    const key = row.repo + '#' + row.number
+    if (!byPR.has(key) || byPR.get(key).time <= row.time) byPR.set(key, row)
+  }
+  // Select the latest memory across machines, including pre-migration flat files.
+  // Read only metadata until an active PR matches the requested period.
+  const active = new Map()
+  for (const source of sources) {
+    const root = path.dirname(source)
+    const dir = path.join(root, 'memory')
+    if (!fs.existsSync(dir)) continue
+    for (const f of fs.readdirSync(dir, { recursive: true })) {
+      if (path.basename(f) !== 'context.json' && !/^[a-f0-9]{64}\.json$/.test(f)) continue
+      const meta = read(path.join(dir, f))
+      const time = meta.updated ?? Date.parse(meta.updatedAt)
+      if (!meta.key || !Number.isFinite(time) || time < sinceTime) continue
+      if (time > (active.get(meta.key)?.time ?? 0)) active.set(meta.key, { root, time })
+    }
+  }
+  for (const [key, { root, time }] of active) {
+    if (byPR.get(key)?.time >= time) continue
+    const p = readMemory(root, key)
+    if (!p?.metrics || ['MERGED', 'CLOSED'].includes(p.status)) continue
+    byPR.set(key, {
+      ...p,
+      time,
+      open: p.status !== 'unwatched',
+      metrics: outcomeMetrics(p),
+      externalMisses: externalMisses(p.decisions),
+      comparisons: p.comparisons || [],
+    })
+  }
+  const rows = [...byPR.values()].filter(
     (x) =>
       (!repo || x.repo === repo) &&
       (!company || companyOf(x.repo) === company) &&
       (!org || x.repo.startsWith(org + '/')) &&
-      Date.now() - x.time <= days * 86400000,
+      x.time >= sinceTime,
   )
   const reviewers = {},
     recommendations = [],
     misses = {},
     missesBySource = {},
     comparisons = []
+  const reviewReasons = {},
+    deferrals = {}
   for (const row of rows) {
-    comparisons.push(...row.comparisons)
+    for (const run of row.reviewRuns || []) {
+      if (run.at < sinceTime) continue
+      reviewReasons[run.reason] = (reviewReasons[run.reason] || 0) + 1
+      if (run.deferred) deferrals[run.deferred] = (deferrals[run.deferred] || 0) + 1
+    }
+    comparisons.push(...(row.comparisons || []).filter((pair) => !(pair.recordedAt < sinceTime)))
     for (const { source, topic } of row.externalMisses || []) {
       const key = 'miss:' + topic
       misses[key] = (misses[key] || 0) + 1
@@ -252,6 +309,7 @@ export function insights({ repo, org, company, since } = {}) {
       missesBySource[label] = (missesBySource[label] || 0) + 1
     }
     for (const m of row.metrics) {
+      if (m.recordedAt < sinceTime) continue
       const id = [m.name, m.provider, m.reportedModel || m.model || 'default', m.version].join('/')
       const t = (reviewers[id] ??= {
         runs: 0,
@@ -262,12 +320,19 @@ export function insights({ repo, org, company, since } = {}) {
         reportedUsd: 0,
         unknownCost: 0,
         tokens: 0,
+        cachedInputTokens: 0,
         unknownModelRuns: 0,
         incompleteUsageRuns: 0,
         ms: 0,
       })
       if (m.quality) {
-        const q = (t.quality ??= { published: 0, accepted: 0, rejected: 0, answered: 0, reproduced: 0 })
+        const q = (t.quality ??= {
+          published: 0,
+          accepted: 0,
+          rejected: 0,
+          answered: 0,
+          reproduced: 0,
+        })
         q.runs = (q.runs || 0) + 1
         if (m.quality.exclusivePublished !== undefined) {
           q.exclusiveRuns = (q.exclusiveRuns || 0) + 1
@@ -297,9 +362,11 @@ export function insights({ repo, org, company, since } = {}) {
         !Number.isFinite(m.usage?.output_tokens)
       )
         t.incompleteUsageRuns++
-      t.tokens += (m.usage?.input_tokens || 0) + (m.usage?.output_tokens || 0)
-      if (m.provider === 'claude')
-        t.tokens += (m.usage?.cache_creation_input_tokens || 0) + (m.usage?.cache_read_input_tokens || 0)
+      t.cachedInputTokens +=
+        (m.provider === 'claude'
+          ? m.usage?.cache_read_input_tokens
+          : m.usage?.cached_input_tokens) || 0
+      t.tokens += tokenCount(m) ?? 0
     }
     for (const [name, count] of Object.entries(row.outcomes || {})) {
       if (name.startsWith('miss:')) misses[name] = (misses[name] || 0) + count
@@ -354,5 +421,26 @@ export function insights({ repo, org, company, since } = {}) {
         count,
         suggestion: 'Add a focused reviewer or regression criterion for repeated external misses.',
       })
-  return { prs: rows.length, reviewers, comparisons, misses, missesBySource, recommendations }
+  const totals = {}
+  for (const field of [
+    'tokens',
+    'cachedInputTokens',
+    'reportedUsd',
+    'unknownCost',
+    'runs',
+    'incompleteUsageRuns',
+  ])
+    totals[field] = Object.values(reviewers).reduce((n, r) => n + r[field], 0)
+  return {
+    prs: rows.length,
+    totals,
+    openPRs: rows.filter((r) => r.open).length,
+    reviewReasons,
+    deferrals,
+    reviewers,
+    comparisons,
+    misses,
+    missesBySource,
+    recommendations,
+  }
 }

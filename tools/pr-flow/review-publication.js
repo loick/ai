@@ -66,7 +66,10 @@ export function verified(findings, output, lines, removed = new Map()) {
   const accepted = []
   for (const f of findings) {
     const d = decisions.find((x) => x.id === f.id)
-    check(d && ['publish', 'duplicate', 'unsupported'].includes(d.verdict), 'Invalid triage decision')
+    check(
+      d && ['publish', 'duplicate', 'unsupported'].includes(d.verdict),
+      'Invalid triage decision',
+    )
     check(typeof d.evidence === 'string' && d.evidence.trim(), 'Missing verification evidence')
     if (d.verdict !== 'publish') continue
     check(
@@ -98,12 +101,17 @@ export function payload(
   revision,
   incremental,
   levels = Object.keys(colors),
+  validation = false,
 ) {
   const counts = Object.entries(colors)
     .filter(([level]) => levels.includes(level))
     .map(
       ([level, icon]) =>
-        icon + ' ' + level.toUpperCase() + ' ' + findings.filter((f) => f.severity === level).length,
+        icon +
+        ' ' +
+        level.toUpperCase() +
+        ' ' +
+        findings.filter((f) => f.severity === level).length,
     )
   const comments = findings.map((f) => ({
     path: f.file,
@@ -124,7 +132,11 @@ export function payload(
   }))
   const body = [
     marker + '**Round ' + round + '** · `' + s.head.slice(0, 8) + '`',
-    (incremental ? 'Incremental' : 'Full') + ' automated review · ' + reviewers.map(clean).join(', '),
+    (validation
+      ? 'Targeted fix validation'
+      : (incremental ? 'Incremental' : 'Full') + ' automated review') +
+      ' · ' +
+      reviewers.map(clean).join(', '),
     counts.join('  ·  '),
     findings.length
       ? findings.length +
@@ -211,16 +223,26 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
         schemaPath,
         validate: (out) => verified(candidates, out, lines, removed),
       }
-      const result = await infer(
-        { ...p, c },
-        job,
-        prompt,
-        c.routing.strategy === 'manual' ? undefined : report.metrics[0]?.provider,
-        1,
-        true,
-      )
-      p.metrics.push(result.metric)
-      findings.push(...verified(candidates, result.output, lines, removed))
+      const key = hash(prompt)
+      const cache = p.reviewCache?.triage
+      let output = cache?.[key]
+      if (!output) {
+        const result = await infer(
+          { ...p, c },
+          job,
+          prompt,
+          c.routing.strategy === 'manual' ? undefined : report.metrics[0]?.provider,
+          1,
+          true,
+        )
+        p.metrics.push(result.metric)
+        output = result.output
+        if (cache) {
+          cache[key] = output
+          saveNow()
+        }
+      }
+      findings.push(...verified(candidates, output, lines, removed))
     }
   }
   const { round, levels } = reviewPolicy(p, s, c)
@@ -232,6 +254,7 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
     revision,
     incremental,
     levels,
+    report.plan[0]?.reason === 'validation',
   )
   const exclusive = new Set(findings.filter((f) => f.reviewers.length === 1).map((f) => f.id))
   for (const metric of report.metrics) {
@@ -241,19 +264,21 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
       .map((f) => f.id)
     metric.exclusiveIds = metric.publishedIds.filter((id) => exclusive.has(id))
   }
+  const paths = [...new Set(candidates.map((f) => f.file))]
   p.reviewDraft = {
+    paths,
     revision,
     ids: findings.map((f) => f.id),
     body,
     round,
-    context: publicationContext(s, c),
+    context: publicationContext(s, c, paths),
   }
   saveNow()
   return sendDraft(p, c, saveNow)
 }
 
 // CI progress alone does not invalidate a verified review.
-function publicationContext(s, c) {
+function publicationContext(s, c, paths) {
   return hash(
     JSON.stringify([
       s.nodeId,
@@ -263,8 +288,7 @@ function publicationContext(s, c) {
       s.baseBranch,
       s.title,
       s.description,
-      s.reviewContext,
-      s.events,
+      s.reviewContext.filter((t) => paths.includes(t.file)),
       s.flowReviews,
       s.flowFindings,
       reviewPolicy({}, s, c),
@@ -296,8 +320,21 @@ export async function sendDraft(p, c, saveNow) {
     latest.mergeQueue ||
     latest.head !== body.commit_id ||
     revisionId(latest) !== revision ||
-    publicationContext(latest, c) !== context
+    !p.reviewDraft.paths ||
+    publicationContext(latest, c, p.reviewDraft.paths) !== context
   ) {
+    const trace = p.reviewRuns?.at(-1)
+    if (trace) {
+      trace.deferred =
+        latest.head !== body.commit_id
+          ? 'head'
+          : revisionId(latest) !== revision
+            ? 'base'
+            : latest.conflict || latest.behind || latest.armed || latest.mergeQueue
+              ? 'merge-state'
+              : 'publication-context'
+      progress(p, c, 'Review deferred · ' + trace.deferred)
+    }
     delete p.reviewDraft
     return null
   }

@@ -24,6 +24,41 @@ const p = {
   session: 'sensitive',
 }
 
+test('insights includes ongoing review costs once and replaces live memory on closure', async () => {
+  const { insights } = await import('../history.js')
+  const active = {
+    ...p,
+    key: 'org/project#999',
+    number: 999,
+    status: 'reviewing',
+    reviewRuns: [
+      { at: Date.now(), reason: 'initial', deferred: 'publication-context' },
+      { at: Date.now(), reason: 'reuse' },
+    ],
+    comparisons: [],
+    metrics: [
+      {
+        name: 'engineering',
+        provider: 'codex',
+        version: 'v1',
+        ms: 1,
+        usage: { input_tokens: 80, cached_input_tokens: 40, output_tokens: 20 },
+      },
+    ],
+  }
+  remember(active)
+  const live = insights({ repo: active.repo })
+  assert.equal(live.openPRs, 1)
+  assert.equal(live.reviewReasons.reuse, 1)
+  assert.equal(live.deferrals['publication-context'], 1)
+  assert.equal(live.totals.tokens, 100)
+  assert.equal(live.totals.cachedInputTokens, 40)
+  archive(active, config(), 'MERGED')
+  const closed = insights({ repo: active.repo })
+  assert.equal(closed.openPRs, 0)
+  assert.equal(closed.totals.tokens, 100)
+})
+
 test('observed discussions survive closure and unchanged polls are ignored', () => {
   remember(p)
   remember({ ...p, last: 123 })
@@ -122,7 +157,10 @@ test('legacy migration preserves events, groups by company and stores only new m
   assert.equal(fs.existsSync(file), false)
   assert.equal(fs.readFileSync(dir + 'metrics.jsonl', 'utf8').match(/first/g).length, 1)
   assert.match(fs.readFileSync(dir + 'README.md', 'utf8'), /2026-02-01T00:00:00.000Z/)
-  assert.throws(() => writeMemory(root, { ...entry, timeline: entry.timeline.slice(1) }), /Divergent/)
+  assert.throws(
+    () => writeMemory(root, { ...entry, timeline: entry.timeline.slice(1) }),
+    /Divergent/,
+  )
   fs.appendFileSync(dir + 'events.jsonl', 'incomplete')
   assert.deepEqual(readMemory(root, entry.key), entry)
   save(file, entry)

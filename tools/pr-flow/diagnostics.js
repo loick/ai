@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { check, state, save, run, repoName, config, hash } from './store.js'
+import { check, state, save, read, locked, run, repoName, config, hash } from './store.js'
 
 export class OutputError extends Error {
   constructor(role, target, stage, position) {
@@ -123,6 +123,40 @@ export async function incident(
 
 async function record(history, name, entry) {
   try {
+    if (entry.type === 'technical' && entry.fingerprint && !history.diagnostics_repo) {
+      // Separate local writers, PRs and recovery outcomes. Reuse the same Git path across flushes.
+      const id = hash(
+        JSON.stringify([
+          entry.time.slice(0, 10),
+          entry.pr,
+          entry.operation,
+          entry.kind,
+          entry.fingerprint,
+          entry.recovered,
+          entry.node,
+        ]),
+      )
+      await locked(
+        'diagnostic:' + id,
+        () => {
+          const index = state + '/diagnostic-index/' + id
+          const target = read(index)?.name || name
+          const file = state + '/diagnostics/' + target
+          const previous = read(file)
+          const summary = {
+            ...entry,
+            firstSeen: previous?.firstSeen || entry.time,
+            occurrences: (previous?.occurrences || 0) + 1,
+          }
+          save(index, { name: target })
+          save(file, summary)
+          if (history.storage === 'git' && history.directory)
+            save(state + '/pending-diagnostics/' + target, summary)
+        },
+        5000,
+      )
+      return
+    }
     save(state + '/diagnostics/' + name, entry)
     if (history.storage === 'git' && history.diagnostics_repo) {
       await publishDiagnostic(history.diagnostics_repo, name, entry)
