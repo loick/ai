@@ -276,21 +276,26 @@ export async function fresh(p, s) {
 export function needsReply(event) {
   return event.source !== 'bot' || Boolean(event.thread)
 }
+const responseToken = (event, body) =>
+  '<!-- pr-flow-response:' + hash(JSON.stringify([event.id, body])).slice(0, 24) + ' -->'
+
+export function replyPublished(p, event, body) {
+  const token = responseToken(event, body)
+  return snapshot(p, async (pr, login) => {
+    const owner = event.thread ? await findThread(p, login, pr, event.thread) : pr
+    if (!owner) return false
+    const matches = (c) => c.author?.login === login && c.body?.endsWith(token)
+    if (owner.comments.nodes.some(matches)) return true
+    await completeDiscussion(p, login, pr, owner, 'comments')
+    return owner.comments.nodes.some(matches)
+  })
+}
+
 export async function reply(p, event, body) {
   check(!manualFeedback(p.snapshot, event), 'Human review requires manual handling')
   check(needsReply(event), 'Standalone bot reports are internal only')
-  const token =
-    '<!-- pr-flow-response:' + hash(JSON.stringify([event.id, body])).slice(0, 24) + ' -->'
-  const message = marker + body + '\n\n' + token
-  const confirm = () =>
-    snapshot(p, async (pr, login) => {
-      const owner = event.thread ? await findThread(p, login, pr, event.thread) : pr
-      if (!owner) return false
-      const matches = (c) => c.author?.login === login && c.body?.endsWith(token)
-      if (owner.comments.nodes.some(matches)) return true
-      await completeDiscussion(p, login, pr, owner, 'comments')
-      return owner.comments.nodes.some(matches)
-    })
+  const message = marker + body + '\n\n' + responseToken(event, body)
+  const confirm = () => replyPublished(p, event, body)
   if (!event.thread) {
     await verifiedWrite(
       p,

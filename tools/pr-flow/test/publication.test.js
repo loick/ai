@@ -94,11 +94,22 @@ if(before){
  const thread=pr.reviewThreads.nodes.find(t=>process.argv.includes('id='+t.id))
  thread.comments.nodes.push({author,id:'reply',body:process.argv.find(a=>a.startsWith('body=')).slice(5)})
  thread.comments.totalCount++
+ if(pr.loseReplyResponse){
+   delete pr.loseReplyResponse
+   pr.hideReplyOnce=true
+   fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
+   console.error('Connection reset by peer');process.exit(1)
+ }
  fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
  log({data:{}})
 }else if(process.argv.some(arg=>arg.includes('resolveReviewThread'))){
  const thread=pr.reviewThreads.nodes.find(t=>process.argv.includes('id='+t.id))
  if(thread.isResolved) throw Error("Thread already resolved")
+ if(pr.loseResolveRequest){
+   delete pr.loseResolveRequest
+   fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
+   console.error('Connection reset by peer');process.exit(1)
+ }
  thread.isResolved=true
  fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
  if(pr.loseResolveResponse){console.error('Connection reset by peer');process.exit(1)}
@@ -120,6 +131,14 @@ if(before){
  log({id:42})
 }else{
  if(pr.readOffline){console.error('Connection reset by peer');process.exit(1)}
+ if(pr.hideReplyOnce){
+   delete pr.hideReplyOnce
+   fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
+   for(const thread of pr.reviewThreads.nodes){
+     thread.comments.nodes=thread.comments.nodes.filter(c=>c.id!=='reply')
+     thread.comments.totalCount=thread.comments.nodes.length
+   }
+ }
  log({data:{viewer:author,repository:{pullRequest:pr}}})
 }
 `,
@@ -771,7 +790,7 @@ test('the watcher retries exhausted reads on later polls and clears only a prove
   try {
     await tickOne(p.key)
     const waiting = read(file)
-    assert.equal(waiting.readRetry, true)
+    assert.equal(waiting.pollRetry, true)
     assert.equal(waiting.block, null)
     assert.equal(waiting.status, 'queued')
 
@@ -782,7 +801,7 @@ test('the watcher retries exhausted reads on later polls and clears only a prove
     save(file, { ...waiting, last: 0 })
     await tickOne(p.key)
     const recovered = read(file)
-    assert.equal(recovered.readRetry, undefined)
+    assert.equal(recovered.pollRetry, undefined)
     assert.equal(recovered.status, 'ready-for-you')
 
     const reason = 'Review publication uncertain. Check GitHub before reconcile --approve.'
@@ -806,6 +825,71 @@ test('the watcher retries exhausted reads on later polls and clears only a prove
     assert.equal(read(file).block, null)
     assert.equal(read(file).publishing, undefined)
     assert.equal(read(file).status, 'ready-for-you')
+  } finally {
+    fs.unlinkSync(file)
+  }
+})
+
+test('polling recovers a confirmed reply and retries a dropped resolution without reposting', async () => {
+  const p = {
+    root: home,
+    repo: 'acme/demo',
+    key: 'acme/demo#42',
+    number: 42,
+    branch: 'topic',
+    status: 'verifying',
+    seen: [],
+    requests: [],
+  }
+  const bot = { login: 'automation', __typename: 'Bot' }
+  const pr = {
+    state: 'OPEN',
+    author: { login: 'me' },
+    headRefOid: 'new',
+    baseRefOid: 'base',
+    headRefName: 'topic',
+    baseRefName: 'main',
+    reviews: group([]),
+    comments: group([]),
+    reviewThreads: group([{
+      id: 'thread',
+      isResolved: false,
+      comments: group([{ id: 'root', author: bot, updatedAt: 'now', body: 'Check this' }]),
+    }]),
+    commits: { nodes: [] },
+    loseReplyResponse: true,
+    loseResolveRequest: true,
+  }
+  const remote = home + '/pr.json'
+  const file = jobFile(p.key)
+  save(remote, pr)
+  const s = await snapshot(p)
+  p.pending = {
+    head: s.head,
+    base: s.base,
+    branch: s.branch,
+    baseBranch: s.baseBranch,
+    requests: [],
+    messages: [{ event: s.events[0], body: 'Addressed' }],
+  }
+  persist(p)
+  try {
+    await tickOne(p.key, true)
+    assert.equal(read(file).replyInProgress, s.events[0].id)
+    assert.match(read(file).block, /Connection reset/)
+
+    await tickOne(p.key, true)
+    assert.equal(read(file).replyInProgress, undefined)
+    assert.equal(read(file).pollRetry, true)
+    assert.equal(read(file).block, null)
+    assert.equal(read(remote).reviewThreads.nodes[0].isResolved, false)
+
+    await tickOne(p.key, true)
+    assert.equal(read(file).pollRetry, undefined)
+    assert.equal(read(file).pending, undefined)
+    const [thread] = read(remote).reviewThreads.nodes
+    assert.equal(thread.isResolved, true)
+    assert.equal(thread.comments.nodes.length, 2)
   } finally {
     fs.unlinkSync(file)
   }

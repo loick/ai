@@ -1,4 +1,5 @@
 import { incident } from './diagnostics.js'
+import { retryAfterTransport } from './recovery.js'
 import { progress, summarize } from './progress.js'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -126,7 +127,13 @@ export async function finishResponses(p, s, checkpoint, c, threadsOnly = false) 
   for (const thread of threads) {
     const open = current.events.filter((e) => e.thread === thread)
     if (open.length && open.every((e) => !manualFeedback(current, e) && p.seen.includes(e.id))) {
-      await resolve(p, thread)
+      try {
+        await resolve(p, thread)
+      } catch (error) {
+        // The next poll rechecks the revision and open feedback before resolving.
+        retryAfterTransport(error)
+        throw error
+      }
       if (c)
         progress(
           p,

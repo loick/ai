@@ -5,8 +5,8 @@ import { state, save, hash, run, read, alive } from './store.js'
 import { incident } from './diagnostics.js'
 
 const context = new AsyncLocalStorage()
-const failedReads = new WeakSet()
-export const isRetryableReadFailure = (error) => failedReads.has(error)
+const retryOnPoll = new WeakSet()
+export const isRetryableOnPoll = (error) => retryOnPoll.has(error)
 export const withRecovery = (key, fn) => context.run(key, fn)
 export const recoveryFile = (key) => state + '/recovering/' + hash(key) + '.json'
 export function recovering(key) {
@@ -37,12 +37,18 @@ export function failureKind(error) {
   if (/unexpected end of JSON|unterminated string|unexpected EOF/i.test(text))
     return 'incomplete-response'
   if (
-    /HTTP (408|50[0234])\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|i\/o timeout|timed? out|connection reset|TLS handshake timeout|^gh failed \(null\)|\bEOF\b/i.test(
+    /HTTP (408|50[0234])\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|i\/o timeout|timed? out|connection reset|error connecting to api\.github\.com|could not resolve host|TLS handshake timeout|^gh failed \(null\)|\bEOF\b/i.test(
       text,
     )
   )
     return 'transport'
   return 'failure'
+}
+
+export function retryAfterTransport(error) {
+  const retryable = ['transport', 'incomplete-response'].includes(failureKind(error))
+  if (retryable) retryOnPoll.add(error)
+  return retryable
 }
 
 // Only explicitly classified, side-effect-free operations enter this loop.
@@ -58,7 +64,7 @@ export async function readWithRetry(operation, fn, delay = sleep) {
         kind = failureKind(error)
         const retryable = ['transport', 'incomplete-response'].includes(kind)
         if (attempt === 3 || !retryable) {
-          if (retryable) failedReads.add(error)
+          if (retryable) retryOnPoll.add(error)
           await incident(error, operation, false, attempt, context.getStore(), kind)
           throw error
         }

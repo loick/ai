@@ -44,6 +44,7 @@ test('two delayed retries recover, scoped to one PR, with a retained private rep
 test('exhaustion records one incident, permissions do not retry', async () => {
   for (const [text, expected] of [
     ['HTTP 503', 3],
+    ['gh failed (1): error connecting to api.github.com', 3],
     ['HTTP 403', 1],
   ]) {
     let n = 0

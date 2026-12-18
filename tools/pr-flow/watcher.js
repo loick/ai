@@ -1,5 +1,5 @@
 import { incident } from './diagnostics.js'
-import { failureKind, gh, isRetryableReadFailure, withRecovery } from './recovery.js'
+import { failureKind, gh, isRetryableOnPoll, withRecovery } from './recovery.js'
 import { sendDraft, publishReview, reviewPolicy, revisionId } from './review-publication.js'
 import { progress, originSession, summarize } from './progress.js'
 import fs from 'node:fs'
@@ -21,7 +21,7 @@ import {
 } from './store.js'
 import { localWork, published } from './work.js'
 import { review, reviewInputs, validationJob } from './review.js'
-import { snapshot, fetchRefs, advance, manualFeedback, humanReview } from './github.js'
+import { snapshot, fetchRefs, advance, manualFeedback, humanReview, replyPublished } from './github.js'
 import { budgetReached, enqueue, ordered, resetBudget } from './origin.js'
 import { stop, finishResponses } from './corrections.js'
 import { archive, remember, recall, flushHistory } from './history.js'
@@ -578,6 +578,26 @@ function reviewPublished(p, snapshot) {
   )
 }
 
+async function recoverPublication(p, s) {
+  if (p.paused || p.pendingPush || (!p.publishing && !p.replyInProgress)) return false
+  if (p.block && p.blockKind !== 'error') return false
+  const reason = p.block || ''
+  const transport = ['transport', 'incomplete-response'].includes(failureKind({ message: reason }))
+  if (p.replyInProgress) {
+    if (p.publishing || (reason && !transport && !reason.startsWith('Uncertain remote result.')))
+      return false
+    const staged = p.pending?.messages?.find(({ event }) => event.id === p.replyInProgress)
+    if (!staged || !(await replyPublished(p, staged.event, staged.body))) return false
+    if (!p.seen.includes(staged.event.id)) p.seen.push(staged.event.id)
+    delete p.replyInProgress
+    return true
+  }
+  return (
+    (!reason || transport || reason.startsWith('Review publication uncertain.')) &&
+    reviewPublished(p, s)
+  )
+}
+
 async function pollPR(key, manual) {
   const release = claim(key)
   if (!release) return key
@@ -591,7 +611,8 @@ async function pollPR(key, manual) {
     if (
       !manual &&
       Date.now() - p.last < c.watcher.interval * 1000 &&
-      (p.readRetry ||
+      (p.pollRetry ||
+        p.readRetry ||
         ((p.paused || p.block || !files(state + '/requests/' + hash(key)).length) &&
           !['refreshing', 'verifying', 'queued'].includes(p.status)))
     )
@@ -601,6 +622,7 @@ async function pollPR(key, manual) {
       const s = await snapshot(p)
       p.synced = Date.now()
       delete p.readRetry
+      delete p.pollRetry
       if (s.closed) {
         fs.rmSync(state + '/requests/' + hash(key), { recursive: true, force: true })
         progress(p, c, s.closed)
@@ -623,18 +645,10 @@ async function pollPR(key, manual) {
         return
       }
       reportComments(p, c, s)
-      if (
-        !p.paused &&
-        p.blockKind === 'error' &&
-        p.publishing &&
-        !p.pendingPush &&
-        !p.replyInProgress &&
-        (p.block?.startsWith('Review publication uncertain.') ||
-          ['transport', 'incomplete-response'].includes(failureKind({ message: p.block }))) &&
-        reviewPublished(p, s)
-      ) {
+      if (await recoverPublication(p, s)) {
         p.block = null
         delete p.blockKind
+        saveNow()
       }
       if (!p.paused && !p.block) {
         const incoming = files(state + '/requests/' + hash(key))
@@ -658,9 +672,10 @@ async function pollPR(key, manual) {
       if (e.code === 'ENOENT' && missingCheckout(p, c)) return
       await incident(e, 'watcher ' + (p.status || 'poll'), false, 1, key)
       p.error = e.message
-      if (isRetryableReadFailure(e)) p.readRetry = true
+      if (isRetryableOnPoll(e)) p.pollRetry = true
       else {
         delete p.readRetry
+        delete p.pollRetry
         stop(p, e.message, 'error')
       }
     }
