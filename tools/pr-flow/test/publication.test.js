@@ -9,8 +9,8 @@ process.env.PR_FLOW_HOME = home
 process.env.PATH = home + path.delimiter + process.env.PATH
 const { addedLines, verified, payload, reviewPolicy } = await import('../review-publication.js')
 const { snapshot, advance, resolve } = await import('../github.js')
-const { processSnapshot } = await import('../watcher.js')
-const { config, save, read, git } = await import('../store.js')
+const { jobFile, persist, processSnapshot, tickOne } = await import('../watcher.js')
+const { config, save, read, git, hash } = await import('../store.js')
 const group = (nodes) => ({ nodes, totalCount: nodes.length })
 const candidate = {
   id: 'a',
@@ -118,7 +118,10 @@ if(before){
  if(fs.existsSync(home+'/lost-response')){console.error('unexpected end of JSON input');process.exit(1)}
  if(fs.existsSync(home+'/disconnect')) process.exit(1)
  log({id:42})
-}else log({data:{viewer:author,repository:{pullRequest:pr}}})
+}else{
+ if(pr.readOffline){console.error('Connection reset by peer');process.exit(1)}
+ log({data:{viewer:author,repository:{pullRequest:pr}}})
+}
 `,
 )
 test('one review during CI, recover uncertain writes and return only open GitHub threads to the original agent', async () => {
@@ -731,6 +734,81 @@ test('a lost thread resolution response can be confirmed without paging unrelate
   await assert.rejects(snapshot(p), /Invalid pagination cursor/)
   await resolve(p, 'resolved')
   assert.equal(read(home + '/pr.json').reviewThreads.nodes[0].isResolved, true)
+})
+
+test('the watcher retries exhausted reads on later polls and clears only a proven review block', async () => {
+  const p = {
+    root: home,
+    repo: 'acme/demo',
+    key: 'acme/demo#42',
+    number: 42,
+    mode: 'draft',
+    status: 'queued',
+    seen: [],
+    requests: [],
+    findings: [],
+    block: null,
+  }
+  const revision = hash('new:base')
+  const id = 'a'.repeat(16)
+  const author = { login: 'me' }
+  const pr = {
+    state: 'OPEN',
+    author,
+    headRefOid: 'new',
+    baseRefOid: 'base',
+    headRefName: 'topic',
+    baseRefName: 'main',
+    comments: group([]),
+    reviews: group([{ author, state: 'COMMENTED', body: '🤖 PR Flow · <!-- pr-flow-review:' + revision + ' -->' }]),
+    reviewThreads: group([]),
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+    readOffline: true,
+  }
+  const file = jobFile(p.key)
+  save(home + '/pr.json', pr)
+  persist(p)
+  try {
+    await tickOne(p.key)
+    const waiting = read(file)
+    assert.equal(waiting.readRetry, true)
+    assert.equal(waiting.block, null)
+    assert.equal(waiting.status, 'queued')
+
+    delete pr.readOffline
+    save(home + '/pr.json', pr)
+    await tickOne(p.key)
+    assert.equal(read(file).synced, undefined)
+    save(file, { ...waiting, last: 0 })
+    await tickOne(p.key)
+    const recovered = read(file)
+    assert.equal(recovered.readRetry, undefined)
+    assert.equal(recovered.status, 'ready-for-you')
+
+    const reason = 'Review publication uncertain. Check GitHub before reconcile --approve.'
+    const blocked = {
+      ...recovered,
+      block: reason,
+      blockKind: 'error',
+      status: 'needs-attention',
+      publishing: { revision, ids: [id] },
+    }
+    save(file, { ...blocked, last: 0 })
+    await tickOne(p.key)
+    assert.equal(read(file).block, reason)
+    assert.deepEqual(read(file).publishing, blocked.publishing)
+
+    const body = '🤖 PR Flow · <!-- pr-flow-finding:' + id + ' -->'
+    pr.reviewThreads = group([{ id: 'thread', isResolved: true, comments: group([{ author, body }]) }])
+    save(home + '/pr.json', pr)
+    save(file, { ...blocked, last: 0 })
+    await tickOne(p.key)
+    assert.equal(read(file).block, null)
+    assert.equal(read(file).publishing, undefined)
+    assert.equal(read(file).status, 'ready-for-you')
+  } finally {
+    fs.unlinkSync(file)
+  }
 })
 
 test('human participation reserves the whole thread even after a bot reply was staged', async () => {

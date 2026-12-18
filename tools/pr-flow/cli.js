@@ -96,7 +96,8 @@ function rows() {
     error: read(state + '/watcher-error.json'),
     historyError: read(state + '/history-error.json'),
     prs: tracked.map((p) => ({
-      recovery: recovering(p.key),
+      recovery:
+        recovering(p.key) || (p.readRetry ? { operation: 'GitHub read', waiting: true } : null),
       humanReview: humanReview(p),
       initiative: p.initiative,
       position: p.position,

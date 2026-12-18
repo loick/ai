@@ -208,9 +208,11 @@ export function renderBoard(
         row(
           p.recovery.operation +
             ' · ' +
-            (p.recovery.attempt
-              ? 'Attempt ' + p.recovery.attempt + '/3'
-              : 'Checking GitHub before continuing'),
+            (p.recovery.waiting
+              ? 'Retry at next watcher poll'
+              : p.recovery.attempt
+                ? 'Attempt ' + p.recovery.attempt + '/3'
+                : 'Checking GitHub before continuing'),
           amber,
         )
       row(p.title, '1')

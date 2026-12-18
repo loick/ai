@@ -1,5 +1,5 @@
 import { incident } from './diagnostics.js'
-import { gh, withRecovery } from './recovery.js'
+import { failureKind, gh, isRetryableReadFailure, withRecovery } from './recovery.js'
 import { sendDraft, publishReview, reviewPolicy, revisionId } from './review-publication.js'
 import { progress, originSession, summarize } from './progress.js'
 import fs from 'node:fs'
@@ -251,8 +251,7 @@ export async function processSnapshot(p, s, c, saveNow) {
   check(!p.pendingPush && !p.replyInProgress, 'Uncertain remote result. Inspect before resuming.')
   if (p.publishing) {
     check(
-      s.flowReviews.includes(p.publishing.revision) &&
-        p.publishing.ids.every((id) => s.flowFindings.includes(id)),
+      reviewPublished(p, s),
       'Review publication uncertain. Check GitHub before reconcile --approve.',
     )
     delete p.reviewDraft
@@ -436,11 +435,7 @@ export async function processSnapshot(p, s, c, saveNow) {
       return
     }
     if (p.publishing) {
-      check(
-        latest.flowReviews.includes(p.publishing.revision) &&
-          p.publishing.ids.every((id) => latest.flowFindings.includes(id)),
-        'Review publication uncertain. Check GitHub before resuming.',
-      )
+      check(reviewPublished(p, latest), 'Review publication uncertain. Check GitHub before resuming.')
       delete p.reviewDraft
       delete p.publishing
     }
@@ -575,6 +570,14 @@ function handleMissingCheckout(p, c) {
 export function tickOne(key, manual = false) {
   return withRecovery(key, () => pollPR(key, manual))
 }
+
+function reviewPublished(p, snapshot) {
+  return (
+    snapshot.flowReviews.includes(p.publishing.revision) &&
+    p.publishing.ids.every((id) => snapshot.flowFindings.includes(id))
+  )
+}
+
 async function pollPR(key, manual) {
   const release = claim(key)
   if (!release) return key
@@ -587,15 +590,17 @@ async function pollPR(key, manual) {
     if (missingCheckout(p, c)) return
     if (
       !manual &&
-      (p.paused || p.block || !files(state + '/requests/' + hash(key)).length) &&
       Date.now() - p.last < c.watcher.interval * 1000 &&
-      !['refreshing', 'verifying', 'queued'].includes(p.status)
+      (p.readRetry ||
+        ((p.paused || p.block || !files(state + '/requests/' + hash(key)).length) &&
+          !['refreshing', 'verifying', 'queued'].includes(p.status)))
     )
       return
     const saveNow = () => persist(p)
     try {
       const s = await snapshot(p)
       p.synced = Date.now()
+      delete p.readRetry
       if (s.closed) {
         fs.rmSync(state + '/requests/' + hash(key), { recursive: true, force: true })
         progress(p, c, s.closed)
@@ -618,6 +623,19 @@ async function pollPR(key, manual) {
         return
       }
       reportComments(p, c, s)
+      if (
+        !p.paused &&
+        p.blockKind === 'error' &&
+        p.publishing &&
+        !p.pendingPush &&
+        !p.replyInProgress &&
+        (p.block?.startsWith('Review publication uncertain.') ||
+          ['transport', 'incomplete-response'].includes(failureKind({ message: p.block }))) &&
+        reviewPublished(p, s)
+      ) {
+        p.block = null
+        delete p.blockKind
+      }
       if (!p.paused && !p.block) {
         const incoming = files(state + '/requests/' + hash(key))
         for (const file of incoming) {
@@ -640,7 +658,11 @@ async function pollPR(key, manual) {
       if (e.code === 'ENOENT' && missingCheckout(p, c)) return
       await incident(e, 'watcher ' + (p.status || 'poll'), false, 1, key)
       p.error = e.message
-      stop(p, e.message, 'error')
+      if (isRetryableReadFailure(e)) p.readRetry = true
+      else {
+        delete p.readRetry
+        stop(p, e.message, 'error')
+      }
     }
     p.last = Date.now()
     if (!['needs-attention', 'ready-for-you', 'ci-delayed', 'merge-requested'].includes(p.status)) {

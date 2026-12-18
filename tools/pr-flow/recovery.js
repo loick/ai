@@ -5,6 +5,8 @@ import { state, save, hash, run, read, alive } from './store.js'
 import { incident } from './diagnostics.js'
 
 const context = new AsyncLocalStorage()
+const failedReads = new WeakSet()
+export const isRetryableReadFailure = (error) => failedReads.has(error)
 export const withRecovery = (key, fn) => context.run(key, fn)
 export const recoveryFile = (key) => state + '/recovering/' + hash(key) + '.json'
 export function recovering(key) {
@@ -54,7 +56,9 @@ export async function readWithRetry(operation, fn, delay = sleep) {
         value = await fn()
       } catch (error) {
         kind = failureKind(error)
-        if (attempt === 3 || !['transport', 'incomplete-response'].includes(kind)) {
+        const retryable = ['transport', 'incomplete-response'].includes(kind)
+        if (attempt === 3 || !retryable) {
+          if (retryable) failedReads.add(error)
           await incident(error, operation, false, attempt, context.getStore(), kind)
           throw error
         }
