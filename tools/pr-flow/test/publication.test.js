@@ -114,21 +114,39 @@ if(before){
  fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
  if(pr.loseResolveResponse){console.error('Connection reset by peer');process.exit(1)}
  log({data:{resolveReviewThread:{thread:{isResolved:true}}}})
+}else if(process.argv.includes('--slurp')){
+ const id=process.argv.find(arg=>arg.endsWith('/comments')).split('/').at(-2)
+ const review=pr.reviews.nodes.find(r=>String(r.fullDatabaseId)===id)
+ log([review.comments])
+}else if(process.argv.some(arg=>arg.endsWith('/events'))){
+ const id=process.argv.find(arg=>arg.endsWith('/events')).split('/').at(-2)
+ const review=pr.reviews.nodes.find(r=>String(r.fullDatabaseId)===id)
+ const submission=JSON.parse(input)
+ if(review?.state!=='PENDING'||submission.event!=='COMMENT'||submission.body!==review.body)process.exit(1)
+ if(fs.existsSync(home+'/before-submit')){console.error('Connection reset by peer');process.exit(1)}
+ review.state='COMMENTED'
+ fs.appendFileSync(home+'/sent',JSON.stringify({...review.payload,...submission})+'\\n')
+ for(const thread of pr.reviewThreads.nodes)
+   for(const comment of thread.comments.nodes)
+     if(comment.pullRequestReview?.id===id)comment.pullRequestReview.state='COMMENTED'
+ fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
+ if(fs.existsSync(home+'/lost-response')){console.error('unexpected end of JSON input');process.exit(1)}
+ log({id:Number(id),state:review.state})
 }else if(process.argv.includes('POST')){
  const r=JSON.parse(input)
  if(fs.existsSync(home+'/before-post')){console.error('unexpected end of JSON input');process.exit(1)}
- fs.appendFileSync(home+'/sent',input+'\\n')
- pr.reviews.nodes.push({body:r.body,author,state:'COMMENTED'})
+ if(r.event||pr.reviews.nodes.some(r=>r.state==='PENDING'))process.exit(1)
+ const id=42+pr.reviews.totalCount
+ pr.reviews.nodes.push({id:'review-'+id,fullDatabaseId:id,commit:{oid:r.commit_id},body:r.body,author,state:'PENDING',comments:r.comments||[],payload:r})
  pr.reviews.totalCount++
  for(const c of r.comments||[]){
-   const root={author,id:'inline',updatedAt:'now',body:c.body}
+   const root={author,id:'inline',updatedAt:'now',body:c.body,pullRequestReview:{id:String(id),state:'PENDING'}}
    pr.reviewThreads.nodes.push({id:'thread',path:c.path,line:c.line,isResolved:false,comments:{totalCount:1,nodes:[root]}})
    pr.reviewThreads.totalCount++
  }
  fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
- if(fs.existsSync(home+'/lost-response')){console.error('unexpected end of JSON input');process.exit(1)}
- if(fs.existsSync(home+'/disconnect')) process.exit(1)
- log({id:42})
+ if(fs.existsSync(home+'/disconnect')){console.error('Connection reset by peer');process.exit(1)}
+ log({id,state:'PENDING'})
 }else{
  if(pr.readOffline){console.error('Connection reset by peer');process.exit(1)}
  if(pr.hideReplyOnce){
@@ -192,9 +210,11 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   const tick = async () => processSnapshot(p, await snapshot(p), c, () => {})
   save(home + '/disconnect', '1')
   await assert.rejects(tick(), /gh failed/)
-  assert.ok(p.publishing)
+  assert.equal(p.reviewDraft.delivery.creates, 1)
+  assert.equal(read(home + '/pr.json').reviews.nodes[0].state, 'PENDING')
   assert.ok(p.metrics.some((m) => m.reportedModel === 'test-codex-actual'))
   assert.ok(p.metrics.some((m) => m.exclusiveIds?.length === 1))
+  await tick()
   await tick()
   assert.equal(p.status, 'waiting-for-ci')
   assert.equal(p.task, undefined)
@@ -256,18 +276,42 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   save(home + '/before-post', '1')
   save(home + '/pr.json', data)
   fresh.reviewed = null
-  const persist = () => save(home + '/checkpoint.json', fresh)
-  await assert.rejects(processSnapshot(fresh, await snapshot(fresh), c, persist), /unexpected end/)
+  const checkpoint = () => save(home + '/checkpoint.json', fresh)
+  await assert.rejects(processSnapshot(fresh, await snapshot(fresh), c, checkpoint), /unexpected end/)
   const restored = read(home + '/checkpoint.json')
-  assert.ok(restored.publishing)
+  assert.equal(restored.reviewDraft.delivery.creates, 1)
   assert.ok(restored.reviewDraft.body.comments.length)
   fs.unlinkSync(home + '/before-post')
-  await assert.rejects(
-    processSnapshot(restored, await snapshot(restored), c, () => {}),
-    /uncertain/,
-  )
-  // Simulate reconcile --approve after confirming no write.
-  delete restored.publishing
+  const job = jobFile(restored.key)
+  persist(restored)
+  save(home + '/before-submit', '1')
+  try {
+    await tickOne(restored.key, true)
+    const staged = read(job)
+    assert.equal(staged.pollRetry, true)
+    assert.equal(staged.reviewDraft.delivery.id, '42')
+    const draft = read(home + '/pr.json')
+    assert.equal(draft.reviews.nodes[0].state, 'PENDING')
+    fs.unlinkSync(home + '/before-submit')
+
+    const edited = structuredClone(draft)
+    edited.reviews.nodes[0].comments[0].body = 'Edited after staging'
+    save(home + '/pr.json', edited)
+    const copy = structuredClone(staged)
+    await assert.rejects(
+      processSnapshot(copy, await snapshot(copy), c, () => {}),
+      /Pending review comments changed/,
+    )
+
+    save(home + '/pr.json', draft)
+    save(job, { ...staged, last: 0 })
+    await tickOne(restored.key)
+    assert.equal(read(job).reviewDraft, undefined)
+    assert.equal(read(home + '/pr.json').reviews.totalCount, 1)
+    assert.equal(read(home + '/pr.json').reviews.nodes[0].state, 'COMMENTED')
+  } finally {
+    fs.unlinkSync(job)
+  }
   const changed = structuredClone(restored)
   save(home + '/pr.json', { ...data, baseRefOid: 'different' })
   await processSnapshot(changed, await snapshot(changed), c, () => {})

@@ -52,7 +52,7 @@ The watcher reads the published threads back from GitHub. On every push, includi
 
 After a published review with no new verified findings and green CI, a PR Flow push addressing up to five external bot threads can use Engineering alone to validate the corrective diff. The base must be unchanged. The diff must stay within the reported files and tests, four files, 120 changed lines and 12,000 characters. Sensitive changes, mandatory specialists and broader fixes keep normal routing. The recap identifies targeted validation.
 
-The watcher checkpoints completed reviewers and verified triage batches in local PR state. A retry reuses them only for the same head, base and review inputs. CI status and standalone bot reports do not invalidate publication. Relevant inline discussion changes refresh triage against the latest snapshot. Review markers and uncertain writes are still checked before publishing.
+The watcher checkpoints completed reviewers and verified triage batches in local PR state. A retry reuses them only for the same head, base and review inputs. CI status and standalone bot reports do not invalidate publication. Relevant inline discussion changes refresh triage against the latest snapshot. The watcher creates a pending GitHub review and records its ID before submission. After a network interruption it looks for the matching draft or published review before continuing. A changed or unrelated pending review requires inspection.
 
 ### Session ownership
 

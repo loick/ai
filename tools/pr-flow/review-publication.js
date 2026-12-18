@@ -1,4 +1,4 @@
-import { verifiedWrite } from './recovery.js'
+import { readWithRetry, retryAfterTransport, verifiedWrite } from './recovery.js'
 import { dependencies, splitDiff } from './review-context.js'
 import { fileURLToPath } from 'node:url'
 import { check, hash, run, git } from './store.js'
@@ -297,20 +297,26 @@ function publicationContext(s, c, paths) {
 }
 
 export async function sendDraft(p, c, saveNow) {
-  const { revision, ids, body, round, context } = p.reviewDraft
+  const draft = p.reviewDraft
+  const { revision, ids, body, round, context } = draft
   const latest = await snapshot(p)
   if (latest.closed) return null
   if (latest.flowReviews.includes(revision)) {
-    check(
-      ids.every((id) => latest.flowFindings.includes(id)),
-      'Incomplete review on GitHub. Inspect before resuming.',
-    )
+    if (!ids.every((id) => latest.flowFindings.includes(id))) {
+      check(draft.delivery, 'Incomplete review on GitHub. Inspect before resuming.')
+      return waitForReview(p, draft.delivery)
+    }
     delete p.reviewDraft
     return latest
   }
+  const pending = latest.pendingReviews.filter(
+    (review) => review.head === body.commit_id && review.bodyHash === hash(body.body),
+  )
   check(
-    !latest.pendingReview && !ids.some((id) => latest.flowFindings.includes(id)),
-    'Possible partial publication. Inspect GitHub before resuming.',
+    (!latest.pendingReview ||
+      (draft.delivery && pending.length === 1 && latest.pendingReviews.length === 1)) &&
+      !ids.some((id) => latest.flowFindings.includes(id)),
+    'Possible partial publication or another pending review. Inspect GitHub before resuming.',
   )
   if (
     !c.review.publish ||
@@ -323,6 +329,10 @@ export async function sendDraft(p, c, saveNow) {
     !p.reviewDraft.paths ||
     publicationContext(latest, c, p.reviewDraft.paths) !== context
   ) {
+    check(
+      !pending.length && !draft.delivery?.id,
+      'PR changed with a pending PR Flow review. Inspect the draft on GitHub.',
+    )
     const trace = p.reviewRuns?.at(-1)
     if (trace) {
       trace.deferred =
@@ -338,32 +348,89 @@ export async function sendDraft(p, c, saveNow) {
     delete p.reviewDraft
     return null
   }
-  p.publishing = { revision, ids }
+  const delivery = (draft.delivery ??= { creates: 0 })
+  const endpoint = 'repos/' + p.repo + '/pulls/' + p.number + '/reviews'
+  if (!pending.length) {
+    if (delivery.id) return waitForReview(p, delivery)
+    check(delivery.creates < 3, 'Review draft creation unconfirmed. Inspect GitHub.')
+    delivery.creates++
+    saveNow()
+    const { event, ...create } = body
+    try {
+      const review = await postReview(p, endpoint, create)
+      check(review.state === 'PENDING' && review.id, 'Review draft creation unconfirmed. Inspect GitHub.')
+      delivery.id = String(review.id)
+      saveNow()
+    } catch (error) {
+      retryAfterTransport(error)
+      throw error
+    }
+    return sendDraft(p, c, saveNow)
+  }
+
+  const id = String(pending[0].id)
+  check(/^\d+$/.test(id) && (!delivery.id || delivery.id === id), 'Unexpected pending review on GitHub.')
+  if (delivery.submitted) return waitForReview(p, delivery)
+  await checkDraftComments(p, endpoint + '/' + id, body.comments ?? [])
+  delivery.id = id
   saveNow()
-  await verifiedWrite(
-    p,
-    'publish review',
-    () =>
-      run(
-        'gh',
-        [
-          'api',
-          '--method',
-          'POST',
-          'repos/' + p.repo + '/pulls/' + p.number + '/reviews',
-          '--input',
-          '-',
-        ],
-        { cwd: p.root, input: JSON.stringify(body) },
-      ),
-    async () => {
-      const after = await snapshot(p)
-      return (
-        after.flowReviews?.includes(revision) &&
-        p.publishing.ids.every((id) => after.flowFindings.includes(id))
-      )
-    },
-  )
+  try {
+    await verifiedWrite(
+      p,
+      'submit review',
+      async () => {
+        const review = await postReview(p, endpoint + '/' + id + '/events', {
+          event: body.event,
+          body: body.body,
+        })
+        check(String(review.id) === id && review.state === 'COMMENTED', 'Review submission unconfirmed.')
+        return review
+      },
+      async () => {
+        const after = await snapshot(p)
+        return after.flowReviews?.includes(revision) && ids.every((id) => after.flowFindings.includes(id))
+      },
+    )
+  } catch (error) {
+    // A later poll can submit the same ID only while GitHub shows that draft.
+    retryAfterTransport(error)
+    throw error
+  }
+  delivery.submitted = true
+  saveNow()
   progress(p, c, 'Review posted · round ' + round + ' · ' + ids.length + ' new threads')
-  return snapshot(p)
+  return sendDraft(p, c, saveNow)
+}
+
+function waitForReview(p, delivery) {
+  delivery.checks = (delivery.checks || 0) + 1
+  check(delivery.checks <= 3, 'Review state could not be confirmed on GitHub.')
+  p.pollRetry = true
+  return null
+}
+
+async function postReview(p, endpoint, body) {
+  const raw = await run('gh', ['api', '--method', 'POST', endpoint, '--input', '-'], {
+    cwd: p.root,
+    input: JSON.stringify(body),
+  })
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw Error('Unexpected end of JSON or malformed GitHub review response')
+  }
+}
+
+async function checkDraftComments(p, endpoint, expected) {
+  const pages = await readWithRetry('read pending review comments', async () =>
+    JSON.parse(await run('gh', ['api', '--paginate', '--slurp', endpoint + '/comments'], { cwd: p.root })),
+  )
+  const signatures = (items) =>
+    items.map((item) => JSON.stringify([item.path, item.line ?? item.original_line, item.body])).sort()
+  check(
+    Array.isArray(pages) &&
+      pages.every(Array.isArray) &&
+      JSON.stringify(signatures(pages.flat())) === JSON.stringify(signatures(expected)),
+    'Pending review comments changed on GitHub.',
+  )
 }

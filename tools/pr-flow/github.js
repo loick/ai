@@ -3,10 +3,11 @@ import { git, check, files, state, hash } from './store.js'
 const comments = 'id body updatedAt author { login __typename }'
 const connection = (field, fields, before = '') =>
   `${field}(last:100${before}){totalCount pageInfo{hasPreviousPage startCursor} nodes{${fields}}}`
+const reviewComments = comments + ' pullRequestReview { state }'
 const discussionFields = {
   comments,
-  reviews: comments + ' state',
-  reviewThreads: 'id isResolved path line ' + connection('comments', comments),
+  reviews: comments + ' state fullDatabaseId commit { oid }',
+  reviewThreads: 'id isResolved path line ' + connection('comments', reviewComments),
 }
 const query = `query($owner:String!,$repo:String!,$number:Int!){
  viewer{login}
@@ -46,7 +47,9 @@ async function completeDiscussion(p, login, pr, owner, field) {
     const page = `query($pr:ID!,$id:ID!,$before:String!){
       viewer{login}
       revision:node(id:$pr){...on PullRequest{state headRefOid baseRefOid}}
-      node(id:$id){...on ${type}{${connection(field, discussionFields[field], ',before:$before')}}}
+      node(id:$id){...on ${type}{
+        ${connection(field, owner === pr ? discussionFields[field] : reviewComments, ',before:$before')}
+      }}
     }`
     const data = await readDiscussion(p, page, { pr: pr.id, id: owner.id, before })
     const prior = data.node?.[field]
@@ -123,7 +126,10 @@ export async function snapshot(p, verify) {
         cleanFlowReviews.push(id)
     }
   }
-  for (const thread of pr.reviewThreads.nodes) {
+  const publishedThreads = pr.reviewThreads.nodes.filter(
+    (thread) => thread.comments.nodes[0]?.pullRequestReview?.state !== 'PENDING',
+  )
+  for (const thread of publishedThreads) {
     const root = thread.comments.nodes[0]
     if (!root) continue
     const id = root.body.match(/<!-- pr-flow-finding:([a-f0-9]{16}) -->/)?.[1]
@@ -146,6 +152,7 @@ export async function snapshot(p, verify) {
         c.body.startsWith(marker) &&
         /<!-- pr-flow-finding:[a-f0-9]{16} -->/.test(c.body)
       if (
+        c.pullRequestReview?.state === 'PENDING' ||
         (mine && c.body.startsWith(marker) && !automated) ||
         !c.body.trim() ||
         c.state === 'PENDING' ||
@@ -172,11 +179,14 @@ export async function snapshot(p, verify) {
   }
   add(pr.comments)
   add(pr.reviews)
-  const open = pr.reviewThreads.nodes.filter((t) => !t.isResolved)
+  const open = publishedThreads.filter((t) => !t.isResolved)
   for (const t of open) add(t.comments, t)
   const manualThreads = [
     ...new Set(open.filter((t) => t.comments.nodes.some(human)).map((t) => t.id)),
   ]
+  const pendingReviews = pr.reviews.nodes
+    .filter((review) => mine(review) && review.state === 'PENDING')
+    .map((review) => ({ id: review.fullDatabaseId, head: review.commit?.oid, bodyHash: hash(review.body) }))
   const rollup = pr.commits.nodes[0]?.commit.statusCheckRollup
   const states = [
     ...(rollup?.contexts?.checkRunCountsByState || []),
@@ -189,7 +199,8 @@ export async function snapshot(p, verify) {
   )
   return {
     nodeId: pr.id,
-    pendingReview: pr.reviews.nodes.some((r) => mine(r) && r.state === 'PENDING'),
+    pendingReview: pendingReviews.length > 0,
+    pendingReviews,
     manualThreads,
     approvals: [...approvals],
     requested: pr.reviewDecision === 'CHANGES_REQUESTED' ? [...requested] : [],

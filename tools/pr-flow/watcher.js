@@ -258,7 +258,7 @@ export async function processSnapshot(p, s, c, saveNow) {
     delete p.publishing
   }
   if (p.reviewDraft) {
-    if (c.review.publish) {
+    if (c.review.publish || p.reviewDraft.delivery) {
       const after = await sendDraft(p, c, saveNow)
       if (after) Object.assign(s, after)
       p.status = 'refreshing'
@@ -549,6 +549,7 @@ function handleMissingCheckout(p, c) {
     p.pendingPush ||
     p.replyInProgress ||
     p.publishing ||
+    p.reviewDraft?.delivery ||
     p.pending?.messages?.length ||
     p.requests.length ||
     files(state + '/requests/' + hash(key)).length
