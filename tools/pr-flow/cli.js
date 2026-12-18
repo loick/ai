@@ -3,6 +3,8 @@ import fs from 'node:fs'
 import { incident } from './diagnostics.js'
 import { recovering, withRecovery } from './recovery.js'
 import { handleTask, nextTask, resetBudget, sessionFor, waitForWork } from './origin.js'
+import { githubWriteStatus } from './github-writes.js'
+import { originDelay } from './origin-monitor.js'
 import { renderBoard } from './board.js'
 import { planWork, begin, dropWork, workRows, stage } from './work.js'
 import { initialize } from './init.js'
@@ -100,11 +102,13 @@ function rows() {
   const tracked = list()
   return {
     ...workRows(tracked, queue),
+    githubWrites: githubWriteStatus(),
     lastMerge: read(state + '/last-merge.json'),
     watcher: running(),
     error: read(state + '/watcher-error.json'),
     historyError: read(state + '/history-error.json'),
     prs: tracked.map((p) => ({
+      writeWait: !!p.writeWait && !p.paused && !p.block,
       recovery:
         recovering(p.key, 5000) ||
         (p.pollRetry || p.readRetry
@@ -126,6 +130,7 @@ function rows() {
       behind: p.snapshot?.behind,
       cleanupWarning: p.cleanupWarning,
       originLinked: Boolean(p.session),
+      originDelay: originDelay(p),
       claimedAt: p.task?.claimed,
       activity: p.activity || [],
       pendingAuthors: [
@@ -225,6 +230,7 @@ async function control(key) {
             )
             if (interrupted.event.thread) {
               await reconcileReplies(p, sessionFor(opt.session))
+              delete p.rateReply
               delete p.replyChecks
               p.block = null
               break
@@ -241,6 +247,7 @@ async function control(key) {
           delete p.publishing
           delete p.pendingPush
           delete p.replyInProgress
+          delete p.rateReply
           delete p.replyChecks
           p.reviewed = null
           p.block = null

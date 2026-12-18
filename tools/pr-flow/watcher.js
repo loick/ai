@@ -1,3 +1,5 @@
+import { githubWriteStatus, rateRejected, WriteDeferred } from './github-writes.js'
+import { monitorOrigin } from './origin-monitor.js'
 import { incident } from './diagnostics.js'
 import { failureKind, gh, pollOperation, withRecovery } from './recovery.js'
 import { sendDraft, publishReview, reviewPolicy, revisionId } from './review-publication.js'
@@ -590,6 +592,13 @@ async function recoverPublication(p, s) {
     const staged = p.pending?.messages?.find(({ event }) => event.id === p.replyInProgress)
     if (!staged) return false
     if (!(await replyPublished(p, staged.event, staged.body))) {
+      if (p.rateReply === p.replyInProgress) {
+        // Only a rejected or unsent write can be retried after checking its marker.
+        delete p.rateReply
+        delete p.replyInProgress
+        delete p.replyChecks
+        return true
+      }
       if (!p.block && p.replyChecks != null) {
         p.replyChecks++
         check(
@@ -601,6 +610,7 @@ async function recoverPublication(p, s) {
       return false
     }
     delete p.replyChecks
+    delete p.rateReply
     if (!p.seen.includes(staged.event.id)) p.seen.push(staged.event.id)
     delete p.replyInProgress
     return true
@@ -621,8 +631,20 @@ async function pollPR(key, manual) {
     if (!p.budget) resetBudget(p)
     const c = config(p.repo)
     if (missingCheckout(p, c)) return
+    if (!p.paused && p.blockKind === 'error' && /^gh failed/.test(p.block) && rateRejected(p.block)) {
+      if (p.replyInProgress) p.rateReply = p.replyInProgress
+      if (p.reviewDraft?.delivery?.creates && !p.reviewDraft.delivery.id) p.reviewDraft.delivery.creates--
+      p.block = null
+      delete p.blockKind
+      p.status = 'queued'
+      p.writeWait = true
+      persist(p)
+    }
+    const cooling = p.writeWait && githubWriteStatus().until
+    if (cooling && Date.now() - p.last < c.watcher.interval * 1000) return
     if (
       !manual &&
+      !p.writeWait &&
       Date.now() - p.last < c.watcher.interval * 1000 &&
       (p.pollRetry ||
         p.readRetry ||
@@ -632,6 +654,7 @@ async function pollPR(key, manual) {
       return
     const saveNow = () => persist(p)
     try {
+      if (!cooling) delete p.writeWait
       const s = await snapshot(p)
       p.synced = Date.now()
       delete p.readRetry
@@ -659,12 +682,12 @@ async function pollPR(key, manual) {
         return
       }
       reportComments(p, c, s)
-      if (await recoverPublication(p, s)) {
+      if (!cooling && (await recoverPublication(p, s))) {
         p.block = null
         delete p.blockKind
         saveNow()
       }
-      if (!p.paused && !p.block && !p.pollRetry) {
+      if (!cooling && !p.paused && !p.block && !p.pollRetry) {
         const incoming = files(state + '/requests/' + hash(key))
         for (const file of incoming) {
           const request = read(file)
@@ -684,6 +707,15 @@ async function pollPR(key, manual) {
       p.error = null
     } catch (e) {
       if (e.code === 'ENOENT' && missingCheckout(p, c)) return
+      if (e instanceof WriteDeferred) {
+        p.writeWait = true
+        p.status = 'queued'
+        p.error = null
+        if (p.replyInProgress) p.rateReply = p.replyInProgress
+        p.last = Date.now()
+        saveNow()
+        return
+      }
       await incident(e, 'watcher ' + (p.status || 'poll'), false, 1, key)
       p.error = e.message
       const operation = pollOperation(e)
@@ -695,6 +727,13 @@ async function pollPR(key, manual) {
         delete p.readRetry
         delete p.pollRetry
         stop(p, e.message, 'error')
+      }
+    }
+    if (!manual && !p.error && running() === process.pid && p.task) {
+      try {
+        await monitorOrigin(p, c, list, saveNow)
+      } catch {
+        console.error('Could not inspect original session for ' + key)
       }
     }
     p.last = Date.now()

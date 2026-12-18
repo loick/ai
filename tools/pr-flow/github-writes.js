@@ -1,0 +1,83 @@
+import { setTimeout as sleep } from 'node:timers/promises'
+import { locked, read, run, save, state } from './store.js'
+
+const file = state + '/github-writes.json'
+const hour = 3600000
+const budget = 450
+const limit =
+  /secondary rate limit|temporarily blocked from content creation|API rate limit exceeded|HTTP 429\b/i
+export const rateRejected = (message) => limit.test(message || '')
+
+export function writeWindow(data, now) {
+  const starts = (data.starts || []).filter((t) => t > now - hour)
+  const budgetUntil = starts.length >= budget ? starts[starts.length - budget] + hour : 0
+  const until = Math.max(data.until || 0, budgetUntil)
+  return {
+    starts,
+    until,
+    reason: budgetUntil && budgetUntil === until ? 'Hourly write budget' : 'GitHub rate limit',
+  }
+}
+
+export function githubWriteStatus() {
+  const now = Date.now()
+  const data = read(file, {})
+  const { starts, until, reason } = writeWindow(data, now)
+  return { used: starts.length, budget, until: until > now ? until : null, reason }
+}
+
+export function retryTime(error, failures, now) {
+  const delay = Math.min(900, 60 * 2 ** (failures - 1))
+  return Math.max(
+    now + 1000 * Math.max(delay, error.retryAfter || 0),
+    error.remaining === 0 ? (error.reset || 0) * 1000 : 0,
+  )
+}
+
+export class WriteDeferred extends Error {
+  constructor(until, reason) {
+    super(reason + ' · retry after ' + new Date(until).toISOString())
+    this.until = until
+  }
+}
+
+// Serialize across the daemon and local CLI processes. Only brief spacing holds
+// the lock. Long pauses return control so the watcher can revalidate the PR.
+async function dispatch(args, options) {
+  const data = read(file, {})
+  const { starts, until, reason } = writeWindow(data, Date.now())
+  if (until > Date.now()) throw new WriteDeferred(until, reason)
+  const earliest = (starts.at(-1) || 0) + (data.spacing || 1000)
+  while (Date.now() < earliest) await sleep(earliest - Date.now())
+  const now = Date.now()
+  starts.push(now)
+  data.starts = starts
+  save(file, data)
+  const api = args[0] === 'api'
+  let raw
+  try {
+    raw = await run('gh', api ? [...args, '--include'] : args, options)
+  } catch (error) {
+    if (!rateRejected(error.message)) throw error
+    data.failures = (data.failures || 0) + 1
+    data.until = retryTime(error, data.failures, Date.now())
+    data.spacing = 4000
+    save(file, data)
+    if (data.failures >= 6)
+      throw Error('Repeated GitHub write limits. Inspect account activity before resuming.')
+    throw new WriteDeferred(data.until, 'GitHub rate limit')
+  }
+  if (data.failures || data.spacing > 1000) {
+    data.failures = 0
+    data.spacing = Math.max(1000, data.spacing - 500)
+    save(file, data)
+  }
+  return api ? raw.replace(/^HTTP\/[\s\S]*?\r?\n\r?\n/, '') : raw
+}
+
+let queue = Promise.resolve()
+export function githubWrite(args, options) {
+  const result = queue.then(() => locked('github-writes', () => dispatch(args, options), 120000))
+  queue = result.catch(() => {})
+  return result
+}

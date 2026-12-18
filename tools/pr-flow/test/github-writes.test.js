@@ -1,0 +1,68 @@
+import test, { after } from 'node:test'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import assert from 'node:assert/strict'
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-writes-'))
+after(() => fs.rmSync(home, { recursive: true, force: true }))
+process.env.PR_FLOW_HOME = home
+process.env.PATH = home + path.delimiter + process.env.PATH
+const { writeWindow, retryTime, githubWriteStatus, WriteDeferred } =
+  await import('../github-writes.js')
+const { gh } = await import('../recovery.js')
+const { read, save, state } = await import('../store.js')
+const file = state + '/github-writes.json'
+fs.writeFileSync(
+  home + '/gh',
+  `#!/bin/sh
+echo "$1 $2" >> calls
+if [ "$2" = "list" ]; then echo '[]'; exit 0; fi
+if [ -f refused ]; then echo "gh: permission denied (HTTP 403)" >&2; exit 1; fi
+if [ -f limited ]; then
+ printf 'HTTP/2.0 403 Forbidden\\r\\nRetry-After: 181\\r\\n\\r\\n{}'
+ echo "gh: You have exceeded a secondary rate limit (HTTP 403)" >&2
+ exit 1
+fi
+printf 'HTTP/2.0 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n{"ok":true}'
+`,
+  { mode: 0o700 },
+)
+const write = () => gh(home, 'api', 'graphql', '-f', 'query=mutation{}')
+test('one shared second between writes, reads bypass the pause, permissions stay hard failures', async () => {
+  await Promise.all([write(), write()]).then((values) =>
+    assert.deepEqual(values, ['{"ok":true}', '{"ok":true}']),
+  )
+  const { starts } = read(file)
+  assert.ok(starts[1] - starts[0] >= 1000)
+  fs.writeFileSync(home + '/limited', '')
+  const now = Date.now()
+  await assert.rejects(write(), WriteDeferred)
+  assert.ok(githubWriteStatus().until >= now + 181000)
+  await assert.rejects(gh(home, 'pr', 'comment'), WriteDeferred)
+  assert.equal(await gh(home, 'pr', 'list', '--json', 'number'), '[]')
+  assert.equal(
+    fs
+      .readFileSync(home + '/calls', 'utf8')
+      .trim()
+      .split('\n').length,
+    4,
+  )
+  fs.unlinkSync(home + '/limited')
+  save(file, { ...read(file), until: 0, starts: [] })
+  await write()
+  assert.equal(read(file).spacing, 3500)
+  assert.equal(read(file).failures, 0)
+  fs.writeFileSync(home + '/refused', '')
+  save(file, { starts: [] })
+  await assert.rejects(write(), /permission denied/)
+  assert.equal(githubWriteStatus().until, null)
+})
+test('rolling hourly cap, reset header and exponential delay', () => {
+  const now = 4000000
+  const starts = Array.from({ length: 450 }, (_, i) => now - 450000 + i * 1000)
+  assert.equal(writeWindow({ starts }, now).until, starts[0] + 3600000)
+  assert.equal(writeWindow({ starts }, starts[0] + 3600000).until, 0)
+  assert.equal(retryTime({}, 1, now), now + 60000)
+  assert.equal(retryTime({}, 2, now), now + 120000)
+  assert.equal(retryTime({ remaining: 0, reset: 4900 }, 2, now), 4900000)
+})

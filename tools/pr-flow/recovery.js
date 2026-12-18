@@ -1,3 +1,4 @@
+import { githubWrite, WriteDeferred } from './github-writes.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { setTimeout as sleep } from 'node:timers/promises'
 import fs from 'node:fs'
@@ -93,7 +94,7 @@ export function gh(cwd, ...args) {
   // CI evidence only consumes the last 16k characters across all failed runs.
   const logs = command === 'run view' && args.includes('--log-failed') && !args.includes('--json')
   const invoke = () => run('gh', args, { cwd, tailChars: logs ? 16000 : undefined })
-  if (!safe) return invoke()
+  if (!safe) return githubWrite(args, { cwd })
   const name = graphql
     ? query.includes('mergeQueue(branch:')
       ? 'GraphQL merge queue lookup'
@@ -120,6 +121,7 @@ export async function verifiedWrite(p, operation, write, confirm) {
   try {
     return await write()
   } catch (error) {
+    if (error instanceof WriteDeferred) throw error
     const kind = failureKind(error)
     let confirmed
     if (kind === 'transport' || kind === 'incomplete-response') {

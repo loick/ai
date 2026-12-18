@@ -1,3 +1,4 @@
+import { githubWrite } from './github-writes.js'
 import { randomUUID } from 'node:crypto'
 import { check, state, save, read, locked, run, repoName, config, hash } from './store.js'
 
@@ -47,8 +48,7 @@ async function publishDiagnostic(repository, name, entry) {
     'Private diagnostic repository required',
   )
   const content = Buffer.from(JSON.stringify(entry, null, 2) + '\n').toString('base64')
-  await run(
-    'gh',
+  await githubWrite(
     [
       'api',
       '--hostname',

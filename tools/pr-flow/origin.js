@@ -194,8 +194,10 @@ export function nextTask(list, jobFile, persist, session) {
               task.claimed = Date.now()
               p.status = 'with-origin'
               progress(p, config(p.repo), 'Original agent claimed correction')
-              persist(p)
             }
+            task.lastActivity = Date.now()
+            delete task.monitor
+            persist(p)
             return {
               key: p.key,
               root: p.root,
@@ -307,6 +309,8 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
       body: words.join(' '),
       ...(evidence ? { reproduction: evidence } : {}),
     }
+    t.lastActivity = Date.now()
+    delete t.monitor
     persist(p)
     return (
       'Staged ' +

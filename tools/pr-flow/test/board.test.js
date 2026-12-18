@@ -235,3 +235,32 @@ test('header counts only cards ready for your review, including a zero count', (
   assert.match(renderBoard({ ...data, prs }, { live: true }), /4 tracked PRs +\/ +1 ready for review/)
   assert.match(renderBoard(data), /0 ready for review/)
 })
+
+test('idle original agent escalates separately from GitHub errors', () => {
+  const pr = {
+    ...data.prs[0],
+    status: 'with-origin',
+    block: null,
+    originDelay: { minutes: 31, reason: 'Reminder queued', alert: false },
+  }
+  const render = () => renderBoard({ ...data, prs: [pr] }, { columns: 140 })
+  assert.match(render(), /31m · Reminder queued/)
+  assert.doesNotMatch(render(), /BLOCKED|Check the original session|pr-flow next/)
+  pr.originDelay = { ...pr.originDelay, minutes: 60, alert: true }
+  assert.match(render(), /Check the original session/)
+  assert.doesNotMatch(render(), /BLOCKED|1 errors/)
+})
+
+test('one shared GitHub cooldown for multiple waiting PRs', () => {
+  const pr = { ...data.prs[0], status: 'verifying', block: null, writeWait: true }
+  const githubWrites = {
+    until: Date.now() + 120000,
+    reason: 'GitHub rate limit',
+    used: 4,
+    budget: 450,
+  }
+  const text = renderBoard({ ...data, prs: [pr, pr], githubWrites }, { columns: 140 })
+  assert.match(text, /GitHub rate limit · 2 waiting · Automatic retry/)
+  assert.equal(text.match(/GitHub rate limit/g).length, 1)
+  assert.doesNotMatch(text, /BLOCKED|errors|RECOVERING/)
+})

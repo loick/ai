@@ -92,6 +92,7 @@ if(before){
 }else if(process.argv[2]==='pr'&&process.argv[3]==='merge'){
  fs.writeFileSync(home+'/merge',JSON.stringify(process.argv))
 }else if(process.argv.some(arg=>arg.includes('addPullRequestReviewThreadReply'))){
+ if(pr.rateLimit){console.error('gh: You have exceeded a secondary rate limit (HTTP 403)');process.exit(1)}
  const thread=pr.reviewThreads.nodes.find(t=>process.argv.includes('id='+t.id))
  thread.comments.nodes.push({author,id:'reply',body:process.argv.find(a=>a.startsWith('body=')).slice(5)})
  thread.comments.totalCount++
@@ -1257,4 +1258,37 @@ test('reconciliation leaves independently resolved threads alone', async () => {
     threads.map((t) => [t.isResolved, t.comments.totalCount]),
     [[true, 2], [true, 1], [true, 2]],
   )
+})
+
+test('secondary limits defer a batch and legacy blocks recover without duplicate replies', async (t) => {
+  const p = await interruptedReplies(true)
+  const file = jobFile(p.key)
+  const gate = state + '/github-writes.json'
+  t.after(() => fs.rmSync(file, { force: true }))
+  p.block = 'gh failed (1): gh: You have exceeded a secondary rate limit (HTTP 403)'
+  persist(p)
+  save(home + '/pr.json', { ...read(home + '/pr.json'), rateLimit: true })
+  await tickOne(p.key, true)
+  const waiting = read(file)
+  assert.equal(waiting.block, null)
+  assert.equal(waiting.writeWait, true)
+  assert.equal(waiting.replyInProgress, p.pending.messages[2].event.id)
+  assert.ok(read(gate).until > Date.now())
+  await tickOne(p.key, true)
+  assert.deepEqual(read(file), waiting)
+  save(file, { ...waiting, last: 0 })
+  save(home + '/pr.json', { ...read(home + '/pr.json'), title: 'Updated during cooldown' })
+  await tickOne(p.key, true)
+  assert.equal(read(file).snapshot.title, 'Updated during cooldown')
+  assert.equal(read(file).writeWait, true)
+  assert.equal(read(gate).failures, 1)
+  save(home + '/pr.json', { ...read(home + '/pr.json'), rateLimit: false })
+  save(gate, { starts: [] })
+  await tickOne(p.key, true)
+  assert.equal(read(file).pending, undefined)
+  assert.equal(read(file).writeWait, undefined)
+  for (const thread of read(home + '/pr.json').reviewThreads.nodes) {
+    assert.equal(thread.comments.totalCount, 2)
+    assert.equal(thread.isResolved, true)
+  }
 })

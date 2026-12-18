@@ -127,11 +127,18 @@ export function run(
     })
     child.stderr.setEncoding('utf8').on('data', (s) => (err = (err + s).slice(-2000)))
     child.on('error', reject)
-    child.on('close', (code) =>
-      code === 0
-        ? resolve(raw ? out : out.trim())
-        : reject(Error(bin + ' failed (' + code + '): ' + err.slice(-600))),
-    )
+    child.on('close', (code) => {
+      if (code === 0) return resolve(raw ? out : out.trim())
+      const error = Error(bin + ' failed (' + code + '): ' + err.slice(-600))
+      if (bin === 'gh' && args.includes('--include') && out.startsWith('HTTP/')) {
+        const headers = out.split(/\r?\n\r?\n/, 1)[0]
+        error.retryAfter = Number(headers.match(/^retry-after: *([0-9]+)/im)?.[1])
+        error.remaining = Number(headers.match(/^x-ratelimit-remaining: *([0-9]+)/im)?.[1])
+        error.reset = Number(headers.match(/^x-ratelimit-reset: *([0-9]+)/im)?.[1])
+        if (/^HTTP\/\S+ 429\b/.test(headers)) error.message += ' (HTTP 429)'
+      }
+      reject(error)
+    })
   })
 }
 export const git = (cwd, ...args) => run('git', args, { cwd })
@@ -168,7 +175,7 @@ export function tokenCount(metric) {
 export const defaults = {
   company: null,
   lifecycle: { mode: 'draft' },
-  watcher: { auto_start: true, auto_stop: true, discover_untracked_prs: false, interval: 60 },
+  watcher: { auto_start: true, auto_resume: true, auto_stop: true, discover_untracked_prs: false, interval: 60 },
   concurrency: { max_agents: 5, max_agents_per_pr: 3 },
   review: {
     timing: 'after-publication',
@@ -306,6 +313,7 @@ export function config(repo) {
     c.routing.allow_paid_fallback,
     c.history.enabled,
     c.watcher.auto_start,
+    c.watcher.auto_resume,
     c.watcher.auto_stop,
     c.watcher.discover_untracked_prs,
     c.notifications.progress,

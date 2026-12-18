@@ -3,7 +3,8 @@ import { incident } from './diagnostics.js'
 import { retryAfterTransport, verifiedWrite } from './recovery.js'
 import { dependencies, splitDiff } from './review-context.js'
 import { fileURLToPath } from 'node:url'
-import { check, hash, run, git } from './store.js'
+import { githubWrite, WriteDeferred } from './github-writes.js'
+import { check, hash, git } from './store.js'
 import { draftComments, marker, snapshot } from './github.js'
 import { infer } from './review.js'
 import { progress } from './progress.js'
@@ -366,6 +367,7 @@ export async function sendDraft(p, c, saveNow) {
       delivery.id = String(review.id)
       saveNow()
     } catch (error) {
+      if (error instanceof WriteDeferred) delivery.creates--
       retryAfterTransport(error)
       throw error
     }
@@ -438,7 +440,7 @@ function waitForReview(p, delivery) {
 }
 
 async function postReview(p, endpoint, body) {
-  const raw = await run('gh', ['api', '--method', 'POST', endpoint, '--input', '-'], {
+  const raw = await githubWrite(['api', '--method', 'POST', endpoint, '--input', '-'], {
     cwd: p.root,
     input: JSON.stringify(body),
   })

@@ -97,6 +97,7 @@ export function renderBoard(
   const ready = prs.filter((p) => p.status === 'ready-for-you' && !p.block && !p.recovery).length
   const retries = prs.filter((p) => p.recovery && !p.block).length
   const decisions = prs.filter(decision).length
+  const alerts = prs.filter((p) => p.originDelay?.alert && !p.recovery).length
   const blocked = prs.filter((p) => p.block).length - decisions
   card(blue, (row) => {
     row(
@@ -122,12 +123,20 @@ export function renderBoard(
         planned.length + ' not started',
         retries ? retries + ' recovering' : null,
         decisions ? decisions + ' decisions' : null,
+        alerts ? alerts + (alerts === 1 ? ' agent check' : ' agent checks') : null,
         blocked ? blocked + ' errors' : null,
       ]
         .filter(Boolean)
         .join('   /   '),
-      blocked ? red : decisions || retries ? amber : '1',
+      blocked || alerts ? red : decisions || retries ? amber : '1',
     )
+    const writes = data.githubWrites
+    if (writes?.until) {
+      const seconds = Math.max(0, Math.ceil((writes.until - Date.now()) / 1000))
+      const count = prs.filter((p) => p.writeWait).length
+      row(writes.reason + ' · ' + count + ' waiting · ' + (watcher ? 'Automatic retry in ' : 'Writes paused for ') + Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's', amber)
+    }
+    if (details && writes) row('GitHub writes · ' + writes.used + '/' + writes.budget + ' in the last hour')
     if (!watcher && prs.length) row('Start watching · pr-flow start', amber)
     if (data.lastMerge && Date.now() - data.lastMerge.time < 300_000)
       row('Merged · ' + data.lastMerge.key, green)
@@ -141,7 +150,7 @@ export function renderBoard(
       row('Nothing tracked yet · Start with pr-flow watch NUMBER')
   })
   const priority = (p) =>
-    p.block
+    p.block || (p.originDelay?.alert && !p.recovery)
       ? 0
       : p.status === 'waiting-for-origin'
         ? 1
@@ -169,11 +178,12 @@ export function renderBoard(
   for (const p of [...prs].sort((a, b) => priority(a) - priority(b))) {
     const waiting = decision(p)
     const manual = p.status === 'waiting-for-reviewer' && p.humanReview?.pending
+    const delay = !p.recovery && p.originDelay
     const accent = waiting
       ? amber
-      : p.block
+      : p.block || delay?.alert
         ? red
-        : p.recovery || manual || p.status === 'missing-worktree'
+        : delay || p.recovery || manual || p.status === 'missing-worktree'
           ? amber
           : p.status === 'ready-for-you'
             ? green
@@ -194,7 +204,7 @@ export function renderBoard(
                 ? 'RECOVERING'
                 : manual
                   ? 'Your turn'
-                  : labels[p.status] || p.status.replaceAll('-', ' '),
+                  : p.writeWait ? 'Waiting to write to GitHub' : labels[p.status] || p.status.replaceAll('-', ' '),
           p.key,
           p.draft ? 'Draft' : null,
           p.mergeQueue
@@ -218,6 +228,10 @@ export function renderBoard(
                 : 'Checking GitHub before continuing'),
           amber,
         )
+      if (delay) {
+        row('No confirmed activity · ' + delay.minutes + 'm · ' + delay.reason, accent)
+        if (delay.alert) row('Check the original session and resume if idle', red)
+      }
       row(p.title, '1')
       row(p.url, '4;96', link)
       const human = p.humanReview

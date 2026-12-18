@@ -1,0 +1,162 @@
+import test, { after } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-monitor-'))
+after(() => fs.rmSync(home, { recursive: true, force: true }))
+process.env.PR_FLOW_HOME = process.env.CODEX_HOME = home
+process.env.PATH = home + path.delimiter + process.env.PATH
+const { claim, config, git, state, save } = await import('../store.js')
+const { monitorOrigin, originDelay } = await import('../origin-monitor.js')
+const session = '019abcde-1234-7890-aaaa-123456789abc'
+const root = home + '/checkout'
+await git(home, 'init', '-b', 'topic', root)
+await git(
+  root,
+  '-c',
+  'user.name=Test',
+  '-c',
+  'user.email=test@example.com',
+  'commit',
+  '--allow-empty',
+  '-m',
+  'test',
+)
+const file = home + '/sessions/2026/12/18/rollout-2026-12-18-' + session + '.jsonl'
+fs.mkdirSync(path.dirname(file), { recursive: true })
+const start = Date.now() - 7200000
+const at = (minutes) => start + minutes * 60000
+function transcript(type, minutes = 0) {
+  fs.writeFileSync(file, JSON.stringify({ type: 'event_msg', payload: { type } }) + '\n')
+  fs.utimesSync(file, at(minutes) / 1000, at(minutes) / 1000)
+}
+const log = home + '/calls'
+fs.writeFileSync(
+  home + '/codex',
+  '#!/bin/sh\necho "$@" >> "$CODEX_HOME/calls"\nexit "${EXIT_CODE:-0}"\n',
+  { mode: 0o755 },
+)
+function job() {
+  fs.writeFileSync(log, '')
+  transcript('task_complete')
+  return {
+    key: 'owner/repo#1',
+    status: 'with-origin',
+    session,
+    root,
+    branch: 'topic',
+    requests: [],
+    task: { created: start, claimed: start, events: [], answers: ['keep'] },
+  }
+}
+const poll = (p, minutes, others = [], c = config(), saveNow = () => {}) =>
+  monitorOrigin(p, c, () => others, saveNow, at(minutes))
+
+test('one durable reminder for the original session, then actionable alert without blocking', async () => {
+  const p = job()
+  await poll(p, 14)
+  assert.equal(originDelay(p, at(14)), undefined)
+  await poll(p, 16)
+  assert.equal(originDelay(p, at(16)).alert, false)
+  assert.equal(fs.readFileSync(log, 'utf8'), '')
+  let interrupted
+  await poll(p, 31, [], config(), () => {
+    interrupted = structuredClone(p)
+  })
+  assert.match(originDelay(p, at(31)).reason, /queued/)
+  await poll(interrupted, 61)
+  await poll(p, 61)
+  assert.equal(originDelay(p, at(61)).alert, true)
+  assert.deepEqual(p.task.answers, ['keep'])
+  assert.equal(p.status, 'with-origin')
+  assert.match(
+    fs.readFileSync(log, 'utf8'),
+    new RegExp('^queue --thread ' + session + ' --message .* --resume\\n$'),
+  )
+  p.task.lastActivity = at(61)
+  await poll(p, 62)
+  assert.equal(originDelay(p, at(62)), undefined)
+})
+
+test('no wakeup during an active turn, explicit abort, recent edit, wait, pause or stop', async () => {
+  const p = job()
+  for (const type of ['turn_aborted', 'task_started', 'user_message']) {
+    transcript(type)
+    await poll(p, 65)
+  }
+  transcript('task_complete', 63)
+  await poll(p, 65)
+  assert.equal(originDelay(p, at(65)), undefined)
+  transcript('task_complete')
+  fs.writeFileSync(root + '/new', 'work')
+  await poll(p, 65)
+  fs.unlinkSync(root + '/new')
+  for (const flag of [
+    'paused',
+    'block',
+    'pollRetry',
+    'pendingPush',
+    'replyInProgress',
+    'missingSince',
+  ]) {
+    await poll({ ...p, [flag]: true }, 65)
+  }
+  for (const lock of ['wait:', 'origin:']) {
+    const release = claim(lock + session)
+    try {
+      await poll(p, 65)
+    } finally {
+      release()
+    }
+  }
+  const c = config()
+  c.watcher.auto_resume = false
+  await poll(p, 65, [], c)
+  save(state + '/stopped.json', true)
+  await poll(p, 65)
+  fs.unlinkSync(state + '/stopped.json')
+  assert.equal(fs.readFileSync(log, 'utf8'), '')
+})
+
+test('only the highest priority job can wake a session, and failure never loops', async () => {
+  const p = job()
+  const queued = { ...structuredClone(p), key: 'owner/repo#2', status: 'waiting-for-origin' }
+  delete queued.task.claimed
+  await poll(queued, 61, [p])
+  assert.equal(originDelay(queued, at(61)), undefined)
+  await poll({ ...p, session: 'unknown' }, 61)
+  await poll({ ...p, branch: 'elsewhere' }, 61)
+  assert.equal(fs.readFileSync(log, 'utf8'), '')
+  process.env.EXIT_CODE = '1'
+  try {
+    await poll(queued, 61)
+  } finally {
+    delete process.env.EXIT_CODE
+  }
+  await poll(queued, 62)
+  assert.match(originDelay(queued, at(62)).reason, /unconfirmed/)
+  assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 1)
+})
+
+test('a session that wakes during the checkout inspection gets no reminder', async () => {
+  const p = job()
+  const realGit = process.env.PATH.split(path.delimiter).slice(1).join(path.delimiter)
+  fs.writeFileSync(
+    home + '/git',
+    '#!/bin/sh\necho \'{"type":"event_msg","payload":{"type":"task_started"}}\' >> "' +
+      file +
+      '"\nPATH="' +
+      realGit +
+      '" exec git "$@"\n',
+    { mode: 0o755 },
+  )
+  try {
+    await poll(p, 65)
+    assert.equal(fs.readFileSync(log, 'utf8'), '')
+    assert.equal(originDelay(p, at(65)), undefined)
+  } finally {
+    fs.unlinkSync(home + '/git')
+  }
+})

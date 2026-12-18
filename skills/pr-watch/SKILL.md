@@ -11,6 +11,8 @@ Read `pr-flow activity OWNER/REPO#N` for the event history. Separate observed co
 
 ## Handle work in the original conversation
 
+On an automatic PR Flow reminder, respect explicit stops, pauses, deadlines and takeovers. Check the current queue with `pr-flow next` at a safe checkpoint in the same conversation. Continue authorized work from the saved decisions and verify any uncertain writes. Ignore obsolete reminders. Never launch another worker or claim a task from another session.
+
 Answer status questions using read-only commands. A question grants no new permission and leaves existing follow-up authorization in effect. If this session already owns authorized follow-up, give the status as a progress update and continue with step 6 in the same turn. Otherwise stop after the diagnosis. Respect requests to only report, stop or pause.
 
 Keep one author in the original session. Never spawn a correction agent or start another conversation. If a client lacks automatic session IDs, pass the same explicit --session as at creation on each owner command.
