@@ -20,6 +20,78 @@ async function update(repo, change) {
   )
 }
 
+export function setLimit(repo, name, value) {
+  check(name?.trim(), 'Provide --initiative')
+  check(
+    /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)),
+    'Expected a positive PR limit',
+  )
+  return update(repo, (data) => {
+    data.limits ??= {}
+    data.limits[hash(name.trim())] = Number(value)
+    return { repo, initiative: name.trim(), limit: Number(value) }
+  })
+}
+
+// Registration persists the PR before removing its work item. Count that branch once.
+export function capacity(repo, name, tracked, data = read(file(repo))) {
+  if (!name) return
+  const limit = data?.limits?.[hash(name)] ?? 1
+  const prs = tracked.filter((p) => p.repo === repo && p.initiative === name)
+  const development = (data?.items || []).filter(
+    (i) => i.initiative === name && i.key && !prs.some((p) => p.branch === i.branch),
+  )
+  const active = prs.length + development.length
+  return { limit, active, available: Math.max(0, limit - active) }
+}
+
+function requireSpace(repo, name, tracked, data, reserved) {
+  const slots = capacity(repo, name, tracked, data)
+  if (!slots) return
+  // After a reduction, let existing branches finish in plan order behind open PRs.
+  if (reserved?.initiative) {
+    const earlier = data.items.slice(0, data.items.indexOf(reserved))
+    if (capacity(repo, name, tracked, { ...data, items: earlier }).available) return
+  }
+  check(
+    slots.available > 0,
+    'Initiative ' +
+      name +
+      ' · ' +
+      slots.active +
+      '/' +
+      slots.limit +
+      ' active. Wait for a merge or closure. Paused PRs still count.',
+  )
+}
+
+// Direct create calls reserve a branch too, before pushing. If publication is
+// interrupted the reservation survives until registration, retry or explicit drop.
+export function reservePublication(local, opt, tracked) {
+  return update(local.repo, (data) => {
+    const item = data.items.find((i) => i.branch === local.branch)
+    check(item?.id === local.work?.id, 'Work changed. Refresh before publishing.')
+    const name = item?.initiative || opt.initiative
+    check(!opt.initiative || name === opt.initiative, 'Branch belongs to another initiative')
+    const prs = tracked()
+    check(
+      !prs.some((p) => p.repo === local.repo && p.branch === local.branch),
+      'Branch already tracked',
+    )
+    requireSpace(local.repo, name, prs, data, item)
+    if (item) item.initiative = name
+    else if (name) {
+      data.items.push({
+        ...newItem(local, opt, opt.title),
+        key: local.key,
+        branch: local.branch,
+        status: 'publishing',
+      })
+    }
+    return name
+  })
+}
+
 function newItem(ctx, opt, title) {
   return {
     id: randomUUID().slice(0, 12),
@@ -45,7 +117,10 @@ export function planWork(ctx, opt, titles) {
       )
       return data.items.filter((i) => i.initiative === name)
     }
-    check(!data.items.some((item) => item.initiative === name), 'Initiative already has standalone work')
+    check(
+      !data.items.some((item) => item.initiative === name),
+      'Initiative already has standalone work',
+    )
     const items = titles.map((title, index) => ({
       ...newItem(ctx, { ...opt, initiative: name }, title),
       position: index + 1,
@@ -63,13 +138,15 @@ export function planWork(ctx, opt, titles) {
 }
 
 export async function begin(ctx, opt, id, tracked) {
-  const branch = opt.branch || check(await git(ctx.root, 'branch', '--show-current'), 'Specify --branch')
+  const branch =
+    opt.branch || check(await git(ctx.root, 'branch', '--show-current'), 'Specify --branch')
   await git(ctx.root, 'check-ref-format', 'refs/heads/' + branch)
   const key = ctx.repo + ':' + branch
   return locked(key, () =>
     update(ctx.repo, (data) => {
+      const prs = tracked()
       check(
-        !tracked().some((p) => p.repo === ctx.repo && p.branch === branch),
+        !prs.some((p) => p.repo === ctx.repo && p.branch === branch),
         'Already tracked by the watcher',
       )
       const active = data.items.find((i) => i.key === key)
@@ -95,6 +172,11 @@ export async function begin(ctx, opt, id, tracked) {
         )
       }
       const work = item || newItem(ctx, opt, opt.title)
+      check(
+        !opt.initiative || opt.initiative === work.initiative,
+        'Work belongs to another initiative',
+      )
+      if (!active) requireSpace(ctx.repo, work.initiative, prs, data)
       if (!item) data.items.push(work)
       Object.assign(work, {
         branch,
@@ -176,7 +258,7 @@ export function workRows(tracked, queue, now = Date.now()) {
         data.items.some((i) => i.initiative === batch.initiative) ||
         tracked.some((p) => p.repo === batch.repo && p.initiative === batch.initiative)
       )
-        batches.push(batch)
+        batches.push({ ...batch, capacity: capacity(batch.repo, batch.initiative, tracked, data) })
     }
     for (const { session, ...item } of data.items) {
       if (!item.key) {

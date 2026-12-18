@@ -6,7 +6,7 @@ import { handleTask, nextTask, resetBudget, sessionFor, waitForWork } from './or
 import { githubWriteStatus, resetBackoff } from './github-writes.js'
 import { originDelay } from './origin-monitor.js'
 import { renderBoard } from './board.js'
-import { planWork, begin, dropWork, workRows, stage } from './work.js'
+import { setLimit, planWork, begin, dropWork, workRows, stage } from './work.js'
 import { initialize } from './init.js'
 import { randomUUID } from 'node:crypto'
 import { parseArgs } from 'node:util'
@@ -59,7 +59,7 @@ const {
 const help = `pr-flow
   board [--once] [--planned] [--details]   Live dashboard · q to exit
   status [--json]    Snapshot of PRs, agents and blockers
-  next | wait [--timeout SECONDS]    One queue per original session
+  next | wait [--initiative NAME] [--timeout SECONDS]    One queue per original session
   bind OWNER/REPO#N | release OWNER/REPO#N
   decide OWNER/REPO#N NUMBER apply|answer|reject "Reply or internal note" [--reproduced "Test or trace"]
     [--rejection false-positive|duplicate|out-of-scope|preference|other] [--miss TOPIC]
@@ -69,6 +69,7 @@ const help = `pr-flow
   init [--interactive | --non-interactive] [--storage local|disabled|git --directory PRIVATE_CLONE]
   config show|validate [--repo owner/repo] | config set KEY YAML_VALUE [--repo owner/repo]
   plan --initiative NAME TITLE [TITLE ...]
+  limit N --initiative NAME    Active development and tracked PRs combined (default 1)
   begin [ID | --title TITLE] [--branch BRANCH] [--author NAME] [--session ID]
   drop ID
   review --pr NUMBER [--plan] [--again]    Read-only GitHub review
@@ -299,6 +300,7 @@ async function control(key) {
   )
 }
 async function main() {
+  if (opt.initiative !== undefined) opt.initiative = check(opt.initiative.trim(), 'Provide --initiative')
   if (cmd === 'init') {
     return initialize(opt)
   }
@@ -318,6 +320,7 @@ async function main() {
         running,
         sessionFor(opt.session),
         opt.timeout === undefined ? undefined : Number(opt.timeout),
+        opt.initiative ? { repo: (await current()).repo, initiative: opt.initiative } : undefined,
       )
     case 'status':
       return opt.json ? rows() : display()
@@ -404,6 +407,8 @@ async function main() {
   if (opt.provider)
     ctx.c.routing.allowed_providers = ctx.c.routing.allowed_providers.filter((p) => p === opt.provider)
   switch (cmd) {
+    case 'limit':
+      return setLimit(ctx.repo, opt.initiative, arg)
     case 'plan':
       return planWork(ctx, opt, arg ? [arg, ...args] : [])
     case 'begin':

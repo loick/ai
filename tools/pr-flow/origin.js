@@ -1,3 +1,4 @@
+import { capacity } from './work.js'
 import { recurrence, signals } from './recurrence.js'
 import { gh, readWithRetry, verifiedWrite } from './recovery.js'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -119,35 +120,51 @@ export function activeVerification(p) {
   )
 }
 
-export function waitForWork(list, running, session, seconds) {
-  return locked('wait:' + session, () => waitForSession(list, running, session, seconds))
+export function waitForWork(list, running, session, seconds, scope) {
+  return locked('wait:' + session, () => waitForSession(list, running, session, seconds, scope))
 }
 
-async function waitForSession(list, running, session, seconds) {
+async function waitForSession(list, running, session, seconds, scope) {
   check(
     seconds === undefined || (Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= 3600),
     'Use a timeout from 0 to 3600 seconds',
   )
   const until = Date.now() + (seconds ?? 900) * 1000
   for (;;) {
-    const mine = list().filter((p) => p.session === session)
+    const active = list()
+    const mine = active.filter((p) => p.session === session)
     const task = ordered(mine, session)[0]
     if (task) return { key: task.key, status: task.status, command: 'pr-flow next' }
-    // A caller-supplied deadline is strict. The default wait stays attached
-    // through long checks without waking the model or polling GitHub.
-    const followActive = seconds === undefined && mine.some(activeVerification)
-    if (
-      !mine.length ||
-      !running() ||
-      (!followActive && Date.now() >= until) ||
-      mine.every(
+    const slots = scope && capacity(scope.repo, scope.initiative, active)
+    if (slots?.available) return { capacity: slots, command: 'pr-flow checkpoint' }
+    const following =
+      slots &&
+      active.some(
         (p) =>
-          p.block ||
-          p.paused ||
-          ['ready-for-you', 'waiting-for-reviewer', 'merge-requested', 'in-merge-queue'].includes(
+          p.repo === scope.repo &&
+          p.initiative === scope.initiative &&
+          !p.paused &&
+          !p.block &&
+          !['ready-for-you', 'waiting-for-reviewer', 'waiting-for-origin', 'with-origin'].includes(
             p.status,
           ),
       )
+    // A caller-supplied deadline is strict. The default wait stays attached
+    // through long checks without waking the model or polling GitHub.
+    const followActive = seconds === undefined && (following || mine.some(activeVerification))
+    if (
+      (!following && !mine.length) ||
+      !running() ||
+      (!followActive && Date.now() >= until) ||
+      (!following &&
+        mine.every(
+          (p) =>
+            p.block ||
+            p.paused ||
+            ['ready-for-you', 'waiting-for-reviewer', 'merge-requested', 'in-merge-queue'].includes(
+              p.status,
+            ),
+        ))
     )
       return {
         watcher: running(),

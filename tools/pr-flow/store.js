@@ -40,6 +40,11 @@ export function files(dir) {
         .map((x) => path.join(dir, x))
     : []
 }
+export const trackedPRs = () =>
+  files(state + '/prs')
+    .map((f) => read(f))
+    .filter(Boolean)
+
 export function save(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const temp = file + '.' + randomUUID()

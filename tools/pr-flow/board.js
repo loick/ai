@@ -359,7 +359,9 @@ export function renderBoard(
           (p) => p.key.startsWith(batch.repo + '#') && p.initiative === batch.initiative,
         )
         const filled = Math.min(16, Math.floor((16 * batch.published) / Math.max(1, batch.total)))
-        row(batch.repo + ' / ' + batch.initiative, '1')
+        const slots = batch.capacity
+        const usage = slots ? ' · ' + slots.active + '/' + slots.limit + ' active' : ''
+        row(batch.repo + ' / ' + batch.initiative + usage, '1')
         row(
           '━'.repeat(filled) +
             '┄'.repeat(16 - filled) +

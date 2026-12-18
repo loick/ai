@@ -1,6 +1,6 @@
 import { gh, verifiedWrite } from './recovery.js'
-import { files, check, git, hash, state, read, save, locked } from './store.js'
-import { localWork, trackStage } from './work.js'
+import { trackedPRs, check, git, hash, state, read, save, locked } from './store.js'
+import { localWork, reservePublication, trackStage } from './work.js'
 import { review, preview } from './review.js'
 export const record = (repo, branch) => state + '/local/' + hash(repo + ':' + branch) + '.json'
 export const initiative = (repo, name) => state + '/initiatives/' + hash(repo + ':' + name) + '.json'
@@ -14,9 +14,7 @@ export async function local(ctx, opt) {
   check(!(await git(root, 'status', '--porcelain')), 'Commit changes first using the repository hooks')
   const diff = await git(root, 'diff', '--no-ext-diff', baseSha + '...' + head)
   check(
-    !files(state + '/prs')
-      .map((f) => read(f))
-      .some((p) => p?.repo === repo && p.branch === branch && !p.paused),
+    !trackedPRs().some((p) => p?.repo === repo && p.branch === branch && !p.paused),
     'Branch owned by watcher. Use request or takeover.',
   )
   const key = repo + ':' + branch
@@ -160,6 +158,8 @@ export async function publish(ctx, opt, register) {
       check((await git(l.root, 'branch', '--show-current')) === l.branch, 'Branch changed')
       check(!(await git(l.root, 'status', '--porcelain')), 'Working tree changed')
       check((await git(l.root, 'rev-parse', 'HEAD')) === l.head, 'Branch changed')
+      opt.initiative ||= review?.initiative
+      opt.initiative = await reservePublication(l, opt, trackedPRs)
       await git(l.root, 'push', 'origin', l.head + ':refs/heads/' + l.branch)
       const body = opt.body || title
       const url = await verifiedWrite(

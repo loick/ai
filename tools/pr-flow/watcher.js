@@ -20,8 +20,9 @@ import {
   config,
   current,
   alive,
+  trackedPRs,
 } from './store.js'
-import { localWork, published } from './work.js'
+import { capacity, localWork, published } from './work.js'
 import { review, reviewInputs, validationJob } from './review.js'
 import { snapshot, fetchRefs, advance, manualFeedback, humanReview, replyPublished } from './github.js'
 import { budgetReached, enqueue, ordered, resetBudget } from './origin.js'
@@ -35,10 +36,7 @@ export function unregister(key) {
   fs.rmSync(state + '/inbox/' + hash(key) + '.json', { force: true })
   fs.unlinkSync(jobFile(key))
 }
-export const list = () =>
-  files(state + '/prs')
-    .map((f) => read(f))
-    .filter(Boolean)
+export const list = trackedPRs
 export function persist(p) {
   save(jobFile(p.key), p)
   remember(p)
@@ -147,7 +145,7 @@ export async function register(ctx, number, opt = {}, prior) {
     p.initiative ??= cached?.initiative
     const work = localWork(repo, s.branch)
     if (work) {
-      p.initiative ??= work.initiative
+      p.initiative = work.initiative || p.initiative
       p.author ??= work.author
       p.session = opt.session || work.session || p.session
       p.position = work.position
@@ -793,8 +791,10 @@ export function checkpoint(busy = [], scope = {}) {
         ? 'suggest'
         : config(p.repo).out_of_scope.corrective_pr,
     }))
+  const slots = scope.repo && scope.initiative ? capacity(scope.repo, scope.initiative, active) : undefined
   return {
-    build: !priority.length,
+    capacity: slots,
+    build: !priority.length && (!slots || slots.available > 0),
     origin: mine.map((p) => p.key),
     priority,
     proposals,
