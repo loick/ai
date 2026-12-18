@@ -266,9 +266,42 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.equal((await json('show', key)).status, 'with-origin')
   assert.equal(await git(remote, 'rev-parse', 'topic'), head)
   await assert.rejects(cli('done', key, base, 'wrong commit'))
-  await cli('done', key, await commit('const value = 2'), 'Adjust value')
+  const correction = await commit('const value = 2')
+  const claimed = read(jobFile(key))
+  const realGit = await run('which', ['git'])
+  mock(
+    'git',
+    `
+const { spawnSync } = require('node:child_process')
+if (args[0] === 'push' || args[0] === 'ls-remote') {
+  fs.appendFileSync(dir+'/push-recovery', args[0]+'\\n')
+}
+const deliver = args[0] !== 'push' || fs.existsSync(dir+'/deliver-push')
+const result = deliver && spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' })
+if (args[0] === 'push' && (!deliver || result.status === 0)) {
+  console.error('Recv failure: Connection reset by peer')
+  process.exit(128)
+}
+process.exit(result.status ?? 1)
+`,
+  )
+  try {
+    await assert.rejects(cli('done', key, correction, 'Adjust value'), /Connection reset by peer/)
+    const blocked = await json('show', key)
+    assert.match(blocked.block, /Uncertain push/)
+    assert.equal(blocked.pendingPush, correction)
+    assert.equal(await git(remote, 'rev-parse', 'topic'), head)
+
+    save(jobFile(key), claimed)
+    fs.writeFileSync(temp + '/deliver-push', '')
+    await cli('done', key, correction, 'Adjust value')
+    assert.equal(fs.readFileSync(temp + '/push-recovery', 'utf8'), 'push\nls-remote\npush\nls-remote\n')
+  } finally {
+    fs.unlinkSync(temp + '/git')
+  }
   const active = await json('show', key)
   assert.equal(active.status, 'verifying', active.block)
+  assert.equal(active.pendingPush, undefined)
   let updated = await git(remote, 'rev-parse', 'topic')
   assert.notEqual(updated, head)
   assert.equal(await git(root, 'rev-parse', 'HEAD'), updated)

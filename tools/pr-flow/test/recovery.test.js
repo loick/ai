@@ -118,6 +118,39 @@ if [ -f ready ]; then echo '[]'; else touch ready; echo '['; fi
   )
 })
 
+test('fetching PR refs retries a reset before checking the pinned commits', async () => {
+  const { fetchRefs } = await import('../github.js')
+  const cwd = fs.mkdtempSync(path.join(home, 'fetch-'))
+  const previous = process.env.PATH
+  process.env.PATH = cwd + path.delimiter + previous
+  try {
+    fs.writeFileSync(
+      path.join(cwd, 'git'),
+      `#!/bin/sh
+echo "$*" >> calls
+if [ "$1" = fetch ] && [ ! -f retried ]; then
+  touch retried
+  echo 'Recv failure: Connection reset by peer' >&2
+  exit 128
+fi
+`,
+      { mode: 0o700 },
+    )
+    await fetchRefs({ root: cwd }, { branch: 'feature', baseBranch: 'main', head: 'head', base: 'base' })
+    const calls = fs.readFileSync(path.join(cwd, 'calls'), 'utf8').trim().split('\n')
+    assert.deepEqual(calls, [
+      'check-ref-format refs/heads/feature',
+      'check-ref-format refs/heads/main',
+      'fetch --no-tags origin refs/heads/feature refs/heads/main',
+      'fetch --no-tags origin refs/heads/feature refs/heads/main',
+      'cat-file -e base^{commit}',
+      'cat-file -e head^{commit}',
+    ])
+  } finally {
+    process.env.PATH = previous
+  }
+})
+
 test('private history sync exports incidents once and retains local reports', async () => {
   const { execFileSync } = await import('node:child_process')
   const { sync } = await import('../history.js')

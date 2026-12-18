@@ -1,5 +1,5 @@
 import { recurrence, signals } from './recurrence.js'
-import { gh, verifiedWrite } from './recovery.js'
+import { gh, readWithRetry, verifiedWrite } from './recovery.js'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { check, config, files, git, hash, locked, read, state } from './store.js'
 import { manualFeedback, ciEvidence, fingerprint, fresh, fetchRefs, needsReply } from './github.js'
@@ -382,15 +382,20 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
       }
       await git(p.root, 'diff', '--check', t.integration ? s.base : s.head, result)
       await fresh(p, s)
+      const ref = 'refs/heads/' + s.branch
       p.pendingPush = result
       persist(p)
       try {
-        await git(
-          p.root,
-          'push',
-          '--force-with-lease=refs/heads/' + s.branch + ':' + s.head,
-          'origin',
-          result + ':refs/heads/' + s.branch,
+        await verifiedWrite(
+          p,
+          'push correction',
+          () => git(p.root, 'push', '--force-with-lease=' + ref + ':' + s.head, 'origin', result + ':' + ref),
+          async () => {
+            const remote = await readWithRetry('Git ls-remote', () =>
+              git(p.root, 'ls-remote', '--refs', 'origin', ref),
+            )
+            return remote === result + '\t' + ref
+          },
         )
       } catch (error) {
         stop(p, 'Uncertain push. Inspect remote before reconcile')

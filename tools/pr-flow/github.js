@@ -1,4 +1,4 @@
-import { gh, verifiedWrite } from './recovery.js'
+import { gh, readWithRetry, verifiedWrite } from './recovery.js'
 import { git, check, files, state, hash } from './store.js'
 const comments = 'id body updatedAt author { login __typename }'
 const query = `query($owner:String!,$repo:String!,$number:Int!){
@@ -332,13 +332,8 @@ export async function ciEvidence(p, s) {
 export async function fetchRefs(p, s) {
   for (const branch of [s.branch, s.baseBranch])
     await git(p.root, 'check-ref-format', 'refs/heads/' + branch)
-  await git(
-    p.root,
-    'fetch',
-    '--no-tags',
-    'origin',
-    'refs/heads/' + s.branch,
-    'refs/heads/' + s.baseBranch,
+  await readWithRetry('Git fetch', () =>
+    git(p.root, 'fetch', '--no-tags', 'origin', 'refs/heads/' + s.branch, 'refs/heads/' + s.baseBranch),
   )
   for (const sha of [s.base, s.head]) await git(p.root, 'cat-file', '-e', sha + '^{commit}')
 }
