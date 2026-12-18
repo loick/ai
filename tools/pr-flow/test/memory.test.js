@@ -9,7 +9,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-memory-'))
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 process.env.PR_FLOW_HOME = home
 const { config, save, state, files } = await import('../store.js')
-const { remember, recall, archive, flushHistory } = await import('../history.js')
+const { remember, recall, archive, flushHistory, sync } = await import('../history.js')
 const p = {
   key: 'org/project#41',
   repo: 'org/project',
@@ -91,6 +91,15 @@ test('automatic git export and read-only recovery from another clone', async () 
     home + '/git',
     `#!/bin/sh
 if [ "$1" = remote ]; then echo https://github.com/example/private.git; exit 0; fi
+if [ "$1" = push ] && [ -f "${home}/race" ]; then
+  rm "${home}/race"
+  "${real}" -C "${other}" push origin HEAD || exit 1
+fi
+if [ "$1" = push ] && [ -f "${home}/lost" ]; then
+  "${real}" "$@" || exit 1
+  echo "Connection reset by peer" >&2
+  exit 1
+fi
 exec "${real}" "$@"
 `,
     { mode: 0o755 },
@@ -119,6 +128,58 @@ exec "${real}" "$@"
   await flushHistory()
   cli('sync')
   assert.equal(show().status, 'CLOSED')
+  const commit = (root, name, value) => {
+    fs.writeFileSync(root + '/' + name, value)
+    git('-C', root, 'add', name)
+    git(
+      '-C', root,
+      '-c', 'user.name=tester',
+      '-c', 'user.email=tester@example.org',
+      '-c', 'commit.gpgsign=false',
+      'commit', '-m', 'Update PR review history',
+    )
+  }
+  const tip = (root) => git('-C', root, 'rev-parse', 'HEAD').toString().trim()
+
+  // A local export survived an outage and another machine has since pushed.
+  commit(dir, 'local', 'first')
+  commit(other, 'remote', 'second')
+  git('-C', other, 'push', 'origin', 'HEAD')
+  await sync()
+  assert.equal(tip(dir), tip(remote))
+  assert.equal(fs.readFileSync(dir + '/remote', 'utf8'), 'second')
+  assert.equal(fs.readFileSync(dir + '/local', 'utf8'), 'first')
+
+  // Another machine wins the race after fetching but before pushing.
+  git('-C', other, 'pull', '--ff-only')
+  commit(other, 'concurrent', 'other export')
+  save(home + '/race', true)
+  remember({ ...active, status: 'reviewing' })
+  await sync()
+  assert.equal(tip(dir), tip(remote))
+  assert.equal(fs.readFileSync(dir + '/concurrent', 'utf8'), 'other export')
+  assert.deepEqual(files(state + '/pending-memory'), [])
+
+  // A successful write can lose its response. Confirm it from the remote.
+  commit(dir, 'ack', 'delivered')
+  save(home + '/lost', true)
+  await sync()
+  fs.unlinkSync(home + '/lost')
+  assert.equal(tip(dir), tip(remote))
+
+  // A real content conflict must preserve both histories and pending exports.
+  git('-C', other, 'pull', '--ff-only')
+  commit(other, 'local', 'remote edit')
+  commit(dir, 'local', 'local edit')
+  git('-C', other, 'push', 'origin', 'HEAD')
+  const original = tip(dir)
+  remember({ ...active, status: 'verifying' })
+  await assert.rejects(sync(), /git failed/)
+  assert.equal(tip(dir), original)
+  assert.equal(tip(remote), tip(other))
+  assert.equal(git('-C', dir, 'status', '--porcelain').length, 0)
+  assert.equal(fs.readFileSync(dir + '/local', 'utf8'), 'local edit')
+  assert.ok(files(state + '/pending-memory').length)
 })
 
 test('legacy migration preserves events, groups by company and stores only new metrics', async () => {

@@ -98,7 +98,16 @@ function rows() {
     prs: tracked.map((p) => ({
       recovery:
         recovering(p.key) ||
-        (p.pollRetry || p.readRetry ? { operation: 'GitHub connection', waiting: true } : null),
+        (p.pollRetry || p.readRetry
+          ? {
+              operation: p.replyInProgress
+                ? 'Confirming reply delivery'
+                : p.reviewDraft?.delivery?.commentChecks
+                  ? 'Verifying draft comments'
+                  : 'GitHub connection',
+              waiting: true,
+            }
+          : null),
       humanReview: humanReview(p),
       initiative: p.initiative,
       position: p.position,
@@ -214,6 +223,7 @@ async function control(key) {
             )
             if (interrupted.event.thread) {
               await reconcileReplies(p, sessionFor(opt.session))
+              delete p.replyChecks
               p.block = null
               break
             }
@@ -229,6 +239,7 @@ async function control(key) {
           delete p.publishing
           delete p.pendingPush
           delete p.replyInProgress
+          delete p.replyChecks
           p.reviewed = null
           p.block = null
           break

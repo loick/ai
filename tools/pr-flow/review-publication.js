@@ -371,8 +371,18 @@ export async function sendDraft(p, c, saveNow) {
   const id = String(pending[0].id)
   check(/^\d+$/.test(id) && (!delivery.id || delivery.id === id), 'Unexpected pending review on GitHub.')
   if (delivery.submitted) return waitForReview(p, delivery)
-  await checkDraftComments(p, endpoint + '/' + id, body.comments ?? [])
   delivery.id = id
+  if (!(await draftCommentsMatch(p, endpoint + '/' + id, body.comments ?? []))) {
+    // Re-read the same draft on later polls, revalidating its revision each time.
+    delivery.commentChecks = (delivery.commentChecks || 0) + 1
+    check(
+      delivery.commentChecks < 3,
+      'Pending review comments still differ after 3 checks. Inspect the draft on GitHub.',
+    )
+    p.pollRetry = true
+    return null
+  }
+  delete delivery.commentChecks
   saveNow()
   try {
     await verifiedWrite(
@@ -421,16 +431,12 @@ async function postReview(p, endpoint, body) {
   }
 }
 
-async function checkDraftComments(p, endpoint, expected) {
+async function draftCommentsMatch(p, endpoint, expected) {
   const pages = await readWithRetry('read pending review comments', async () =>
     JSON.parse(await run('gh', ['api', '--paginate', '--slurp', endpoint + '/comments'], { cwd: p.root })),
   )
   const signatures = (items) =>
     items.map((item) => JSON.stringify([item.path, item.line ?? item.original_line, item.body])).sort()
-  check(
-    Array.isArray(pages) &&
-      pages.every(Array.isArray) &&
-      JSON.stringify(signatures(pages.flat())) === JSON.stringify(signatures(expected)),
-    'Pending review comments changed on GitHub.',
-  )
+  check(Array.isArray(pages) && pages.every(Array.isArray), 'Invalid pending review response')
+  return JSON.stringify(signatures(pages.flat())) === JSON.stringify(signatures(expected))
 }

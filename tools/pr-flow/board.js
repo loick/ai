@@ -133,7 +133,10 @@ export function renderBoard(
       row('Merged · ' + data.lastMerge.key, green)
     if (!live) row('Live view · pr-flow board')
     if (error) row('Last watcher error · ' + error.message, red)
-    if (historyError) row('History sync deferred · pr-flow sync', amber)
+    if (historyError) {
+      if (details || !watcher) row('History sync deferred · pr-flow sync', amber)
+      else row('History sync deferred', blue)
+    }
     if (!prs.length && !development.length && !planned.length && !queue.length)
       row('Nothing tracked yet · Start with pr-flow watch NUMBER')
   })
@@ -294,13 +297,11 @@ export function renderBoard(
       if (details && p.pendingAuthors.length) row('From · ' + p.pendingAuthors.join(', '))
       if (!p.block && watcher && p.status === 'waiting-for-ci')
         row('Next · Check CI results and feedback together when checks finish', accent)
-      if (p.status === 'waiting-for-origin')
-        row(
-          p.originLinked
-            ? 'Original session · pr-flow next'
-            : 'Link from original session · pr-flow bind ' + p.key,
-          amber,
-        )
+      if (p.status === 'waiting-for-origin') {
+        if (!p.originLinked)
+          row('Original session not linked' + (details ? ' · pr-flow bind ' + p.key : ''), amber)
+        else if (details) row('Original agent · pr-flow next', blue)
+      }
       if (p.status === 'with-origin' && details) row('Inspect in original session · pr-flow next', blue)
       if (details)
         for (const event of (p.activity || []).slice(-2))

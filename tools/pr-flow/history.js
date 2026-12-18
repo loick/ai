@@ -151,6 +151,56 @@ export function archive(p, c, closed) {
   save(state + '/history/' + id + '.json', row)
   if (c.history.storage === 'git') save(state + '/export/' + id + '.json', row)
 }
+const archiveSubject = 'Update PR review history'
+
+async function refreshArchive(dir, branch) {
+  check(!(await git(dir, 'status', '--porcelain')), 'Archive clone must be clean')
+  check((await git(dir, 'symbolic-ref', 'HEAD')) === branch, 'Archive branch changed')
+  await git(dir, 'fetch', 'origin', branch)
+  const tip = await git(dir, 'rev-parse', 'FETCH_HEAD')
+  const head = await git(dir, 'rev-parse', 'HEAD')
+  if (head === tip) return tip
+  const base = await git(dir, 'merge-base', head, tip)
+  if (base === head) {
+    await git(dir, 'merge', '--ff-only', tip)
+  } else if (base !== tip) {
+    const local = await git(dir, 'log', '--format=%s', tip + '..HEAD')
+    check(
+      local.split('\n').every((subject) => subject === archiveSubject),
+      'Archive has unrelated commits. Inspect before rebasing.',
+    )
+    const gitDir = await git(dir, 'rev-parse', '--absolute-git-dir')
+    const rebasing = () =>
+      ['rebase-merge', 'rebase-apply'].some((name) => fs.existsSync(path.join(gitDir, name)))
+    check(!rebasing(), 'Archive rebase already in progress')
+    try {
+      await git(dir, 'rebase', '--no-autostash', '--no-update-refs', tip)
+    } catch (error) {
+      // Only abort a rebase started by this sync.
+      if (rebasing()) await git(dir, 'rebase', '--abort')
+      throw error
+    }
+  }
+  return tip
+}
+
+async function pushArchive(dir, branch, tip) {
+  for (let attempt = 1; ; attempt++) {
+    const head = await git(dir, 'rev-parse', 'HEAD')
+    if (head === tip) return
+    try {
+      await git(dir, 'push', 'origin', 'HEAD:' + branch)
+      return
+    } catch (error) {
+      // A lost response can hide a successful push. Only retry after remote progress.
+      const current = await refreshArchive(dir, branch)
+      if ((await git(dir, 'rev-parse', 'HEAD')) === current) return
+      if (current === tip || attempt >= 3) throw error
+      tip = current
+    }
+  }
+}
+
 export async function sync(includeConfig, migrate = false) {
   const c = config()
   const dir = path.resolve(
@@ -174,8 +224,13 @@ export async function sync(includeConfig, migrate = false) {
       'PRIVATE',
     'Private repository required',
   )
-  check(!(await git(dir, 'status', '--porcelain')), 'Archive clone must be clean')
-  await git(dir, 'pull', '--ff-only')
+  const branch = await git(dir, 'symbolic-ref', 'HEAD')
+  check(
+    (await git(dir, 'rev-parse', '--symbolic-full-name', '@{upstream}')) ===
+      'refs/remotes/origin/' + branch.slice('refs/heads/'.length),
+    'Archive branch must track the same branch on origin',
+  )
+  const tip = await refreshArchive(dir, branch)
   for (const entry of fs.readdirSync(dir, { recursive: true })) {
     if (entry.split(path.sep)[0] === '.git') continue
     check(!fs.lstatSync(path.join(dir, entry)).isSymbolicLink(), 'Archive cannot contain symlinks')
@@ -222,9 +277,9 @@ export async function sync(includeConfig, migrate = false) {
       ...(diagnostics.length ? ['diagnostics'] : []),
       ...(includeConfig ? ['config'] : []),
     )
-    await git(dir, 'commit', '-m', 'Update PR review history')
+    await git(dir, 'commit', '-m', archiveSubject)
   }
-  await git(dir, 'push', 'origin', 'HEAD')
+  await pushArchive(dir, branch, tip)
   for (const f of entries) fs.unlinkSync(f)
   for (const [file, report] of reports)
     if (JSON.stringify(read(file)) === JSON.stringify(report)) fs.unlinkSync(file)

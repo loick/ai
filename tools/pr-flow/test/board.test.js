@@ -92,6 +92,34 @@ test('human disagreements are decisions and handoff is a normal wait', () => {
   assert.doesNotMatch(queued, /DECISION NEEDED|BLOCKED/)
 })
 
+test('agent commands stay in details and missing session links remain visible', () => {
+  const draw = (originLinked, details, status = 'waiting-for-origin') =>
+    renderBoard(
+      { ...data, prs: [{ ...data.prs[0], status, block: null, originLinked }] },
+      { live: true, details, tty: false },
+    )
+  for (const status of ['waiting-for-origin', 'with-origin']) {
+    assert.doesNotMatch(draw(true, false, status), /pr-flow next/)
+    assert.match(draw(true, true, status), /pr-flow next/)
+  }
+  assert.match(draw(false, false), /Original session not linked/)
+  assert.doesNotMatch(draw(false, false), /pr-flow bind/)
+  assert.match(draw(false, true), /pr-flow bind stocklineapp\/website#9415/)
+})
+
+test('history retry command stays visible in details or when the watcher is offline', () => {
+  const draw = (watcher, details) =>
+    renderBoard(
+      { ...data, watcher, historyError: { message: 'offline' } },
+      { live: true, details, tty: false },
+    )
+  assert.match(draw(123, false), /History sync deferred/)
+  assert.doesNotMatch(draw(123, false), /pr-flow sync/)
+  assert.match(draw(123, true), /pr-flow sync/)
+  assert.match(draw(null, false), /pr-flow sync/)
+  assert.match(draw(123, false), /pr-flow resume/)
+})
+
 import { frame, liveBoard } from '../live-board.js'
 import { PassThrough } from 'node:stream'
 

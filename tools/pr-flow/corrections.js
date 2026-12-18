@@ -115,7 +115,12 @@ export async function finishResponses(p, s, checkpoint, c, threadsOnly = false) 
     }
     p.replyInProgress = event.id
     checkpoint()
-    await reply(p, event, body)
+    try {
+      await reply(p, event, body)
+    } catch (error) {
+      if (retryAfterTransport(error)) p.replyChecks = 0
+      throw error
+    }
     p.seen.push(event.id)
     published.push(event)
     delete p.replyInProgress

@@ -298,15 +298,28 @@ test('one review during CI, recover uncertain writes and return only open GitHub
     const edited = structuredClone(draft)
     edited.reviews.nodes[0].comments[0].body = 'Edited after staging'
     save(home + '/pr.json', edited)
-    const copy = structuredClone(staged)
-    await assert.rejects(
-      processSnapshot(copy, await snapshot(copy), c, () => {}),
-      /Pending review comments changed/,
-    )
+    for (let count = 1; count <= 2; count++) {
+      await tickOne(staged.key, true)
+      const recovering = read(job)
+      assert.equal(recovering.pollRetry, true)
+      assert.ok(!recovering.block)
+      assert.equal(recovering.reviewDraft.delivery.commentChecks, count)
+      assert.deepEqual(read(home + '/pr.json'), edited)
+    }
+    await tickOne(staged.key, true)
+    assert.match(read(job).block, /still differ after 3 checks/)
+    assert.equal(read(job).pollRetry, undefined)
+    assert.deepEqual(read(home + '/pr.json'), edited)
 
-    save(home + '/pr.json', draft)
+    const partial = structuredClone(draft)
+    partial.reviews.nodes[0].comments.pop()
+    save(home + '/pr.json', partial)
     save(job, { ...staged, last: 0 })
     await tickOne(restored.key)
+    assert.equal(read(job).pollRetry, true)
+    assert.deepEqual(read(home + '/pr.json'), partial)
+    save(home + '/pr.json', draft)
+    await tickOne(restored.key, true)
     assert.equal(read(job).reviewDraft, undefined)
     assert.equal(read(home + '/pr.json').reviews.totalCount, 1)
     assert.equal(read(home + '/pr.json').reviews.nodes[0].state, 'COMMENTED')
@@ -921,7 +934,9 @@ test('polling recovers a confirmed reply and retries a dropped resolution withou
   try {
     await tickOne(p.key, true)
     assert.equal(read(file).replyInProgress, s.events[0].id)
-    assert.match(read(file).block, /Connection reset/)
+    assert.ok(!read(file).block)
+    assert.equal(read(file).pollRetry, true)
+    assert.equal(read(file).replyChecks, 0)
 
     await tickOne(p.key, true)
     assert.equal(read(file).replyInProgress, undefined)
@@ -1045,6 +1060,26 @@ async function interruptedReplies(delivered) {
   for (const { event, body } of messages.slice(0, delivered ? 2 : 1)) await reply(p, event, body)
   return p
 }
+
+test('missing reply stays in verification before escalating without a second write', async () => {
+  const p = await interruptedReplies(false)
+  const file = jobFile(p.key)
+  const before = read(home + '/pr.json')
+  persist({ ...p, block: null, status: 'verifying', pollRetry: true, replyChecks: 0 })
+  try {
+    await tickOne(p.key, true)
+    assert.equal(read(file).pollRetry, true)
+    assert.equal(read(file).block, null)
+    assert.equal(read(file).replyChecks, 1)
+    await tickOne(p.key, true)
+    assert.match(read(file).block, /Reply unconfirmed/)
+    assert.equal(read(file).pollRetry, undefined)
+    assert.equal(read(file).replyInProgress, p.replyInProgress)
+    assert.deepEqual(read(home + '/pr.json'), before)
+  } finally {
+    fs.unlinkSync(file)
+  }
+})
 
 test('approved CLI reconciliation preserves the batch and the watcher replies exactly once', async (t) => {
   const settings = home + '/config/config.yaml'

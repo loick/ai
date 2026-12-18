@@ -588,7 +588,19 @@ async function recoverPublication(p, s) {
     if (p.publishing || (reason && !transport && !reason.startsWith('Uncertain remote result.')))
       return false
     const staged = p.pending?.messages?.find(({ event }) => event.id === p.replyInProgress)
-    if (!staged || !(await replyPublished(p, staged.event, staged.body))) return false
+    if (!staged) return false
+    if (!(await replyPublished(p, staged.event, staged.body))) {
+      if (!p.block && p.replyChecks != null) {
+        p.replyChecks++
+        check(
+          p.replyChecks < 2,
+          'Uncertain remote result. Reply unconfirmed after 3 checks. Inspect GitHub before reconciling.',
+        )
+        p.pollRetry = true
+      }
+      return false
+    }
+    delete p.replyChecks
     if (!p.seen.includes(staged.event.id)) p.seen.push(staged.event.id)
     delete p.replyInProgress
     return true
@@ -651,7 +663,7 @@ async function pollPR(key, manual) {
         delete p.blockKind
         saveNow()
       }
-      if (!p.paused && !p.block) {
+      if (!p.paused && !p.block && !p.pollRetry) {
         const incoming = files(state + '/requests/' + hash(key))
         for (const file of incoming) {
           const request = read(file)
