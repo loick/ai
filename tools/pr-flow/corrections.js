@@ -108,7 +108,8 @@ export async function finishResponses(p, s, checkpoint, c, threadsOnly = false) 
       before.events.some((e) => e.id === event.id),
       'Comment changed during correction',
     )
-    // Older versions may have queued public replies to bot summaries.
+    // Keep PR Flow findings in the resolution pass, including batches staged before upgrade.
+    // Older versions may also have queued public replies to standalone bot reports.
     if (!needsReply(event)) {
       p.seen.push(event.id)
       continue

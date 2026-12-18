@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { incident } from './diagnostics.js'
 import { recovering, withRecovery } from './recovery.js'
 import { handleTask, nextTask, resetBudget, sessionFor, waitForWork } from './origin.js'
-import { githubWriteStatus } from './github-writes.js'
+import { githubWriteStatus, resetBackoff } from './github-writes.js'
 import { originDelay } from './origin-monitor.js'
 import { renderBoard } from './board.js'
 import { planWork, begin, dropWork, workRows, stage } from './work.js'
@@ -79,6 +79,7 @@ const help = `pr-flow
          [--initiative NAME] [--base REF] [--stack owner/repo#N]
   watch NUMBER [--intent TEXT] [--session ID] [--mode MODE]
   start | stop | tick | checkpoint
+  reset-backoff    Clear consecutive GitHub write limits, keep current pause and hourly usage
   ack-human OWNER/REPO#N    Mark displayed standalone human comments as read locally
   show | pause | takeover | resume | unwatch | approve | restack | reconcile  OWNER/REPO#N
   request OWNER/REPO#N INSTRUCTION
@@ -325,6 +326,8 @@ async function main() {
       return liveBoard(rows, opt)
     case 'daemon':
       return serve()
+    case 'reset-backoff':
+      return resetBackoff()
     case 'start':
       return startManually()
     case 'stop':

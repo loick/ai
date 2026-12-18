@@ -1292,3 +1292,90 @@ test('secondary limits defer a batch and legacy blocks recover without duplicate
     assert.equal(thread.isResolved, true)
   }
 })
+
+test('PR Flow findings need a recorded decision but only external bot threads get a reply', async (t) => {
+  const { handleTask, nextTask } = await import('../origin.js')
+  const { fingerprint } = await import('../github.js')
+  const { recall } = await import('../history.js')
+  const author = { login: 'me' }
+  const body = '🤖 PR Flow · <!-- pr-flow-finding:0123456789abcdef --> Check the guard'
+  const thread = (id, author) => ({
+    id,
+    isResolved: false,
+    comments: group([{ id, author, body, updatedAt: 'now' }]),
+  })
+  save(home + '/pr.json', {
+    state: 'OPEN',
+    author,
+    headRefOid: 'new',
+    baseRefOid: 'base',
+    headRefName: 'topic',
+    baseRefName: 'main',
+    commits: { nodes: [] },
+    comments: group([]),
+    reviews: group([]),
+    reviewThreads: group([
+      thread('own', author),
+      thread('external', { login: 'bot', __typename: 'Bot' }),
+    ]),
+  })
+  const p = {
+    key: 'acme/demo#420',
+    repo: 'acme/demo',
+    root: home,
+    number: 420,
+    branch: 'topic',
+    requests: [],
+    decisions: [],
+    findings: [],
+    seen: [],
+    session: 'original',
+    rounds: 0,
+    status: 'waiting-for-origin',
+  }
+  t.after(() => fs.rmSync(jobFile(p.key), { force: true }))
+  const s = (p.snapshot = await snapshot(p))
+  p.task = {
+    created: Date.now(),
+    revision: fingerprint(s),
+    events: s.events,
+    answers: [],
+    requests: [],
+  }
+  persist(p)
+  const task = await nextTask(() => [p], jobFile, persist, p.session)
+  assert.equal(task.publicRepliesRequired, 1)
+  assert.deepEqual(
+    task.comments.map((c) => [c.delivery, c.decisionRequired]),
+    [
+      ['internal', true],
+      ['github', true],
+    ],
+  )
+  const job = read(jobFile(p.key))
+  const act = (cmd, ...args) => handleTask(job, p.session, cmd, args, persist, {})
+  await act('decide', '2', 'answer', 'External reply')
+  await assert.rejects(act('done', 'answer', 'Checked'), /Missing decision for comment 1/)
+  await act('decide', '1', 'reject', 'Internal evidence')
+  await act('done', 'answer', 'Checked both')
+  const decision = recall(p.key).decisions.at(-1).responses[0]
+  assert.equal(decision.delivery, 'internal')
+  assert.equal(decision.body, 'Internal evidence')
+  assert.equal(decision.findingId, '0123456789abcdef')
+  const interrupted = structuredClone(job)
+  interrupted.seen.push(s.events[0].id)
+  interrupted.replyInProgress = s.events[1].id
+  await reconcileReplies(interrupted, p.session)
+  await processSnapshot(job, await snapshot(job), config(), () => persist(job))
+  const pr = read(home + '/pr.json')
+  assert.deepEqual(
+    pr.reviewThreads.nodes.map((t) => [t.isResolved, t.comments.totalCount]),
+    [
+      [true, 1],
+      [true, 2],
+    ],
+  )
+  assert.match(pr.reviewThreads.nodes[1].comments.nodes[1].body, /External reply/)
+  assert.doesNotMatch(JSON.stringify(pr), /Internal evidence/)
+  assert.equal(job.pending, undefined)
+})

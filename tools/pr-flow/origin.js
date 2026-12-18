@@ -2,7 +2,7 @@ import { recurrence, signals } from './recurrence.js'
 import { gh, readWithRetry, verifiedWrite } from './recovery.js'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { check, config, files, git, hash, locked, read, state } from './store.js'
-import { manualFeedback, ciEvidence, fingerprint, fresh, fetchRefs, needsReply } from './github.js'
+import { manualFeedback, ciEvidence, fingerprint, fresh, fetchRefs, needsDecision, needsReply } from './github.js'
 import { originSession, progress, summarize } from './progress.js'
 import { stop, learn } from './corrections.js'
 
@@ -226,6 +226,7 @@ export function nextTask(list, jobFile, persist, session) {
                 number: i + 1,
                 ...event,
                 delivery: needsReply(event) ? 'github' : 'internal',
+                decisionRequired: needsDecision(event),
                 staged: task.answers[i],
               })),
             }
@@ -336,7 +337,7 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
     'First integrate the current base into the PR branch',
   )
   const reportsOnly =
-    result === 'answer' && !p.findings.length && t.events.length > 0 && !t.events.some(needsReply)
+    result === 'answer' && !p.findings.length && t.events.length > 0 && !t.events.some(needsDecision)
   if (result === 'retry') {
     check(t.failed, 'No failed CI')
     const evidence = await ciEvidence(p, s)
@@ -363,7 +364,7 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
     check(fix || !t.failed, 'Failing CI still needs correction')
     check(fix || !t.requests.length, 'Owner request requires a correction or explicit takeover')
     const messages = t.events.map((event, i) => {
-      const answer = needsReply(event)
+      const answer = needsDecision(event)
         ? check(t.answers[i], 'Missing decision for comment ' + (i + 1))
         : t.answers[i] || { decision: 'noted' }
       check(fix || answer.decision !== 'apply', 'An accepted change requires a commit')
@@ -434,7 +435,7 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
       }
       progress(p, c, 'Pushed ' + result.slice(0, 8) + ' · verification pending')
     }
-    const reports = messages.filter((m) => !needsReply(m.event))
+    const reports = messages.filter((m) => !needsDecision(m.event))
     for (const { event } of reports) if (!p.seen.includes(event.id)) p.seen.push(event.id)
     if (reports.length)
       progress(
@@ -443,7 +444,7 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
         'Internal bot reports · ' + summarize(reports.map((m) => m.event)) + ' · no GitHub replies',
       )
     p.pending = {
-      messages: messages.filter((m) => needsReply(m.event)),
+      messages: messages.filter((m) => needsDecision(m.event)),
       requests: t.requests,
       head: fix ? result : s.head,
       branch: s.branch,
@@ -457,10 +458,11 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
       answer: 'Answer only',
       reject: 'Rejected',
     })) {
-      const internal = reports.filter((m) => m.decision === decision).map((m) => m.event)
+      const events = messages.filter((m) => m.decision === decision).map((m) => m.event)
+      const internal = events.filter((event) => !needsReply(event))
       if (internal.length) progress(p, c, label + ' · ' + summarize(internal) + ' · internal only')
-      const events = p.pending.messages.filter((m) => m.decision === decision).map((m) => m.event)
-      if (events.length) progress(p, c, label + ' · ' + summarize(events) + ' · replies pending')
+      const replies = events.filter(needsReply)
+      if (replies.length) progress(p, c, label + ' · ' + summarize(replies) + ' · replies pending')
     }
     if (messages.some((m) => m.decision === 'reject' && m.event.source === 'human'))
       p.disagreement = true

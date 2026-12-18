@@ -26,6 +26,20 @@ export function githubWriteStatus() {
   return { used: starts.length, budget, until: until > now ? until : null, reason }
 }
 
+// The stored deadline may include Retry-After or a quota reset from GitHub.
+export function resetBackoff() {
+  return locked(
+    'github-writes',
+    () => {
+      const data = read(file, {})
+      const previousFailures = data.failures || 0
+      if (previousFailures) save(file, { ...data, failures: 0 })
+      return { previousFailures, failures: 0, ...githubWriteStatus() }
+    },
+    120000,
+  )
+}
+
 export function retryTime(error, failures, now) {
   const delay = Math.min(900, 60 * 2 ** (failures - 1))
   return Math.max(

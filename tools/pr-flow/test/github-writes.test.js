@@ -66,3 +66,19 @@ test('rolling hourly cap, reset header and exponential delay', () => {
   assert.equal(retryTime({}, 2, now), now + 120000)
   assert.equal(retryTime({ remaining: 0, reset: 4900 }, 2, now), 4900000)
 })
+
+test('reset-backoff clears only consecutive failures, preserving GitHub deadlines and usage', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const data = { failures: 5, until: Date.now() + 900000, spacing: 4000, starts: [Date.now()] }
+  save(file, data)
+  const result = JSON.parse(
+    execFileSync(process.execPath, ['cli.js', 'reset-backoff', '--json'], {
+      cwd: new URL('../', import.meta.url),
+      encoding: 'utf8',
+    }),
+  )
+  assert.equal(result.previousFailures, 5)
+  assert.equal(result.used, 1)
+  assert.deepEqual(read(file), { ...data, failures: 0 })
+  await assert.rejects(write(), WriteDeferred)
+})

@@ -343,8 +343,12 @@ export async function fresh(p, s) {
   )
   return current
 }
-export function needsReply(event) {
+export function needsDecision(event) {
   return event.source !== 'bot' || Boolean(event.thread)
+}
+
+export function needsReply(event) {
+  return needsDecision(event) && !event.flowFinding
 }
 const responseToken = (event, body) =>
   '<!-- pr-flow-response:' + hash(JSON.stringify([event.id, body])).slice(0, 24) + ' -->'
@@ -402,7 +406,7 @@ export async function reconcileReplies(p, session) {
         'Changed feedback in response batch',
       )
       if (!responses.length) {
-        check(!seen.has(event.id), 'Missing previously confirmed reply')
+        check(!needsReply(event) || !seen.has(event.id), 'Missing previously confirmed reply')
         continue
       }
       const [response] = responses
@@ -437,7 +441,7 @@ export function replyPublished(p, event, body) {
 
 export async function reply(p, event, body) {
   check(!manualFeedback(p.snapshot, event), 'Human review requires manual handling')
-  check(needsReply(event), 'Standalone bot reports are internal only')
+  check(needsReply(event), 'Internal decisions cannot be posted as replies')
   const message = responseBody(event, body)
   const confirm = () => replyPublished(p, event, body)
   if (!event.thread) {
