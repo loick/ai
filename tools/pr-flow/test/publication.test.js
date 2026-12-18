@@ -8,10 +8,10 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-publish-'))
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 process.env.PR_FLOW_HOME = home
 process.env.PATH = home + path.delimiter + process.env.PATH
-const { addedLines, verified, payload, reviewPolicy } = await import('../review-publication.js')
+const { addedLines, verified, payload, reviewPolicy, draftMismatch } = await import('../review-publication.js')
 const { snapshot, advance, resolve, reply, reconcileReplies } = await import('../github.js')
 const { jobFile, persist, processSnapshot, tickOne } = await import('../watcher.js')
-const { config, save, read, git, hash } = await import('../store.js')
+const { config, save, read, git, hash, files, state } = await import('../store.js')
 const group = (nodes) => ({ nodes, totalCount: nodes.length })
 const candidate = {
   id: 'a',
@@ -118,7 +118,10 @@ if(before){
 }else if(process.argv.includes('--slurp')){
  const id=process.argv.find(arg=>arg.endsWith('/comments')).split('/').at(-2)
  const review=pr.reviews.nodes.find(r=>String(r.fullDatabaseId)===id)
- log([review.comments])
+ if(fs.existsSync(home+'/lag')){
+   fs.unlinkSync(home+'/lag')
+   log([[]])
+ }else log([review.comments])
 }else if(process.argv.some(arg=>arg.endsWith('/events'))){
  const id=process.argv.find(arg=>arg.endsWith('/events')).split('/').at(-2)
  const review=pr.reviews.nodes.find(r=>String(r.fullDatabaseId)===id)
@@ -162,6 +165,19 @@ if(before){
 }
 `,
 )
+test('draft diagnostics distinguish counts, files, lines and edited or misplaced bodies', () => {
+  const a = { path: 'a', line: 1, body: 'first' }
+  const b = { path: 'b', line: 2, body: 'second' }
+  const expected = [a, b]
+  assert.equal(draftMismatch(expected, [b, { ...a, line: null, original_line: 1 }]), null)
+  assert.equal(draftMismatch(expected, [a]), 'missing comments')
+  assert.equal(draftMismatch(expected, [a, b, b]), 'extra comments')
+  assert.equal(draftMismatch(expected, [a, a]), 'file mismatch')
+  assert.equal(draftMismatch(expected, [a, { ...b, line: 3 }]), 'line mismatch')
+  assert.equal(draftMismatch(expected, [a, { ...b, body: 'edit' }]), 'body mismatch')
+  assert.equal(draftMismatch(expected, [{ ...a, body: b.body }, { ...b, body: a.body }]), 'body mismatch')
+})
+
 test('one review during CI, recover uncertain writes and return only open GitHub threads to the original agent', async () => {
   const root = home + '/repo'
   fs.mkdirSync(root)
@@ -295,6 +311,18 @@ test('one review during CI, recover uncertain writes and return only open GitHub
     assert.equal(draft.reviews.nodes[0].state, 'PENDING')
     fs.unlinkSync(home + '/before-submit')
 
+    const reports = () => files(state + '/diagnostics').map((file) => read(file))
+      .filter((entry) => entry.operation === 'verify draft comments')
+    save(home + '/lag', '1')
+    const sent = fs.readFileSync(home + '/sent', 'utf8')
+    await tickOne(staged.key, true)
+    assert.equal(read(job).pollRetry, undefined)
+    assert.equal(read(job).reviewDraft, undefined)
+    assert.equal(read(home + '/pr.json').reviews.nodes[0].state, 'COMMENTED')
+    assert.ok(reports().some((r) => r.kind === 'missing comments' && r.recovered && r.attempts === 2))
+    fs.writeFileSync(home + '/sent', sent)
+    save(job, staged)
+
     const edited = structuredClone(draft)
     edited.reviews.nodes[0].comments[0].body = 'Edited after staging'
     save(home + '/pr.json', edited)
@@ -307,7 +335,9 @@ test('one review during CI, recover uncertain writes and return only open GitHub
       assert.deepEqual(read(home + '/pr.json'), edited)
     }
     await tickOne(staged.key, true)
-    assert.match(read(job).block, /still differ after 3 checks/)
+    assert.match(read(job).block, /still differs .*body mismatch/)
+    assert.ok(reports().some((r) => r.kind === 'body mismatch' && !r.recovered && r.attempts === 5))
+    assert.doesNotMatch(JSON.stringify(reports()), /Edited after staging|one\.js|Missing guard/)
     assert.equal(read(job).pollRetry, undefined)
     assert.deepEqual(read(home + '/pr.json'), edited)
 
@@ -849,6 +879,7 @@ test('the watcher retries exhausted reads on later polls and clears only a prove
     await tickOne(p.key)
     const waiting = read(file)
     assert.equal(waiting.pollRetry, true)
+    assert.equal(waiting.retryOperation, 'GraphQL PR snapshot')
     assert.equal(waiting.block, null)
     assert.equal(waiting.status, 'queued')
 
@@ -860,6 +891,7 @@ test('the watcher retries exhausted reads on later polls and clears only a prove
     await tickOne(p.key)
     const recovered = read(file)
     assert.equal(recovered.pollRetry, undefined)
+    assert.equal(recovered.retryOperation, undefined)
     assert.equal(recovered.status, 'ready-for-you')
 
     const reason = 'Review publication uncertain. Check GitHub before reconcile --approve.'

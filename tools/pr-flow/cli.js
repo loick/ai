@@ -84,6 +84,15 @@ const help = `pr-flow
   insights [--repo owner/repo | --org owner | --company name] [--since 30d]
   migrate-history
   sync [--config]`
+function pendingOperation(p) {
+  if (p.retryOperation && p.retryOperation !== 'GitHub connection') return p.retryOperation
+  if (p.replyInProgress) return 'Confirming reply delivery'
+  const delivery = p.reviewDraft?.delivery
+  if (delivery?.commentChecks)
+    return 'Verifying draft comments' + (delivery.mismatch ? ' · ' + delivery.mismatch : '')
+  return 'GitHub connection'
+}
+
 function rows() {
   const queue = files(state + '/queue')
     .map((f) => read(f))
@@ -97,16 +106,9 @@ function rows() {
     historyError: read(state + '/history-error.json'),
     prs: tracked.map((p) => ({
       recovery:
-        recovering(p.key) ||
+        recovering(p.key, 5000) ||
         (p.pollRetry || p.readRetry
-          ? {
-              operation: p.replyInProgress
-                ? 'Confirming reply delivery'
-                : p.reviewDraft?.delivery?.commentChecks
-                  ? 'Verifying draft comments'
-                  : 'GitHub connection',
-              waiting: true,
-            }
+          ? { operation: pendingOperation(p), waiting: true }
           : null),
       humanReview: humanReview(p),
       initiative: p.initiative,

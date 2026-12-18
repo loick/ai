@@ -1,3 +1,5 @@
+import { setTimeout as sleep } from 'node:timers/promises'
+import { incident } from './diagnostics.js'
 import { readWithRetry, retryAfterTransport, verifiedWrite } from './recovery.js'
 import { dependencies, splitDiff } from './review-context.js'
 import { fileURLToPath } from 'node:url'
@@ -296,6 +298,8 @@ function publicationContext(s, c, paths) {
   )
 }
 
+const draftDelays = [1500, 3500]
+
 export async function sendDraft(p, c, saveNow) {
   const draft = p.reviewDraft
   const { revision, ids, body, round, context } = draft
@@ -372,15 +376,29 @@ export async function sendDraft(p, c, saveNow) {
   check(/^\d+$/.test(id) && (!delivery.id || delivery.id === id), 'Unexpected pending review on GitHub.')
   if (delivery.submitted) return waitForReview(p, delivery)
   delivery.id = id
-  if (!(await draftCommentsMatch(p, endpoint + '/' + id, body.comments ?? []))) {
-    // Re-read the same draft on later polls, revalidating its revision each time.
+  const mismatch = await checkDraftComments(p, endpoint + '/' + id, body.comments ?? [])
+  if (mismatch) {
+    delivery.mismatch = mismatch
+    // Re-enter through the full snapshot checks. Never submit using a pre-delay revision.
+    const retries = delivery.quickRetries || 0
+    if (!delivery.commentChecks && retries < draftDelays.length) {
+      delivery.quickRetries = retries + 1
+      await sleep(draftDelays[retries])
+      return sendDraft(p, c, saveNow)
+    }
     delivery.commentChecks = (delivery.commentChecks || 0) + 1
-    check(
-      delivery.commentChecks < 3,
-      'Pending review comments still differ after 3 checks. Inspect the draft on GitHub.',
-    )
+    const error = Error('Pending review still differs (' + mismatch + '). Inspect the draft on GitHub.')
+    const attempts = retries + delivery.commentChecks
+    await incident(error, 'verify draft comments', false, attempts, p.key, mismatch)
+    if (delivery.commentChecks >= 3) throw error
     p.pollRetry = true
     return null
+  }
+  if (delivery.mismatch) {
+    const attempts = (delivery.quickRetries || 0) + (delivery.commentChecks || 0) + 1
+    await incident(null, 'verify draft comments', true, attempts, p.key, delivery.mismatch)
+    delete delivery.quickRetries
+    delete delivery.mismatch
   }
   delete delivery.commentChecks
   saveNow()
@@ -431,12 +449,29 @@ async function postReview(p, endpoint, body) {
   }
 }
 
-async function draftCommentsMatch(p, endpoint, expected) {
+async function checkDraftComments(p, endpoint, expected) {
   const pages = await readWithRetry('read pending review comments', async () =>
     JSON.parse(await run('gh', ['api', '--paginate', '--slurp', endpoint + '/comments'], { cwd: p.root })),
   )
-  const signatures = (items) =>
-    items.map((item) => JSON.stringify([item.path, item.line ?? item.original_line, item.body])).sort()
   check(Array.isArray(pages) && pages.every(Array.isArray), 'Invalid pending review response')
-  return JSON.stringify(signatures(pages.flat())) === JSON.stringify(signatures(expected))
+  return draftMismatch(expected, pages.flat())
+}
+
+// Compare multisets so ordering is irrelevant but duplicates and moved bodies still count.
+// Only fixed categories leave this function, never source paths or comment text.
+export function draftMismatch(expected, actual) {
+  if (actual.length < expected.length) return 'missing comments'
+  if (actual.length > expected.length) return 'extra comments'
+  const signatures = (items, size) =>
+    items.map((item) =>
+      JSON.stringify([item.path, item.line ?? item.original_line, item.body].slice(0, size)),
+    ).sort()
+  const matches = (size) => {
+    const wanted = signatures(expected, size)
+    return signatures(actual, size).every((value, i) => value === wanted[i])
+  }
+  if (matches(3)) return null
+  if (!matches(1)) return 'file mismatch'
+  if (!matches(2)) return 'line mismatch'
+  return 'body mismatch'
 }

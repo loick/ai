@@ -1,5 +1,5 @@
 import { incident } from './diagnostics.js'
-import { failureKind, gh, isRetryableOnPoll, withRecovery } from './recovery.js'
+import { failureKind, gh, pollOperation, withRecovery } from './recovery.js'
 import { sendDraft, publishReview, reviewPolicy, revisionId } from './review-publication.js'
 import { progress, originSession, summarize } from './progress.js'
 import fs from 'node:fs'
@@ -636,6 +636,7 @@ async function pollPR(key, manual) {
       p.synced = Date.now()
       delete p.readRetry
       delete p.pollRetry
+      delete p.retryOperation
       if (s.closed) {
         fs.rmSync(state + '/requests/' + hash(key), { recursive: true, force: true })
         progress(p, c, s.closed)
@@ -685,8 +686,12 @@ async function pollPR(key, manual) {
       if (e.code === 'ENOENT' && missingCheckout(p, c)) return
       await incident(e, 'watcher ' + (p.status || 'poll'), false, 1, key)
       p.error = e.message
-      if (isRetryableOnPoll(e)) p.pollRetry = true
-      else {
+      const operation = pollOperation(e)
+      if (operation) {
+        p.pollRetry = true
+        p.retryOperation = operation
+      } else {
+        delete p.retryOperation
         delete p.readRetry
         delete p.pollRetry
         stop(p, e.message, 'error')

@@ -18,6 +18,7 @@ test('two delayed retries recover, scoped to one PR, with a retained private rep
   })
   let attempts = 0
   const delays = []
+  let firstRetry
   const value = await withRecovery(key, () =>
     readWithRetry(
       'PR snapshot',
@@ -27,7 +28,11 @@ test('two delayed retries recover, scoped to one PR, with a retained private rep
       },
       (ms) => {
         delays.push(ms)
-        assert.equal(recovering(key).attempt, attempts + 1)
+        const active = recovering(key)
+        firstRetry ??= active.since
+        assert.equal(active.since, firstRetry)
+        assert.equal(active.attempt, attempts + 1)
+        assert.equal(recovering(key, 5000), null)
         assert.equal(recovering('other/repo#5'), null)
       },
     ),

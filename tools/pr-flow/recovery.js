@@ -5,21 +5,22 @@ import { state, save, hash, run, read, alive } from './store.js'
 import { incident } from './diagnostics.js'
 
 const context = new AsyncLocalStorage()
-const retryOnPoll = new WeakSet()
-export const isRetryableOnPoll = (error) => retryOnPoll.has(error)
+const retryOnPoll = new WeakMap()
+export const pollOperation = (error) => retryOnPoll.get(error)
 export const withRecovery = (key, fn) => context.run(key, fn)
 export const recoveryFile = (key) => state + '/recovering/' + hash(key) + '.json'
-export function recovering(key) {
+export function recovering(key, minAge = 0) {
   const item = read(recoveryFile(key))
-  return item && alive(item.pid) && Date.now() < item.until ? item : null
+  const now = Date.now()
+  return item && now - item.since >= minAge && now < item.until && alive(item.pid) ? item : null
 }
 
-function show(operation, attempt) {
+function show(operation, attempt, since = Date.now()) {
   const key = context.getStore()
   if (!key) return () => {}
   const file = recoveryFile(key)
   try {
-    save(file, { operation, attempt, pid: process.pid, until: Date.now() + 120000 })
+    save(file, { operation, attempt, since, pid: process.pid, until: Date.now() + 120000 })
   } catch {
     return () => {}
   }
@@ -47,13 +48,14 @@ export function failureKind(error) {
 
 export function retryAfterTransport(error) {
   const retryable = ['transport', 'incomplete-response'].includes(failureKind(error))
-  if (retryable) retryOnPoll.add(error)
+  if (retryable) retryOnPoll.set(error, 'GitHub connection')
   return retryable
 }
 
 // Only explicitly classified, side-effect-free operations enter this loop.
 export async function readWithRetry(operation, fn, delay = sleep) {
   let clear = () => {},
+    since,
     kind
   try {
     for (let attempt = 1; ; attempt++) {
@@ -64,12 +66,13 @@ export async function readWithRetry(operation, fn, delay = sleep) {
         kind = failureKind(error)
         const retryable = ['transport', 'incomplete-response'].includes(kind)
         if (attempt === 3 || !retryable) {
-          if (retryable) retryOnPoll.add(error)
+          if (retryable) retryOnPoll.set(error, operation)
           await incident(error, operation, false, attempt, context.getStore(), kind)
           throw error
         }
         clear()
-        clear = show(operation, attempt + 1)
+        since ??= Date.now()
+        clear = show(operation, attempt + 1, since)
         await delay(attempt === 1 ? 1500 : 3500)
         continue
       }
@@ -93,8 +96,8 @@ export function gh(cwd, ...args) {
   if (!safe) return invoke()
   const name = graphql
     ? query.includes('mergeQueue(branch:')
-      ? 'merge queue lookup'
-      : 'PR snapshot'
+      ? 'GraphQL merge queue lookup'
+      : 'GraphQL PR snapshot'
     : command
   return readWithRetry(name, async () => {
     const raw = await invoke()
