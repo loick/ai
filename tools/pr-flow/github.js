@@ -1,6 +1,13 @@
 import { gh, readWithRetry, verifiedWrite } from './recovery.js'
 import { git, check, files, state, hash } from './store.js'
 const comments = 'id body updatedAt author { login __typename }'
+const connection = (field, fields, before = '') =>
+  `${field}(last:100${before}){totalCount pageInfo{hasPreviousPage startCursor} nodes{${fields}}}`
+const discussionFields = {
+  comments,
+  reviews: comments + ' state',
+  reviewThreads: 'id isResolved path line ' + connection('comments', comments),
+}
 const query = `query($owner:String!,$repo:String!,$number:Int!){
  viewer{login}
  repository(owner:$owner,name:$repo){pullRequest(number:$number){
@@ -9,29 +16,75 @@ const query = `query($owner:String!,$repo:String!,$number:Int!){
  commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:1){
    checkRunCountsByState{state count} statusContextCountsByState{state count}
  } }}}}
- comments(last:100){totalCount nodes{${comments}}}
- reviews(last:100){totalCount nodes{${comments} state}}
- reviewThreads(last:100){totalCount nodes{id isResolved path line comments(last:100){totalCount nodes{${comments}}}}}
+ ${Object.entries(discussionFields)
+   .map(([field, fields]) => connection(field, fields))
+   .join('\n')}
  }}}
 `
+
+async function readDiscussion(p, query, variables) {
+  const args = Object.entries(variables).flatMap(([name, value]) => [
+    typeof value === 'number' ? '-F' : '-f',
+    name + '=' + value,
+  ])
+  const result = JSON.parse(await gh(p.root, 'api', 'graphql', '-f', 'query=' + query, ...args))
+  return check(!result.errors?.length && result.data, 'Incomplete GitHub discussion')
+}
+
+async function completeDiscussion(p, login, pr, owner, field) {
+  const group = owner[field]
+  let info = group.pageInfo
+  const cursors = new Set()
+  const type = owner === pr ? 'PullRequest' : 'PullRequestReviewThread'
+  while (info?.hasPreviousPage) {
+    const before = info.startCursor
+    check(
+      before && !cursors.has(before) && group.nodes.length < group.totalCount,
+      'Invalid pagination cursor',
+    )
+    cursors.add(before)
+    const page = `query($pr:ID!,$id:ID!,$before:String!){
+      viewer{login}
+      revision:node(id:$pr){...on PullRequest{state headRefOid baseRefOid}}
+      node(id:$id){...on ${type}{${connection(field, discussionFields[field], ',before:$before')}}}
+    }`
+    const data = await readDiscussion(p, page, { pr: pr.id, id: owner.id, before })
+    const prior = data.node?.[field]
+    check(
+      data.viewer?.login === login &&
+        data.revision?.state === 'OPEN' &&
+        data.revision.headRefOid === pr.headRefOid &&
+        data.revision.baseRefOid === pr.baseRefOid &&
+        prior?.totalCount === group.totalCount,
+      'PR changed during pagination',
+    )
+    check(
+      prior.nodes?.length && typeof prior.pageInfo?.hasPreviousPage === 'boolean',
+      'Incomplete pagination page',
+    )
+    group.nodes.unshift(...prior.nodes)
+    info = prior.pageInfo
+  }
+  check(group.nodes.length === group.totalCount, 'Incomplete pagination for ' + field.toLowerCase())
+  if (cursors.size)
+    check(
+      new Set(group.nodes.map((node) => node.id)).size === group.totalCount,
+      'Duplicate pagination result',
+    )
+}
+
+async function findThread(p, login, pr, id) {
+  const threads = pr.reviewThreads.nodes
+  const recent = threads.find((thread) => thread.id === id)
+  if (recent) return recent
+  await completeDiscussion(p, login, pr, pr, 'reviewThreads')
+  return threads.find((thread) => thread.id === id)
+}
+
 export const marker = '🤖 PR Flow · '
 export async function snapshot(p, verify) {
   const [owner, repo] = p.repo.split('/')
-  const data = JSON.parse(
-    await gh(
-      p.root,
-      'api',
-      'graphql',
-      '-f',
-      'query=' + query,
-      '-f',
-      'owner=' + owner,
-      '-f',
-      'repo=' + repo,
-      '-F',
-      'number=' + p.number,
-    ),
-  ).data
+  const data = await readDiscussion(p, query, { owner, repo, number: p.number })
   const pr = check(data?.repository?.pullRequest, 'PR unavailable')
   check(['OPEN', 'CLOSED', 'MERGED'].includes(pr.state), 'Unexpected GitHub state')
   if (pr.state !== 'OPEN')
@@ -41,6 +94,10 @@ export async function snapshot(p, verify) {
     'Only your same-repository PRs are supported',
   )
   if (verify) return verify(pr, data.viewer.login)
+  for (const field of Object.keys(discussionFields))
+    await completeDiscussion(p, data.viewer.login, pr, pr, field)
+  for (const thread of pr.reviewThreads.nodes)
+    await completeDiscussion(p, data.viewer.login, pr, thread, 'comments')
   const events = []
   const flowReviews = [],
     cleanFlowReviews = [],
@@ -80,10 +137,6 @@ export async function snapshot(p, verify) {
     })
   }
   function add(group, thread) {
-    check(
-      group.totalCount === group.nodes.length,
-      'Discussion exceeds pagination limit. Inspect manually.',
-    )
     for (const c of group.nodes) {
       const mine = c.author?.login === data.viewer.login
       const automated =
@@ -119,7 +172,6 @@ export async function snapshot(p, verify) {
   }
   add(pr.comments)
   add(pr.reviews)
-  check(pr.reviewThreads.nodes.length === pr.reviewThreads.totalCount, 'Too many threads')
   const open = pr.reviewThreads.nodes.filter((t) => !t.isResolved)
   for (const t of open) add(t.comments, t)
   const manualThreads = [
@@ -231,11 +283,13 @@ export async function reply(p, event, body) {
     '<!-- pr-flow-response:' + hash(JSON.stringify([event.id, body])).slice(0, 24) + ' -->'
   const message = marker + body + '\n\n' + token
   const confirm = () =>
-    snapshot(p, (pr, login) => {
-      const comments = event.thread
-        ? pr.reviewThreads.nodes.find((t) => t.id === event.thread)?.comments
-        : pr.comments
-      return comments?.nodes.some((c) => c.author?.login === login && c.body?.endsWith(token))
+    snapshot(p, async (pr, login) => {
+      const owner = event.thread ? await findThread(p, login, pr, event.thread) : pr
+      if (!owner) return false
+      const matches = (c) => c.author?.login === login && c.body?.endsWith(token)
+      if (owner.comments.nodes.some(matches)) return true
+      await completeDiscussion(p, login, pr, owner, 'comments')
+      return owner.comments.nodes.some(matches)
     })
   if (!event.thread) {
     await verifiedWrite(
@@ -280,7 +334,7 @@ export async function resolve(p, id) {
         '-f',
         'id=' + id,
       ),
-    () => snapshot(p, (pr) => pr.reviewThreads.nodes.some((t) => t.id === id && t.isResolved)),
+    () => snapshot(p, async (pr, login) => (await findThread(p, login, pr, id))?.isResolved),
   )
 }
 export async function ciEvidence(p, s) {

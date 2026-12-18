@@ -241,7 +241,7 @@ GitHub reads get at most three attempts for truncated JSON and temporary network
 
 ## Verification
 
-Run `npm ci` and `npm test` in tools/pr-flow. Fixtures use temporary repositories, an isolated HOME for installation, fake model CLIs, and fake GitHub. No live accounts are needed. Exercise real service versions and hooks on a disposable draft before enabling unattended writes. GitHub discussions over 100 items per connection and single lines or file headers exceeding the diff budget require manual handling.
+Run `npm ci` and `npm test` in tools/pr-flow. Fixtures use temporary repositories, an isolated HOME for installation, fake model CLIs, and fake GitHub. No live accounts are needed. Exercise real service versions and hooks on a disposable draft before enabling unattended writes. The watcher reads GitHub discussions in pages of 100 and stops on incomplete or inconsistent pages. Single lines or file headers exceeding the diff budget require manual handling.
 
 ### Reviewer outcomes
 

@@ -8,7 +8,7 @@ after(() => fs.rmSync(home, { recursive: true, force: true }))
 process.env.PR_FLOW_HOME = home
 process.env.PATH = home + path.delimiter + process.env.PATH
 const { addedLines, verified, payload, reviewPolicy } = await import('../review-publication.js')
-const { snapshot, advance } = await import('../github.js')
+const { snapshot, advance, resolve } = await import('../github.js')
 const { processSnapshot } = await import('../watcher.js')
 const { config, save, read, git } = await import('../store.js')
 const group = (nodes) => ({ nodes, totalCount: nodes.length })
@@ -78,7 +78,12 @@ fake(
   'gh',
   `
 const pr=JSON.parse(fs.readFileSync(home+'/pr.json')),author={login:'me'}
-if(process.argv.some(arg=>arg.includes('mergeQueue(branch:'))){
+const before=process.argv.find(arg=>arg.startsWith('before='))?.slice(7)
+if(before){
+ const {id,field,page,head}=pr.pages[before]
+ if(!process.argv.includes('pr='+pr.id)||!process.argv.includes('id='+id)||!process.argv.some(arg=>arg.includes(field+'(last:100,before:$before)')))process.exit(1)
+ log({data:{viewer:author,revision:{...pr,headRefOid:head??pr.headRefOid},node:{[field]:page}}})
+}else if(process.argv.some(arg=>arg.includes('mergeQueue(branch:'))){
  log({data:{repository:{mergeQueue:pr.queue}}})
 }else if(process.argv.some(arg=>arg.includes('enqueuePullRequest'))){
  if(!process.argv.includes('id=PR42')||!process.argv.includes('head=new')||pr.rejectQueue)process.exit(1)
@@ -96,6 +101,7 @@ if(process.argv.some(arg=>arg.includes('mergeQueue(branch:'))){
  if(thread.isResolved) throw Error("Thread already resolved")
  thread.isResolved=true
  fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
+ if(pr.loseResolveResponse){console.error('Connection reset by peer');process.exit(1)}
  log({data:{resolveReviewThread:{thread:{isResolved:true}}}})
 }else if(process.argv.includes('POST')){
  const r=JSON.parse(input)
@@ -651,6 +657,80 @@ test('moving main preserves replies only for disjoint changes', async () => {
     assert.equal(read(home + '/pr.json').reviewThreads.nodes[0].isResolved, file === 'notes')
     assert.equal(p.seen.length, file === 'notes' ? 1 : 0)
   }
+})
+
+test('pagination reads three pages in order and rejects inconsistent discussions', async () => {
+  const p = { root: home, repo: 'acme/demo', number: 42 }
+  const peer = { login: 'peer', __typename: 'User' }
+  const comment = (id) => ({ id, author: peer, body: id, updatedAt: 'now' })
+  const review = (index, state = 'COMMENTED') => ({ ...comment('r' + index), state })
+  const page = (totalCount, nodes, startCursor) => ({
+    totalCount,
+    nodes,
+    pageInfo: { hasPreviousPage: Boolean(startCursor), startCursor },
+  })
+  const older = (id, field, page) => ({ id, field, page })
+  const reviews = Array.from({ length: 201 }, (_, index) => review(index))
+  reviews[0].state = 'CHANGES_REQUESTED'
+  reviews[200].state = 'APPROVED'
+  const thread = { id: 'old', comments: page(2, [comment('reply')], 'history') }
+  const pr = {
+    id: 'pr',
+    state: 'OPEN',
+    author: { login: 'me' },
+    headRefOid: 'new',
+    baseRefOid: 'base',
+    commits: { nodes: [] },
+    comments: page(2, [comment('new comment')], 'comments'),
+    reviews: page(201, reviews.slice(101), 'recent'),
+    reviewThreads: page(2, [{ id: 'latest', isResolved: true, comments: group([]) }], 'threads'),
+    pages: {
+      comments: older('pr', 'comments', page(2, [comment('old comment')])),
+      recent: older('pr', 'reviews', page(201, reviews.slice(1, 101), 'oldest')),
+      oldest: older('pr', 'reviews', page(201, reviews.slice(0, 1))),
+      threads: older('pr', 'reviewThreads', page(2, [thread])),
+      history: older('old', 'comments', page(2, [comment('root')])),
+    },
+  }
+  save(home + '/pr.json', pr)
+  const s = await snapshot(p)
+  assert.deepEqual(s.events.map((event) => event.body), [
+    'old comment',
+    'new comment',
+    ...reviews.map((item) => item.body),
+    'root',
+    'reply',
+  ])
+  assert.deepEqual(s.approvals, ['peer'])
+  assert.deepEqual(s.manualThreads, ['old'])
+
+  pr.pages.oldest.head = 'moved'
+  save(home + '/pr.json', pr)
+  await assert.rejects(snapshot(p), /changed during pagination/)
+  delete pr.pages.oldest.head
+  pr.pages.recent.page.pageInfo.startCursor = 'recent'
+  save(home + '/pr.json', pr)
+  await assert.rejects(snapshot(p), /Invalid pagination cursor/)
+  pr.pages.recent.page.pageInfo.startCursor = 'oldest'
+  pr.pages.oldest.page.nodes[0] = reviews[1]
+  save(home + '/pr.json', pr)
+  await assert.rejects(snapshot(p), /Duplicate pagination result/)
+})
+
+test('a lost thread resolution response can be confirmed without paging unrelated reviews', async () => {
+  const p = { root: home, repo: 'acme/demo', key: 'acme/demo#42', number: 42 }
+  const pr = {
+    state: 'OPEN',
+    author: { login: 'me' },
+    comments: group([]),
+    reviews: { ...group([]), totalCount: 101, pageInfo: { hasPreviousPage: true } },
+    reviewThreads: group([{ id: 'resolved', isResolved: false, comments: group([]) }]),
+    loseResolveResponse: true,
+  }
+  save(home + '/pr.json', pr)
+  await assert.rejects(snapshot(p), /Invalid pagination cursor/)
+  await resolve(p, 'resolved')
+  assert.equal(read(home + '/pr.json').reviewThreads.nodes[0].isResolved, true)
 })
 
 test('human participation reserves the whole thread even after a bot reply was staged', async () => {
