@@ -290,6 +290,80 @@ export function needsReply(event) {
 const responseToken = (event, body) =>
   '<!-- pr-flow-response:' + hash(JSON.stringify([event.id, body])).slice(0, 24) + ' -->'
 
+const responseBody = (event, body) => marker + body + '\n\n' + responseToken(event, body)
+
+// Verify the whole batch before changing local state. The watcher owns all writes.
+export async function reconcileReplies(p, session) {
+  check(session && p.session === session, 'Expected original session')
+  const batch = check(p.pending, 'Missing response batch')
+  check(
+    p.replyInProgress && !p.task && !p.pendingPush && !p.publishing && !p.paused && !p.disagreement,
+    'Conflicting pending work',
+  )
+  const messages = batch.messages.filter((m) => m.event.thread)
+  const expected = new Map(messages.map((m) => [m.event.thread, m]))
+  check(
+    expected.size === messages.length && messages.some((m) => m.event.id === p.replyInProgress),
+    'Unexpected interrupted reply',
+  )
+  const seen = new Set(p.seen)
+  const verified = await snapshot(p, async (pr, login) => {
+    check(
+      pr.headRefOid === batch.head &&
+        pr.baseRefOid === batch.base &&
+        pr.headRefName === batch.branch &&
+        pr.baseRefName === batch.baseBranch &&
+        !pr.mergeQueueEntry &&
+        !pr.autoMergeRequest,
+      'Revision changed before response',
+    )
+    await completeDiscussion(p, login, pr, pr, 'reviews')
+    check(
+      !pr.reviews.nodes.some((r) => r.state === 'PENDING' && r.author?.login === login),
+      'Pending review',
+    )
+    await completeDiscussion(p, login, pr, pr, 'reviewThreads')
+    for (const thread of pr.reviewThreads.nodes) {
+      if (thread.isResolved) {
+        expected.delete(thread.id)
+        continue
+      }
+      const { event, body } = check(expected.get(thread.id), 'New open thread')
+      expected.delete(thread.id)
+      await completeDiscussion(p, login, pr, thread, 'comments')
+      const [root, ...responses] = thread.comments.nodes
+      check(
+        root &&
+          root.id + ':' + root.updatedAt === event.id &&
+          root.body === event.body &&
+          root.pullRequestReview?.state !== 'PENDING' &&
+          (event.flowFinding
+            ? root.author?.login === login
+            : root.author?.__typename === 'Bot' && root.author.login === event.author),
+        'Changed feedback in response batch',
+      )
+      if (!responses.length) {
+        check(!seen.has(event.id), 'Missing previously confirmed reply')
+        continue
+      }
+      const [response] = responses
+      check(
+        responses.length === 1 &&
+          response.author?.login === login &&
+          response.pullRequestReview?.state !== 'PENDING' &&
+          response.body === responseBody(event, body) &&
+          (seen.has(event.id) || event.id === p.replyInProgress),
+        'Unexpected reply in response batch',
+      )
+      seen.add(event.id)
+    }
+    return expected.size === 0
+  })
+  check(verified, 'Incomplete response batch or closed PR')
+  p.seen = [...seen]
+  delete p.replyInProgress
+}
+
 export function replyPublished(p, event, body) {
   const token = responseToken(event, body)
   return snapshot(p, async (pr, login) => {
@@ -305,7 +379,7 @@ export function replyPublished(p, event, body) {
 export async function reply(p, event, body) {
   check(!manualFeedback(p.snapshot, event), 'Human review requires manual handling')
   check(needsReply(event), 'Standalone bot reports are internal only')
-  const message = marker + body + '\n\n' + responseToken(event, body)
+  const message = responseBody(event, body)
   const confirm = () => replyPublished(p, event, body)
   if (!event.thread) {
     await verifiedWrite(

@@ -37,7 +37,7 @@ import {
   jobFile,
 } from './watcher.js'
 import { localReview, publishedReview, local, publish } from './publish.js'
-import { snapshot, fetchRefs, humanReview, manualFeedback } from './github.js'
+import { snapshot, fetchRefs, humanReview, manualFeedback, reconcileReplies } from './github.js'
 import { restack } from './corrections.js'
 import { migrateMemory } from './memory.js'
 import { sync, insights, recall, remember } from './history.js'
@@ -207,6 +207,22 @@ async function control(key) {
           break
         case 'reconcile':
           check(opt.approve, 'Inspect remote results then pass --approve')
+          if (p.replyInProgress) {
+            const interrupted = check(
+              p.pending?.messages.find(({ event }) => event.id === p.replyInProgress),
+              'Missing interrupted reply',
+            )
+            if (interrupted.event.thread) {
+              await reconcileReplies(p, sessionFor(opt.session))
+              p.block = null
+              break
+            }
+          }
+          // A delayed second approval must not discard a batch already resumed.
+          check(
+            p.block || p.replyInProgress || !p.pending?.messages.some((m) => m.event.thread),
+            'Thread replies already in progress',
+          )
           delete p.task
           if (!p.publishing && !p.reviewDraft?.delivery) delete p.pending
           if (p.reviewDraft?.delivery) p.reviewDraft.delivery = { creates: 0 }

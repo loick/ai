@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -8,7 +9,7 @@ after(() => fs.rmSync(home, { recursive: true, force: true }))
 process.env.PR_FLOW_HOME = home
 process.env.PATH = home + path.delimiter + process.env.PATH
 const { addedLines, verified, payload, reviewPolicy } = await import('../review-publication.js')
-const { snapshot, advance, resolve } = await import('../github.js')
+const { snapshot, advance, resolve, reply, reconcileReplies } = await import('../github.js')
 const { jobFile, persist, processSnapshot, tickOne } = await import('../watcher.js')
 const { config, save, read, git, hash } = await import('../store.js')
 const group = (nodes) => ({ nodes, totalCount: nodes.length })
@@ -992,5 +993,147 @@ test('human participation reserves the whole thread even after a bot reply was s
   assert.deepEqual(
     p.task.events.map((e) => e.thread),
     ['bot'],
+  )
+})
+
+async function interruptedReplies(delivered) {
+  const author = { login: 'automation', __typename: 'Bot' }
+  const pr = {
+    state: 'OPEN',
+    author: { login: 'me' },
+    headRefOid: 'new',
+    baseRefOid: 'base',
+    headRefName: 'topic',
+    baseRefName: 'main',
+    commits: { nodes: [] },
+    comments: group([]),
+    reviews: group([]),
+    reviewThreads: group(
+      ['first', 'uncertain', 'last'].map((id) => ({
+        id,
+        isResolved: false,
+        comments: group([{ id, author, body: id, updatedAt: 'now' }]),
+      })),
+    ),
+  }
+  save(home + '/pr.json', pr)
+  const p = {
+    root: home,
+    repo: 'acme/demo',
+    key: 'acme/demo#42',
+    number: 42,
+    branch: 'topic',
+    requests: [],
+    session: 'original',
+    seen: [],
+    status: 'needs-attention',
+    block: 'Connection reset by peer',
+    blockKind: 'error',
+  }
+  const s = await snapshot(p)
+  const messages = s.events.map((event) => ({ event, body: 'Fixed ' + event.body }))
+  p.pending = {
+    head: s.head,
+    base: s.base,
+    branch: s.branch,
+    baseBranch: s.baseBranch,
+    messages,
+    requests: [],
+  }
+  p.seen.push(messages[0].event.id)
+  p.replyInProgress = messages[1].event.id
+  for (const { event, body } of messages.slice(0, delivered ? 2 : 1)) await reply(p, event, body)
+  return p
+}
+
+test('approved CLI reconciliation preserves the batch and the watcher replies exactly once', async (t) => {
+  const settings = home + '/config/config.yaml'
+  save(settings, { watcher: { auto_start: false } })
+  t.after(() => fs.rmSync(settings))
+  for (const delivered of [false, true]) {
+    const p = await interruptedReplies(delivered)
+    const file = jobFile(p.key)
+    persist(p)
+    const before = read(home + '/pr.json')
+    const reconcile = (session, ...flags) =>
+      execFileSync(process.execPath, ['cli.js', 'reconcile', p.key, ...flags], {
+        cwd: new URL('../', import.meta.url),
+        env: { ...process.env, CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: session },
+        stdio: 'pipe',
+      })
+    const blocked = read(file)
+    assert.throws(() => reconcile('original'), /approve/)
+    assert.throws(() => reconcile('other', '--approve'), /session/)
+    assert.deepEqual(read(file), blocked)
+    reconcile('original', '--approve')
+    assert.deepEqual(read(home + '/pr.json'), before)
+    const resumed = read(file)
+    assert.equal(resumed.block, null)
+    assert.equal(resumed.replyInProgress, undefined)
+    assert.equal(resumed.seen.length, delivered ? 2 : 1)
+    assert.deepEqual(resumed.pending, blocked.pending)
+    assert.throws(() => reconcile('original', '--approve'), /already in progress/)
+    assert.deepEqual(read(file), resumed)
+    await tickOne(p.key, true)
+    assert.equal(read(file).pending, undefined)
+    const threads = read(home + '/pr.json').reviewThreads.nodes
+    for (const thread of threads) {
+      assert.equal(thread.isResolved, true)
+      assert.equal(thread.comments.totalCount, 2)
+      assert.match(thread.comments.nodes[1].body, /pr-flow-response:/)
+    }
+    fs.unlinkSync(file)
+  }
+})
+
+test('thread reconciliation rejects changed revisions, feedback and ambiguous deliveries atomically', async () => {
+  const p = await interruptedReplies(true)
+  const original = structuredClone(p)
+  const before = read(home + '/pr.json')
+  for (const change of [
+    (pr) => (pr.state = 'CLOSED'),
+    (pr) => (pr.headRefOid = 'other'),
+    (pr) => (pr.baseRefOid = 'other'),
+    (pr) => (pr.headRefName = 'other'),
+    (pr) => (pr.baseRefName = 'other'),
+    (pr) => (pr.mergeQueueEntry = { position: 1 }),
+    (pr) => (pr.autoMergeRequest = {}),
+    (pr) => (pr.reviews = group([{ author: { login: 'me' }, state: 'PENDING' }])),
+    (pr) => (pr.reviewThreads.nodes[2].comments.nodes[0].body = 'edited'),
+    (pr) => {
+      const first = pr.reviewThreads.nodes[0]
+      first.comments = group([first.comments.nodes[0]])
+    },
+    (pr) => (pr.reviewThreads.nodes[1].comments.nodes[1].author = { login: 'other' }),
+    (pr) => (pr.reviewThreads.nodes[1].comments.nodes[1].body = 'different'),
+    (pr) => (pr.reviewThreads.nodes[1].comments.nodes[1].pullRequestReview = { state: 'PENDING' }),
+    (pr) => {
+      const t = pr.reviewThreads.nodes[1]
+      t.comments = group([...t.comments.nodes, t.comments.nodes[1]])
+    },
+    (pr) => (pr.reviewThreads = group(pr.reviewThreads.nodes.slice(0, 2))),
+    (pr) => (pr.reviewThreads = group([...pr.reviewThreads.nodes, { id: 'new', isResolved: false }])),
+  ]) {
+    const changed = structuredClone(before)
+    change(changed)
+    save(home + '/pr.json', changed)
+    await assert.rejects(reconcileReplies(p, 'original'))
+    assert.deepEqual(p, original)
+    assert.deepEqual(read(home + '/pr.json'), changed)
+  }
+})
+
+test('reconciliation leaves independently resolved threads alone', async () => {
+  const p = await interruptedReplies(false)
+  const pr = read(home + '/pr.json')
+  pr.reviewThreads.nodes[1].isResolved = true
+  save(home + '/pr.json', pr)
+  await reconcileReplies(p, 'original')
+  p.block = null
+  await processSnapshot(p, await snapshot(p), config(), () => {})
+  const threads = read(home + '/pr.json').reviewThreads.nodes
+  assert.deepEqual(
+    threads.map((t) => [t.isResolved, t.comments.totalCount]),
+    [[true, 2], [true, 1], [true, 2]],
   )
 })
