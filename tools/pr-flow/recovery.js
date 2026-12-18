@@ -97,7 +97,9 @@ export function gh(cwd, ...args) {
   const name = graphql
     ? query.includes('mergeQueue(branch:')
       ? 'GraphQL merge queue lookup'
-      : 'GraphQL PR snapshot'
+      : query.startsWith('query=query DraftComments(')
+        ? 'GraphQL draft comments'
+        : 'GraphQL PR snapshot'
     : command
   return readWithRetry(name, async () => {
     const raw = await invoke()

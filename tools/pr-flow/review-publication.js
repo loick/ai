@@ -1,10 +1,10 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { incident } from './diagnostics.js'
-import { readWithRetry, retryAfterTransport, verifiedWrite } from './recovery.js'
+import { retryAfterTransport, verifiedWrite } from './recovery.js'
 import { dependencies, splitDiff } from './review-context.js'
 import { fileURLToPath } from 'node:url'
 import { check, hash, run, git } from './store.js'
-import { marker, snapshot } from './github.js'
+import { draftComments, marker, snapshot } from './github.js'
 import { infer } from './review.js'
 import { progress } from './progress.js'
 
@@ -376,7 +376,7 @@ export async function sendDraft(p, c, saveNow) {
   check(/^\d+$/.test(id) && (!delivery.id || delivery.id === id), 'Unexpected pending review on GitHub.')
   if (delivery.submitted) return waitForReview(p, delivery)
   delivery.id = id
-  const mismatch = await checkDraftComments(p, endpoint + '/' + id, body.comments ?? [])
+  const mismatch = draftMismatch(body.comments ?? [], await draftComments(p, pending[0]))
   if (mismatch) {
     delivery.mismatch = mismatch
     // Re-enter through the full snapshot checks. Never submit using a pre-delay revision.
@@ -449,22 +449,15 @@ async function postReview(p, endpoint, body) {
   }
 }
 
-async function checkDraftComments(p, endpoint, expected) {
-  const pages = await readWithRetry('read pending review comments', async () =>
-    JSON.parse(await run('gh', ['api', '--paginate', '--slurp', endpoint + '/comments'], { cwd: p.root })),
-  )
-  check(Array.isArray(pages) && pages.every(Array.isArray), 'Invalid pending review response')
-  return draftMismatch(expected, pages.flat())
-}
-
 // Compare multisets so ordering is irrelevant but duplicates and moved bodies still count.
 // Only fixed categories leave this function, never source paths or comment text.
 export function draftMismatch(expected, actual) {
   if (actual.length < expected.length) return 'missing comments'
   if (actual.length > expected.length) return 'extra comments'
+  if (actual.some((item) => !Number.isInteger(item.line))) return 'missing file line'
   const signatures = (items, size) =>
     items.map((item) =>
-      JSON.stringify([item.path, item.line ?? item.original_line, item.body].slice(0, size)),
+      JSON.stringify([item.path, item.line, item.body].slice(0, size)),
     ).sort()
   const matches = (size) => {
     const wanted = signatures(expected, size)

@@ -32,6 +32,60 @@ async function readDiscussion(p, query, variables) {
   return check(!result.errors?.length && result.data, 'Incomplete GitHub discussion')
 }
 
+// A REST diff position cannot identify the file line of a pending comment.
+const draftQuery = `query DraftComments($id:ID!,$after:String){
+  node(id:$id){...on PullRequestReview{
+    id state body commit{oid}
+    comments(first:100,after:$after){
+      totalCount pageInfo{hasNextPage endCursor} nodes{id path line body}
+    }
+  }}
+}`
+
+export async function draftComments(p, review) {
+  check(review.nodeId, 'Missing pending review node ID')
+  const comments = []
+  const ids = new Set()
+  const cursors = new Set()
+  let after, total
+  do {
+    const variables = { id: review.nodeId }
+    if (after) variables.after = after
+    const { node } = await readDiscussion(p, draftQuery, variables)
+    check(
+      node?.id === review.nodeId &&
+        node.state === 'PENDING' &&
+        node.commit?.oid === review.head &&
+        typeof node.body === 'string' &&
+        hash(node.body) === review.bodyHash,
+      'Pending review changed during verification. Inspect the draft on GitHub.',
+    )
+    const page = node.comments
+    total ??= page?.totalCount
+    check(
+      Number.isInteger(total) &&
+        page?.totalCount === total &&
+        Array.isArray(page.nodes) &&
+        typeof page.pageInfo?.hasNextPage === 'boolean',
+      'Inconsistent pending review page',
+    )
+    for (const comment of page.nodes) {
+      check(comment?.id && !ids.has(comment.id), 'Missing or duplicate pending comment ID')
+      ids.add(comment.id)
+      comments.push(comment)
+    }
+    if (!page.pageInfo.hasNextPage) break
+    after = page.pageInfo.endCursor
+    check(
+      after && !cursors.has(after) && page.nodes.length && comments.length < total,
+      'Invalid pending review cursor',
+    )
+    cursors.add(after)
+  } while (after)
+  check(comments.length === total, 'Incomplete pending review comments')
+  return comments
+}
+
 async function completeDiscussion(p, login, pr, owner, field) {
   const group = owner[field]
   let info = group.pageInfo
@@ -186,7 +240,12 @@ export async function snapshot(p, verify) {
   ]
   const pendingReviews = pr.reviews.nodes
     .filter((review) => mine(review) && review.state === 'PENDING')
-    .map((review) => ({ id: review.fullDatabaseId, head: review.commit?.oid, bodyHash: hash(review.body) }))
+    .map((review) => ({
+      id: review.fullDatabaseId,
+      nodeId: review.id,
+      head: review.commit?.oid,
+      bodyHash: hash(review.body),
+    }))
   const rollup = pr.commits.nodes[0]?.commit.statusCheckRollup
   const states = [
     ...(rollup?.contexts?.checkRunCountsByState || []),

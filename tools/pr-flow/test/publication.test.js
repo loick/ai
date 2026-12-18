@@ -9,7 +9,7 @@ after(() => fs.rmSync(home, { recursive: true, force: true }))
 process.env.PR_FLOW_HOME = home
 process.env.PATH = home + path.delimiter + process.env.PATH
 const { addedLines, verified, payload, reviewPolicy, draftMismatch } = await import('../review-publication.js')
-const { snapshot, advance, resolve, reply, reconcileReplies } = await import('../github.js')
+const { snapshot, advance, resolve, reply, reconcileReplies, draftComments } = await import('../github.js')
 const { jobFile, persist, processSnapshot, tickOne } = await import('../watcher.js')
 const { config, save, read, git, hash, files, state } = await import('../store.js')
 const group = (nodes) => ({ nodes, totalCount: nodes.length })
@@ -115,13 +115,24 @@ if(before){
  fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
  if(pr.loseResolveResponse){console.error('Connection reset by peer');process.exit(1)}
  log({data:{resolveReviewThread:{thread:{isResolved:true}}}})
-}else if(process.argv.includes('--slurp')){
+}else if(process.argv.some(arg=>arg.startsWith('query=query DraftComments('))){
+ if(!process.argv.includes('graphql')||!process.argv.some(arg=>arg.includes('nodes{id path line body}')))process.exit(1)
+ const review=pr.reviews.nodes.find(r=>process.argv.includes('id='+r.id))
+ const cursor=process.argv.find(arg=>arg.startsWith('after='))?.slice(6)
+ if(pr.draftPages){
+   log(pr.draftPages[cursor||'first'])
+ }else{
+   const nodes=review.comments.map(({path,line,body},i)=>({id:String(i),path,line,body}))
+   if(fs.existsSync(home+'/lag')){
+     fs.unlinkSync(home+'/lag')
+     nodes.pop()
+   }
+   log({data:{node:{...review,comments:{totalCount:nodes.length,pageInfo:{hasNextPage:false},nodes}}}})
+ }
+}else if(process.argv.some(arg=>arg.endsWith('/comments'))){
  const id=process.argv.find(arg=>arg.endsWith('/comments')).split('/').at(-2)
  const review=pr.reviews.nodes.find(r=>String(r.fullDatabaseId)===id)
- if(fs.existsSync(home+'/lag')){
-   fs.unlinkSync(home+'/lag')
-   log([[]])
- }else log([review.comments])
+ log([review.comments.map(({line,...c})=>({...c,position:155}))])
 }else if(process.argv.some(arg=>arg.endsWith('/events'))){
  const id=process.argv.find(arg=>arg.endsWith('/events')).split('/').at(-2)
  const review=pr.reviews.nodes.find(r=>String(r.fullDatabaseId)===id)
@@ -169,13 +180,56 @@ test('draft diagnostics distinguish counts, files, lines and edited or misplaced
   const a = { path: 'a', line: 1, body: 'first' }
   const b = { path: 'b', line: 2, body: 'second' }
   const expected = [a, b]
-  assert.equal(draftMismatch(expected, [b, { ...a, line: null, original_line: 1 }]), null)
+  assert.equal(draftMismatch(expected, [b, a]), null)
+  assert.equal(draftMismatch(expected, [b, { ...a, line: null, position: 1 }]), 'missing file line')
+  assert.equal(draftMismatch(expected, [b, { ...a, line: undefined }]), 'missing file line')
   assert.equal(draftMismatch(expected, [a]), 'missing comments')
   assert.equal(draftMismatch(expected, [a, b, b]), 'extra comments')
   assert.equal(draftMismatch(expected, [a, a]), 'file mismatch')
   assert.equal(draftMismatch(expected, [a, { ...b, line: 3 }]), 'line mismatch')
   assert.equal(draftMismatch(expected, [a, { ...b, body: 'edit' }]), 'body mismatch')
   assert.equal(draftMismatch(expected, [{ ...a, body: b.body }, { ...b, body: a.body }]), 'body mismatch')
+})
+
+test('draft verification pins the GraphQL review and validates every comment page', async () => {
+  const p = { root: home }
+  const review = { nodeId: 'draft', head: 'head', bodyHash: hash('summary') }
+  const page = (id, next) => ({
+    data: {
+      node: {
+        id: 'draft',
+        state: 'PENDING',
+        body: 'summary',
+        commit: { oid: 'head' },
+        comments: {
+          totalCount: 2,
+          pageInfo: { hasNextPage: Boolean(next), endCursor: next },
+          nodes: [{ id, path: 'example.js', line: 42, body: id }],
+        },
+      },
+    },
+  })
+  const pages = { first: page('a', 'second'), second: page('b') }
+  const load = (draftPages) => {
+    save(home + '/pr.json', { reviews: group([]), draftPages })
+    return draftComments(p, review)
+  }
+  assert.deepEqual((await load(pages)).map((c) => c.id), ['a', 'b'])
+  for (const change of [
+    (node) => (node.id = 'other'),
+    (node) => (node.state = 'COMMENTED'),
+    (node) => (node.body = 'edited'),
+    (node) => (node.commit.oid = 'moved'),
+    (node) => (node.comments.totalCount = 3),
+    (node) => (node.comments.nodes[0].id = 'a'),
+    (node) => (node.comments.nodes = []),
+    (node) => (node.comments.pageInfo = { hasNextPage: true, endCursor: 'second' }),
+  ]) {
+    const changed = structuredClone(pages)
+    change(changed.second.data.node)
+    await assert.rejects(load(changed), /pending/i)
+  }
+  await assert.rejects(load({ ...pages, second: { errors: [{}] } }), /Incomplete GitHub/)
 })
 
 test('one review during CI, recover uncertain writes and return only open GitHub threads to the original agent', async () => {
