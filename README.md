@@ -71,4 +71,4 @@ Use `/pr-feedback <GitHub PR URL>` to watch a PR until it merges and decide on f
 
 ### Secrets
 
-`.env`, `gmail-oauth.keys.json`, and `gmail-oauth.credentials.json` are gitignored and never committed. See `.env.example` for what each var is for.
+`.env` is gitignored and never committed. See `.env.example` for what each var is for.
