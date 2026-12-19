@@ -51,7 +51,7 @@ After downloading remote skills, the installer applies `patches/grilling.patch` 
 
 ### UX Council
 
-`./install.sh` installs the UX Council skill and registers Lazyweb and Duo Gallery in Claude Code and in Codex when its CLI is available. Sign in to Lazyweb on first use. Duo Gallery is free and requires no account. [Lazyweb MCP](https://design.lazyweb.com/mcp) · [Duo Gallery MCP](https://duogallery.io/mcp-server)
+`./install.sh` installs the UX Council skill and registers Lazyweb and Duo Gallery in Claude Code and in Codex when its CLI is available. Lazyweb uses an install token saved in `~/.lazyweb/lazyweb_mcp_token`; no sign-in needed. Duo Gallery is free and requires no account. [Lazyweb MCP](https://design.lazyweb.com/mcp) · [Duo Gallery MCP](https://duogallery.io/mcp-server)
 
 Invoke `$ux-council` in Codex or `/ux-council` in Claude Code. The skill uses Lazyweb for reports on existing screens and Duo Gallery to find complementary iOS references by category or interface pattern. It returns the report link when available and ends with one change to prototype.
 

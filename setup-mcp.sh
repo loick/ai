@@ -56,10 +56,29 @@ add_mcp "chrome-devtools" '{
   "args": ["-y", "chrome-devtools-mcp@latest"]
 }'
 
-add_mcp "lazyweb" '{
-  "type": "http",
-  "url": "https://www.lazyweb.com/mcp"
-}'
+# Lazyweb's OAuth only accepts hosted Claude connectors: local clients send its
+# install token as a Bearer header. The token is minted once and kept out of Git.
+LAZYWEB_TOKEN_FILE="$HOME/.lazyweb/lazyweb_mcp_token"
+if [ ! -s "$LAZYWEB_TOKEN_FILE" ]; then
+  mkdir -p "$(dirname "$LAZYWEB_TOKEN_FILE")"
+  # jq rejects an escape in this response, so node parses it.
+  (umask 077; curl -fsS -X POST https://www.lazyweb.com/api/mcp/install-token \
+    -H "content-type: application/json" \
+    -d "{\"install_channel\":\"curl\",\"install_id\":\"$(uuidgen | tr '[:upper:]' '[:lower:]')\"}" \
+    | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).token||""))' \
+    > "$LAZYWEB_TOKEN_FILE") || rm -f "$LAZYWEB_TOKEN_FILE"
+fi
+LAZYWEB_TOKEN=$(tr -d '[:space:]' < "$LAZYWEB_TOKEN_FILE" 2>/dev/null)
+
+if [ -n "$LAZYWEB_TOKEN" ]; then
+  add_mcp "lazyweb" "$(jq -n --arg auth "Bearer $LAZYWEB_TOKEN" '{
+    type: "http",
+    url: "https://www.lazyweb.com/mcp",
+    headers: { Authorization: $auth }
+  }')"
+else
+  echo "  ✘ Lazyweb token unavailable: MCP 'lazyweb' not configured"
+fi
 
 add_mcp "duo-gallery" '{
   "type": "http",
@@ -67,8 +86,12 @@ add_mcp "duo-gallery" '{
 }'
 
 if command -v codex > /dev/null 2>&1; then
-  if ! codex mcp get lazyweb > /dev/null 2>&1; then
-    codex mcp add lazyweb --url https://www.lazyweb.com/mcp --oauth-client-registration dcr
+  if [ -n "$LAZYWEB_TOKEN" ]; then
+    # codex mcp add cannot set headers: rewrite the table so the token stays current.
+    codex mcp logout lazyweb > /dev/null 2>&1 || true
+    codex mcp remove lazyweb > /dev/null 2>&1 || true
+    printf '\n[mcp_servers.lazyweb]\nurl = "https://www.lazyweb.com/mcp"\nhttp_headers = { Authorization = "Bearer %s" }\n' \
+      "$LAZYWEB_TOKEN" >> "${CODEX_HOME:-$HOME/.codex}/config.toml"
   fi
   if ! codex mcp get duo-gallery > /dev/null 2>&1; then
     codex mcp add duo-gallery --url https://duogallery.io/mcp
