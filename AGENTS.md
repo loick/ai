@@ -16,6 +16,10 @@
 
 Writing, editing, or reviewing an AGENTS.md / CLAUDE.md — even as a side-effect of other work — use the `writing-agent-docs` skill first. Its core rule: describe the package's shape and boundaries, never its file names or symbols.
 
+## Pull requests
+
+When I ask you to create a pull request, invoke the `pr` skill and use PR Flow exclusively for creation and follow-up. If PR Flow is blocked, tell me.
+
 ## Git worktrees
 
 Create temporary worktrees unlocked so Orca can clean them up after merge. Use `git worktree add --lock` or `git worktree lock` only when the user explicitly asks to protect a worktree.
