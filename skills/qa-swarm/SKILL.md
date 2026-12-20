@@ -75,18 +75,7 @@ Issue all four loads in **parallel** (single message, four tool calls).
 Launch ALL agents in a **single message** with multiple Agent tool calls so
 they run in true parallel.
 
-Pin each reviewer's model explicitly on its Agent call rather than inheriting
-the session/caller model — review is the reasoning-heavy part of the loop and
-must stay sharp even when the caller (e.g. pr-shepherd's runner) is on a
-cheaper model. The split:
-
-- **security-audit: `model: 'opus'`** — the technical-depth
-  reviewers get the strongest model.
-- **ponytail, paul-reviewer and xp-reviewer: `model: 'opus'`** — voice/style reviewers;
-  fable's 2x per-token cost isn't warranted there.
-
-If the harness rejects `'fable'` (older Claude Code), fall back to `'opus'`
-for that agent.
+Set `model: 'opus'` explicitly on each of the four reviewer calls when supported, so reviewers do not inherit the caller’s model. Honor explicit model choices and provider constraints. When tuning defaults, compare missed defects, false positives, review time and total cost on the same representative changes.
 
 Each agent is told it is the sole reviewer. Each must return findings in the
 structured format described in "Agent output format" below.

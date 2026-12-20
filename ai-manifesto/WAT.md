@@ -20,13 +20,9 @@ Plain-language SOPs, written the way you'd brief a teammate. Each defines the ob
 **Agents: the decision-maker (orchestrate + verify).**
 The intelligent coordinator. It reads the relevant workflow, runs the tools in the right order, handles failures, asks when genuinely unsure, and checks its own output against the workflow's acceptance criteria before handing anything off. It connects intent to execution without trying to do everything itself. When something needs pulling from a system, the agent doesn't improvise it; it reaches for the tool built for that.
 
-An agent runs in one of three *modalities*, and which one matters as much as what the agent does:
+A workflow can start from a request, a schedule, or an event. Choose the trigger independently from the reasoning and the permissions each step requires. An alert might start an investigation automatically while a person still approves the fix. A deployment event can resume the same investigation to verify recovery.
 
-- **Interactive (synchronous):** a human is present and in the loop; it's the foreground, one-active-task mode.
-- **Asynchronous (background):** fires and reports — runs unattended, surfacing on completion or when it's blocked.
-- **Scheduled / event-triggered:** invoked by a clock or an event rather than a person; residual judgment only, or none at all. This is the end state of a graduated loop.
-
-The direction of travel is *down* that list: as a job becomes understood and repeatable, you move it from interactive toward scheduled — taking human presence and model reasoning out of each run. That's what "graduating the loop" below actually does.
+Keep the objective, evidence, current state, owner, and next check in a durable record. Use a stable operation ID across retries and concurrent deliveries. Require destination-side idempotency or atomic deduplication for automatic retries. Otherwise pause and reconcile uncertain outcomes before repeating the action. Test overlapping deliveries and verify a single effect.
 
 **Tools: the execution (do the work, deterministically).**
 Scripts that do the actual work: API calls, transformations, file and data operations. Consistent, testable, fast. Verification tools live here too (a link-checker, a schema validator, a test): anything whose output is a clean pass/fail is a tool, not a judgment call.
@@ -39,16 +35,16 @@ Verification isn't a fourth layer. It has the **same shape as the work**, distri
 | --- | --- | --- |
 | **Deterministic** (cheapest, first) | Facts a human can't reliably eyeball: values in range, links resolve, schema valid, tests pass | a **Tool** |
 | **Judgment** | Does the output meet the workflow's declared acceptance criteria? | the **Agent** |
-| **Human** (last gate, exceptions only) | "Is this the outcome I actually wanted?" | you |
+| **Human** (author and required reviewers) | "Is this the outcome I actually wanted?" | you |
 
-Push everything objective down into tools; let the agent judge against the criteria; keep yourself as the last gate on what the first two tiers couldn't clear. This holds whether the output is a pull request or a newsletter; only *which tier does the heavy lifting* changes.
+Push everything objective down into tools; let the agent judge against the criteria; apply the [review policy](./PLAYBOOK.md#verification--review) before delivery. After delivery, check the agreed signal and reopen the task if the outcome is missing. This holds whether the output is a pull request or a newsletter; only *which tier does the heavy lifting* changes.
 
 ## How to operate
 
 - **Reuse before you build.** Check for an existing tool before writing a new one. Only create when nothing fits.
 - **Every failure hardens the system.** Read the full error, fix the tool, verify the fix, then update the workflow so the same failure can't recur. A broken run is a chance to make the machine more robust, not a one-off patch.
 - **Keep workflows current.** They evolve as you learn better methods and hit new constraints. Don't overwrite them casually; they're instructions to preserve and refine, not scratch paper.
-- **Graduate the loop.** Once a job is repeatable and understood, it belongs in a tool or a scheduled run, not in an agent's hands each time. Keep it observable, and let it escalate back to an agent when its assumptions break.
+- **Graduate the loop.** Move stable rules into tools, retain judgment where needed, and expand permissions separately. Define when to stop and who takes over. See [Loop graduation](./PLAYBOOK.md#loop-graduation-wat).
 
 ## What goes where
 

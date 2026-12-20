@@ -9,9 +9,9 @@ Two things live here:
 
 ## The playbook
 
-> **The spine:** your job is the whole loop, specify, orchestrate, verify. The agent only takes the middle. Both ends stay yours.
+> **You own the whole loop.** Specify, orchestrate, verify, then find out what changed.
 
-- **[Manifesto](./ai-manifesto/MANIFESTO.md)**: 14 principles. Where your effort should go, how to review, how to coordinate, how to keep data and judgment where they belong.
+- **[Manifesto](./ai-manifesto/MANIFESTO.md)**: 10 principles. Where your effort should go, how to review, how to coordinate, how to keep data and judgment where they belong.
 - **[Playbook](./ai-manifesto/PLAYBOOK.md)**: the tunable dials. Parallelism, layered review and AI-merge gates, the hard floor, PR ownership, tickets, project forecasting, security & confidentiality, model selection.
 - **[WAT](./ai-manifesto/WAT.md)**: the Workflows / Agents / Tools architecture that makes the manifesto buildable. Probabilistic AI reasons, deterministic code executes.
 
