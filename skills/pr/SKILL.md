@@ -1,6 +1,6 @@
 ---
 name: pr
-description: Always use PR Flow whenever the user asks to create, open or publish a pull request, including drafts, batches and requests combined with implementation ("fais une PR", "ouvre une draft", "fix it and open a PR"). No explicit skill name is required. Also use for writing PR descriptions without publishing.
+description: Always use this skill whenever the user asks to create, open or publish a pull request, including drafts, batches and requests combined with implementation ("fais une PR", "ouvre une draft", "fix it and open a PR"). No explicit skill name is required. Use PR Flow only for publication and follow-up. For description-only requests, use this skill to return Markdown without running PR Flow.
 ---
 
 # Create and follow a PR
