@@ -12,29 +12,19 @@ Chain enough probabilistic steps and reliability decays fast — five 90%-accura
 - **Agents — orchestrate + verify.** The coordinator: reads the workflow, runs tools in order, handles failures, asks when genuinely unsure, and checks its output against the acceptance criteria before handing off. It doesn't improvise what a tool should do.
 - **Tools — execute deterministically.** Scripts that do the actual work: API calls, transforms, file and data operations. Consistent, testable, fast. Verification tools live here too — anything whose output is a clean pass/fail is a tool, not a judgment call.
 
-## Agent modality
+## Triggers and permissions
 
-An agent runs in one of three modes, and which one matters as much as what it does:
+A person, schedule, or event can start a workflow. Decide separately which steps need judgment and which actions require approval. For example, an alert can trigger an agent investigation while an engineer approves deployment. A deployment event can restart the recovery check.
 
-- **Interactive (synchronous)** — a human is present and in the loop; foreground, one active task.
-- **Asynchronous (background)** — fires and reports; runs unattended, surfacing on completion or when blocked.
-- **Scheduled / event-triggered** — invoked by a clock or an event, not a person; residual judgment only, or none.
+## Where verification lives
 
-The direction of travel is *down* that list: as a task becomes understood and repeatable, move it toward scheduled — taking human presence and model reasoning out of each run.
-
-## Where verify lives
-
-Verification isn't a fourth layer; it has the same shape as the work, across three tiers:
-
-- **Deterministic (cheapest, first)** — values in range, links resolve, schema valid, tests pass → a **tool**.
-- **Judgment** — does the output meet the workflow's acceptance criteria? → the **agent**.
-- **Human (last gate, exceptions only)** — "is this the outcome I actually wanted?" → you.
-
-Push everything objective down into tools; let the agent judge against the criteria; keep yourself the last gate on what the first two can't clear.
+- **Tools** check the affected system directly, including unwanted side effects. Before retrying, check whether the previous action took effect.
+- **Agents** assess ambiguous results against the criteria. Calibrate judgments on human-labeled examples.
+- **People** approve consequential actions and decide what to do if the outcome falls short. Record the baseline, target, owner and review date where a teammate can resume the work.
 
 ## Loop graduation
 
-Once a task is repeatable and understood, have an agent build the deterministic tool / scheduled job, then remove the agent from the hot path. Push what you can to tools; keep the agent only for residual judgment — aim for *less* model in the loop, not zero. Graduated jobs must stay observable and able to escalate back to an agent or human when their assumptions break: a silent broken cron is worse than no automation. And no evaluator that catches regressions before a human would means the loop doesn't leave the hot path.
+Automate stable rules and retain judgment where needed. Start with proposals. Repeat representative cases, including failures and cases requiring no action. Allow bounded unattended actions when errors can be detected and contained. On unexpected effects or lost monitoring, suspend those permissions and escalate to the owner. Replay the failure before restoring access.
 
 ## How to operate
 

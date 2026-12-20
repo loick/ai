@@ -13,6 +13,8 @@ For publication, run from the target repository. Use `pr-flow config show --effe
 
 When the user authorizes automated PR follow-up, carry that scope into pr-watch in this session. It covers in-scope corrective pushes, public replies to reviews and resolution of handled threads on those PRs. Do not request the same permission again per PR, reviewer or round. Honor narrower instructions, publication-only requests and host approval requirements. Separate PRs and merging require their own authorization.
 
+When planning implementation, aim for one coherent decision per PR and under 600 changed lines (additions plus deletions, excluding generated output) for both AI and human review. For larger or mixed changes, propose a split before coding. Keep behavior and tests together. Use a stack for dependent changes, each safe to merge in order. Only publish the PRs the user authorized.
+
 Before coding, register the intended work on the local board. For a known series, run `pr-flow plan --initiative NAME "First title" "Second title"` once with all authorized batch titles in order. Keep the returned IDs. Use one stable initiative name across the whole series, including after a restart. If the split is unknown, record only the current item with `begin --initiative NAME --title TITLE`. Keep that name for subsequent items. Planning never creates tickets, branches or PRs.
 
 ## Parallel development

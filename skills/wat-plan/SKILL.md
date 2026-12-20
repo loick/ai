@@ -1,7 +1,7 @@
 ---
 name: wat-plan
 description: >-
-  Plans a repeatable task the WAT way — decomposes it into Workflows (the SOP + acceptance criteria), Tools (deterministic execution), and an Agent (residual judgment + its modality), with verification tiers and a starter eval plan. A design assistant that teaches the method as it runs and produces a design spec, not code. Use when structuring an automation, agent, or recurring process, deciding what to make deterministic vs leave to the model, or graduating a repeated task out of an agent's hands. Triggers: "plan this the WAT way", "decompose into workflows/agents/tools", "design this automation", "how should I structure this agent", "graduate this loop", "wat plan".
+  Plans a repeatable task the WAT way — decomposes it into Workflows (the SOP + acceptance criteria), Tools (deterministic execution), and an Agent (residual judgment and permissions), with verification tiers and a starter eval plan. A design assistant that teaches the method as it runs and produces a design spec, not code. Use when structuring an automation, agent, or recurring process, deciding what to make deterministic vs leave to the model, or automating steps of a recurring task. Triggers: "plan this the WAT way", "decompose into workflows/agents/tools", "design this automation", "how should I structure this agent", "graduate this loop", "wat plan".
 metadata:
   domain: workflow
   tags: "wat, workflow, agents, tools, automation, planning"
@@ -18,12 +18,12 @@ This skill produces a **design spec, not code**. It teaches the method as it goe
 
 - Structuring a new automation, agent, or recurring workflow
 - Deciding which steps to make deterministic tools vs leave to model judgment
-- Graduating a task you now do repeatedly out of an agent's hands into a tool or scheduled job
+- Deciding which recurring steps can run unattended
 - Any time "how should I build this agent/pipeline?" comes up
 
 ## Method
 
-Read `references/wat-method.md` first — the self-contained rubric (the three layers, where verification lives, agent modalities, loop graduation). Judge the task against it; link the full manifesto for depth: https://github.com/loick/ai/blob/main/ai-manifesto/WAT.md
+Read `references/wat-method.md` first — the self-contained rubric (the three layers, where verification lives, triggers and permissions, loop graduation). Judge the task against it; link the full manifesto for depth: https://github.com/loick/ai/blob/main/ai-manifesto/WAT.md
 
 Surface the method as you work — name the layer you're placing each step in, so the user learns WAT by watching their own task get decomposed, not by reading a doc.
 
@@ -33,9 +33,9 @@ Interview the user for what you can't infer — don't invent the task's details.
 
 1. **Workflow (the SOP).** Objective, required inputs, which tools to use, expected outputs, edge cases — and explicit **acceptance criteria**: how you'll know it worked. A workflow with no acceptance criteria can't be verified; don't hand-wave this one.
 2. **Tools vs agent.** Walk each step and place it: a deterministic **tool** (API call, transform, validator — anything with a clean pass/fail) or the **agent's residual judgment** (decisions that genuinely need a model). Push everything objective down into tools; keep the agent for what's actually left.
-3. **Agent modality.** Interactive (human present), async/background (fires and reports), or scheduled/event-triggered (no per-run agent). Note the graduation direction: as the task becomes understood, it moves down that list — less human presence and less model per run.
-4. **Verification tiers.** Deterministic (a tool: values in range, schema valid, tests pass) → judgment (the agent, against the acceptance criteria) → human (last gate, exceptions only). Put everything objective in the cheapest tier.
-5. **Starter eval plan.** Deterministic evals (tool-call checks, forbidden-keyword, error-absence) + one LLM-as-judge for the fuzzy criteria + a seed dataset drawn from real inputs and recent failures. No evaluator that catches regressions before a human would → the loop doesn't leave the hot path.
+3. **Trigger and authority.** Choose what starts the run independently of who can approve each action. State scope, reversibility, detection time, stop conditions, and who takes over.
+4. **Verification.** Check actual effects independently, use judgment for ambiguous cases, and require human approval for consequential actions. Name the outcome signal, baseline, follow-up time, and owner.
+5. **Starter eval plan.** Repeat representative cases, including past failures and no-action cases. Compare any model judge with human decisions. Specify when to expand permissions, pause them, and retest.
 
 ## How to work
 
