@@ -1,11 +1,13 @@
 ---
 name: pr
-description: Use when asked to open, create, or publish a pull request ("fais une PR", "ouvre une draft"), run a series of PRs ("enchaîne les PR en //"), or write a PR description. For build-and-publish requests, register planned work before implementation. Use PR Flow only for publication workflows.
+description: Always use PR Flow whenever the user asks to create, open or publish a pull request, including drafts, batches and requests combined with implementation ("fais une PR", "ouvre une draft", "fix it and open a PR"). No explicit skill name is required. Also use for writing PR descriptions without publishing.
 ---
 
 # Create and follow a PR
 
 For a writing-only request, use the description guidance below and return Markdown. Do not push, create a ticket, publish or register a watcher.
+
+Use PR Flow exclusively for PR creation and follow-up in every repository. Start this workflow as soon as the request includes publication, even if the changes are already committed. If PR Flow is unavailable or blocked, report the blocker and stop publication. Never fall back to another creation tool, CLI or API. If creation may have succeeded, check for an existing PR before retrying.
 
 For publication, run from the target repository. Use `pr-flow config show --effective` to see the defaults. Clarify publication intent if missing. Honor draft by default. Only select ready or auto-merge on explicit instruction or configured policy. Do not start a parallel watcher.
 
@@ -31,7 +33,7 @@ When the user requests parallel PRs ("en //", "en parallèle", "in parallel"), r
 3. Read the effective review.timing. With the default after-publication policy, publish the committed draft immediately without a local AI review. For before-publication or an explicit preflight request, follow the pr-review skill locally first. Prepare a private handoff covering intent, acceptance criteria, constraints, rejected approaches and non-goals. Keep the same base throughout. Stop for unresolved decisions.
 4. Resolve Linear work as described below, then write the public body using the description guidance.
 5. Run `pr-flow create --base origin/main --title TITLE --body BODY --intent HANDOFF --author PROVIDER --mode draft` with the actual base and policy. Pass the entire Markdown body as one safely quoted argument, preserving line breaks and backticks. Pass `--session` if known and `--stack OWNER/REPO#N` for dependencies. Confirm registration with `pr-flow status --json`. If GitHub creation succeeded but registration failed, use watch on the existing PR.
-6. Give the user the URL immediately in a progress update. Check that the watcher is running and the PR is linked. Use `pr-flow bind OWNER/REPO#N` only from the originating conversation if registration lacked a session. If the host supplies neither CODEX_THREAD_ID nor CLAUDE_CODE_SESSION_ID, pass its stable conversation ID via --session throughout. Never guess an ID from a branch or worktree.
+6. Give the user the URL immediately in a progress update. Check that the watcher is running and the PR is linked. Use `pr-flow bind OWNER/REPO#N` only from the originating conversation if registration lacked a session. If PR Flow cannot detect the session, pass the stable conversation ID via --session throughout. Never guess an ID from a branch or worktree.
 7. Keep ownership of corrections in this conversation. Follow pr-watch. For a single PR or after the last batch, run `pr-flow wait` once for all this session’s PRs in the foreground without --timeout. Keep the same terminal command alive across tool yields. The default wait extends through long CI and reviews. When it returns actionable work, run `pr-flow next`, handle the task, then check for other tasks before waiting again. During a series finish the current batch before checking for work. If the user only wants publication, explicitly wants to move on, or asks to stop, respect that. Never start a second agent to wait or correct. If the host ends the command unexpectedly, check session state and resume the wait for active CI or review unless interrupted by the user. Respect explicit time limits. Do not busy-poll or claim a closed chat will wake up.
 
 At a checkpoint inspect any proposals for unrelated fixes. In automatic mode for the current trusted repository, check for duplicates in GitHub and Linear, confirm a reproducible cause on trunk and start a separate pr-flow-fix/ branch in an isolated worktree. Run the same review and publication flow for a draft. Link the original PR. Skip the automatic step when the original is already a corrective PR, an equivalent fix exists, the cause is uncertain or the change involves an architectural decision. Otherwise present the proposal for approval.
