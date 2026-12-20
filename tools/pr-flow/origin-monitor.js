@@ -53,6 +53,48 @@ async function checkoutState(p) {
   return time
 }
 
+// The T3 CLI exposes app thread IDs. Resolve the exact Codex binding read-only,
+// then confirm the current turn with the running server before sending anything.
+async function t3Binding(session) {
+  const base = process.env.T3CODE_HOME || path.join(os.homedir(), '.t3')
+  const file = path.join(base, 'userdata/statev2.sqlite')
+  if (!fs.existsSync(file)) return
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    const rows = db.prepare(`
+      SELECT thread_id, status, last_run_ordinal,
+             json_extract(payload_json, '$.nativeThreadRef.strength') AS strength
+      FROM orchestration_v2_projection_provider_threads
+      WHERE driver = 'codex' AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?
+      LIMIT 2`).all(session)
+    if (!rows.length) return
+    if (rows.length === 1 && rows[0].strength === 'strong') return rows[0]
+    return null
+  } finally {
+    db.close()
+  }
+}
+
+async function idleThread(binding, p) {
+  if (!binding || binding.status !== 'idle') return false
+  const output = await run('t3', ['thread', 'show', binding.thread_id, '--json', '--messages', '0'], {
+    timeout: 5000,
+  })
+  const { thread } = JSON.parse(output)
+  return (
+    thread?.threadId === binding.thread_id &&
+    thread.runCount === binding.last_run_ordinal &&
+    thread.providerInstanceId === 'codex' &&
+    thread.status === 'completed' &&
+    !thread.activeRunId &&
+    thread.pendingRequestCount === 0 &&
+    !thread.archived && !thread.settled && !thread.snoozed &&
+    thread.branch === p.branch &&
+    (!thread.worktreePath || thread.worktreePath === p.root)
+  )
+}
+
 function eligible(p) {
   return (
     p.task &&
@@ -82,7 +124,9 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
   const task = p.task
   delete task.monitor
   const since = Math.max(task.created, task.claimed || 0, task.lastActivity || 0)
-  if (!eligible(p) || !(now - since >= 15 * minute) || !p.session) return
+  if (!eligible(p) || !p.session) return
+  const queued = p.status === 'waiting-for-origin' && !task.claimed
+  if (!queued && now - since < 15 * minute) return
   const release = claim('origin:' + p.session)
   if (!release) return
   try {
@@ -93,7 +137,7 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     const session = sessionState(p.session)
     if (!session) return
     monitor.since = Math.max(since, session.time)
-    if (now - monitor.since < 15 * minute) return
+    if (!queued && now - monitor.since < 15 * minute) return
     const edited = await checkoutState(p)
     if (edited === undefined) {
       monitor.reason = 'Worktree branch changed'
@@ -121,11 +165,19 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
       monitor.reason = 'Human feedback requires inspection'
       return
     }
-    monitor.reason = 'Automatic reminder after 30m idle'
-    if (elapsed < 30 * minute || read(state + '/stopped.json')) return
+    if (read(state + '/stopped.json')) return
+    const binding = await t3Binding(p.session)
+    if (binding !== undefined) {
+      monitor.reason = 'Waiting for idle T3 thread'
+      if ((!queued || edited > session.time) && elapsed < 30 * minute) return
+      if (!(await idleThread(binding, p))) return
+    } else {
+      monitor.reason = 'Automatic reminder after 30m idle'
+      if (elapsed < 30 * minute) return
+    }
     // Git status can take seconds on large worktrees. Recheck before waking the session.
     const latest = sessionState(p.session)
-    if (!latest?.idle || latest.time !== session.time) {
+    if (!latest?.idle || latest.time !== session.time || read(state + '/stopped.json')) {
       delete task.monitor
       return
     }
@@ -139,10 +191,14 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
       monitor.reason = task.reminder = 'Reminder delivery unconfirmed'
       saveNow()
       try {
-        await run('codex', ['queue', '--thread', p.session, '--message', reminder, '--resume'], {
-          cwd: p.root,
-          timeout: 15000,
-        })
+        if (binding) {
+          await run('t3', ['thread', 'send', binding.thread_id, reminder], { timeout: 15000 })
+        } else {
+          await run('codex', ['queue', '--thread', p.session, '--message', reminder, '--resume'], {
+            cwd: p.root,
+            timeout: 15000,
+          })
+        }
         monitor.reason = task.reminder = 'Reminder queued · awaiting activity'
       } catch {
         // Never retry an uncertain queue submission or turn it into a GitHub error.

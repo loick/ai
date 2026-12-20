@@ -6,7 +6,7 @@ import path from 'node:path'
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-monitor-'))
 after(() => fs.rmSync(home, { recursive: true, force: true }))
-process.env.PR_FLOW_HOME = process.env.CODEX_HOME = home
+process.env.T3CODE_HOME = process.env.PR_FLOW_HOME = process.env.CODEX_HOME = home
 process.env.PATH = home + path.delimiter + process.env.PATH
 const { claim, config, git, state, save } = await import('../store.js')
 const { monitorOrigin, originDelay } = await import('../origin-monitor.js')
@@ -159,4 +159,45 @@ test('a session that wakes during the checkout inspection gets no reminder', asy
   } finally {
     fs.unlinkSync(home + '/git')
   }
+})
+
+test('an unclaimed T3 correction wakes only the idle original thread once', async (t) => {
+  const p = job()
+  p.status = 'waiting-for-origin'
+  delete p.task.claimed
+  const { DatabaseSync } = await import('node:sqlite')
+  const threadId = 'c0decafe-1234-7890-aaaa-123456789abc'
+  fs.mkdirSync(home + '/userdata')
+  const db = new DatabaseSync(home + '/userdata/statev2.sqlite')
+  t.after(() => db.close())
+  db.exec('CREATE TABLE orchestration_v2_projection_provider_threads (thread_id, driver, status, last_run_ordinal, payload_json)')
+  db.prepare('INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?, ?)').run(
+    threadId, 'codex', 'idle', 3,
+    JSON.stringify({ nativeThreadRef: { strength: 'strong', nativeId: session } }),
+  )
+  const thread = {
+    threadId, runCount: 3, status: 'completed', pendingRequestCount: 0,
+    branch: p.branch, worktreePath: root, providerInstanceId: 'codex',
+  }
+  fs.writeFileSync(home + '/t3', `#!/bin/sh
+if [ "$2" = show ]; then cat "$CODEX_HOME/thread.json"; else echo "$@" >> "$CODEX_HOME/calls"; fi
+`, { mode: 0o755 })
+  for (const change of [
+    { status: 'running' }, { pendingRequestCount: 1 }, { runCount: 4 },
+    { archived: true }, { settled: true }, { snoozed: true }, { branch: 'other' },
+  ]) {
+    save(home + '/thread.json', { thread: { ...thread, ...change } })
+    await poll(p, 1)
+  }
+  save(home + '/thread.json', { thread })
+  const unlock = claim('wait:' + session)
+  try {
+    await poll(p, 1)
+  } finally {
+    unlock()
+  }
+  assert.equal(fs.readFileSync(log, 'utf8'), '')
+  await poll(p, 1)
+  await poll(p, 2)
+  assert.match(fs.readFileSync(log, 'utf8'), new RegExp('^thread send ' + threadId + ' .*pr-flow next.*\\n$'))
 })

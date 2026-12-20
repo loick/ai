@@ -28,8 +28,8 @@ try {
         'At the next safe checkpoint follow pr-watch in this session. ' +
         (p
           ? 'Use pr-flow next to resume pending work. Preserve staged changes and check prior writes before continuing.'
-          : 'Resume the existing foreground pr-flow wait or start one without a timeout if none is running. ' +
-            'Use pr-flow next when work is actionable. Do not duplicate waits or restart a stopped watcher.')
+          : 'Continue your own active foreground wait. Otherwise run pr-flow wait now without a timeout. ' +
+            'A process search cannot confirm a wait for this session. Keep the command attached and run pr-flow next when actionable. Respect a stopped watcher.')
       if (event === 'Stop' && !input.stop_hook_active) {
         result.decision = 'block'
         result.reason = instruction
