@@ -51,7 +51,7 @@ Use a short brief for consequential work. Ask the agent to draft it from custome
 | Who has a problem? | New workspace admins abandon setup at the invitation step. |
 | What's the smallest bet? | Let admins skip invitations and return later. Leave permissions and pricing alone. |
 | What proves the change works? | Skipping creates no invitation. Returning lets an admin invite someone exactly once. |
-| What proves it helped? | Compare first-week activation with a concurrent control. Aim for 45% vs. a historical 40%. |
+| What proves it helped? | Aim for first-week activation at least five percentage points above the concurrent control. |
 | What must stay healthy? | Pause rollout if successful teammate invitations fall by more than two percentage points vs. control. |
 | Who decides when? | The feature owner reviews mature cohorts after two weeks. If the sample is too small, report uncertainty and decide whether to extend. |
 
@@ -121,10 +121,10 @@ The agent widens the attack surface: what you send out, what it reads in, and wh
 - **Classify the data, then decide the sink.** Know what class a task touches (public / internal / customer-PII / regulated) and which providers and tools are approved for each. Default-deny: a sink not approved for that class doesn't get the data. The everyday leak is mundane — pasting a production database export, a private key, or a customer's records into a general-purpose chat or an unapproved IDE assistant. This is the upstream twin of the egress hard-floor below.
 - **Prefer providers that don't train on your inputs**, and check retention and data-residency terms *before* routing real data through them. A seat/enterprise agreement typically carries these guarantees; ad-hoc third-party gateways typically don't, and routing through one can silently strip them.
 - **Grant agents and loops least privilege.** An agent inherits whatever access you hand it — scope credentials to the task, prefer read-only, time-box them. A graduated, unattended loop is the sharp case: it holds its access around the clock with no human watching, so its blast radius *is* its standing permissions. Give a loop the narrowest scope that still does the job, and review that scope when the job changes.
-- **Check the whole data path.** Confirm which providers, tools, regions, retention policies, and agreements are approved for the data involved. Block unapproved destinations.
+- **Check the whole data path.** Confirm which providers, tools, regions, retention policies, and agreements are approved for the data involved. Before sending regulated data, verify that each intermediary meets applicable certification or attestation, data processing agreement, retention, and hosting region requirements. Block unapproved destinations.
 - **Treat everything an agent reads as untrusted input.** Issues, PR descriptions, web pages, tool outputs, and file contents can carry prompt-injection payloads. Scale the gate to the blast radius: the more an agent can do (write access, shell, money/data paths), the less it may act on unvetted content without a human. Pair broad permissions with narrow, trusted inputs.
 - **Vet skills, MCP servers, and tools like dependencies, not plugins.** They run with your credentials and see your context. Pin sources, review before install, prefer first-party over unofficial gateways, and re-check on update. A remote skill/MCP list *is* a supply chain.
-- **Secrets in one place (env); never in prompts, logs, or generated code.** Scan AI output for hardcoded secrets and the usual vulnerability classes before merge, plausible-looking insecure code is exactly what AI produces most readily (this is why self-review and layered review matter, see above).
+- **Secrets in one place (env); never in prompts, logs, or generated code.** Scan AI output for hardcoded secrets and the usual vulnerability classes before merge, plausible-looking insecure code is exactly what AI produces most readily (see [Verification & review](#verification--review)).
 - **Egress stays a hard-floor path** (see [The hard floor](#the-hard-floor-always-a-human)): sensitive data leaving to any third-party sink is human-gated regardless of PR size.
 
 ## Verification & review
@@ -168,7 +168,7 @@ Merge permission alone never grants deployment permission. If an automated chang
 Require a human before these actions even when the change is tiny or easy to test.
 
 - **Data migrations**: a bad one is data loss / downtime, not a revert.
-- **Sensitive-data egress** to a new third-party destination, including analytics, logs, and CRM integrations.
+- **Sensitive-data egress** to any third-party destination, new or existing, including analytics, logs, and CRM integrations.
 - **Money**: billing, credits, payment logic.
 - **By content, regardless of size:** authorization/permission logic, money-adjacent math, concurrency/async, destructive or bulk data operations. (Judged by *content*, not file path: a typo in an auth file doesn't need a human; auth *logic* does.)
 
@@ -231,7 +231,7 @@ Automate a step when the rule is understood and the savings justify maintenance.
 
 - **Build a small reference set** from real, sanitized cases. Include failures, ambiguous requests, and cases where the agent must do nothing. Keep some cases out of prompt tuning.
 - **Check the final state** through the affected system. For a booking, inspect the reservation and verify there is exactly one. A successful tool call alone proves less. Check forbidden side effects separately.
-- **Repeat cases** to expose inconsistent behavior. Report how often a single run succeeds and how often every repeated run succeeds. A retry can rescue a draft and duplicate a booking.
+- **Repeat cases** from clean fixtures or separate accounts for independent trials. Preserve state within a retry or duplicate-delivery test. Report how often a single run succeeds and how often every repeated run succeeds. A retry can rescue a draft and duplicate a booking.
 - **Calibrate judgment** against human-labeled examples. Inspect disagreements and false approvals. Recheck after changes to the model, tools, or rubric. Keep sensitive data controls outside the model judge.
 - **Inspect real runs** periodically. Cross-check the agent's account against independent audit events, with sensitive fields redacted and retention limited. Turn new failures into cases. Pause unattended actions when critical checks fail.
 

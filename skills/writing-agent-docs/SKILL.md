@@ -79,7 +79,7 @@ When a workflow needs more than ~5 lines, don't inflate the doc — disclose it:
 
 ### 8. Keep it short, order by criticality
 
-Keep only guidance that earns its place. Use ~150 lines as a local prompt to look for material to move or prune. [Evaluating AGENTS.md](https://arxiv.org/abs/2602.11988) compared runs with and without context files. It established no line-count threshold.
+Keep only guidance that earns its place. Use **150 lines as the recommended ceiling** for each always-loaded context file. Flag longer files during review. Remove redundant rules and move specialized guidance into skills or references loaded on demand. Keep essential boundaries visible. This is a local convention. [Evaluating AGENTS.md](https://arxiv.org/abs/2602.11988) compared runs with and without context files. It established no line-count threshold.
 
 Earlier lines carry more weight in practice, so order sections by criticality — boundaries and traps before conventions. But treat ordering as a cheap tiebreaker, not a safety mechanism: a truly load-bearing constraint belongs in a deterministic gate or a triggered skill, not in prose you hope gets read first.
 

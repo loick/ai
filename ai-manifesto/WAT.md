@@ -22,7 +22,7 @@ The intelligent coordinator. It reads the relevant workflow, runs the tools in t
 
 A workflow can start from a request, a schedule, or an event. Choose the trigger independently from the reasoning and the permissions each step requires. An alert might start an investigation automatically while a person still approves the fix. A deployment event can resume the same investigation to verify recovery.
 
-Keep the objective, evidence, current state, owner, and next check in a durable record. Before retrying a step, inspect what already happened so a restart doesn't repeat an external action.
+Keep the objective, evidence, current state, owner, and next check in a durable record. Use a stable operation ID across retries and concurrent deliveries. Require destination-side idempotency or atomic deduplication for automatic retries. Otherwise pause and reconcile uncertain outcomes before repeating the action. Test overlapping deliveries and verify a single effect.
 
 **Tools: the execution (do the work, deterministically).**
 Scripts that do the actual work: API calls, transformations, file and data operations. Consistent, testable, fast. Verification tools live here too (a link-checker, a schema validator, a test): anything whose output is a clean pass/fail is a tool, not a judgment call.

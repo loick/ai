@@ -18,11 +18,13 @@ A person, schedule, or event can start a workflow. Decide separately which steps
 
 ## Where verification lives
 
-- **Tools** check the affected system directly, including unwanted side effects. Before retrying, check whether the previous action took effect.
+- **Tools** check the affected system directly, including unwanted side effects. Use a stable operation ID across retries and concurrent deliveries. Require destination-side idempotency or atomic deduplication for automatic retries. Otherwise pause and reconcile uncertain outcomes before repeating the action. Test overlapping deliveries and verify a single effect.
 - **Agents** assess ambiguous results against the criteria. Calibrate judgments on human-labeled examples.
 - **People** approve consequential actions and decide what to do if the outcome falls short. Record the baseline, target, owner and review date where a teammate can resume the work.
 
 ## Loop graduation
+
+Human approval always takes precedence for data migrations, sensitive data sent to any third party, financial logic, authorization changes, concurrency or async logic, and destructive or bulk data operations.
 
 Automate stable rules and retain judgment where needed. Start with proposals. Repeat representative cases, including failures and cases requiring no action. Allow bounded unattended actions when errors can be detected and contained. On unexpected effects or lost monitoring, suspend those permissions and escalate to the owner. Replay the failure before restoring access.
 

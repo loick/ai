@@ -75,7 +75,7 @@ Issue all four loads in **parallel** (single message, four tool calls).
 Launch ALL agents in a **single message** with multiple Agent tool calls so
 they run in true parallel.
 
-Keep the existing `model: 'opus'` default for all four reviewers when supported. Respect explicit model choices and provider constraints. When tuning defaults, compare missed defects, false positives, review time and total cost on the same representative changes.
+Set `model: 'opus'` explicitly on each of the four reviewer calls when supported, so reviewers do not inherit the caller’s model. Honor explicit model choices and provider constraints. When tuning defaults, compare missed defects, false positives, review time and total cost on the same representative changes.
 
 Each agent is told it is the sole reviewer. Each must return findings in the
 structured format described in "Agent output format" below.
