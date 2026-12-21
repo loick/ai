@@ -110,7 +110,7 @@ if [ "$1" = prepared ]; then git -c core.hooksPath=/dev/null replace ${merge} ${
   const bin = dir + '/bin'
   fs.mkdirSync(bin)
   const wrapper = bin + '/git'
-  const child = () =>
+  const child = (snapshot = s) =>
     spawnSync(
       process.execPath,
       [
@@ -118,14 +118,16 @@ if [ "$1" = prepared ]; then git -c core.hooksPath=/dev/null replace ${merge} ${
         '-e',
         `
     import {alignMergedBranch} from '${new URL('../align.js', import.meta.url)}'
-    const result = await alignMergedBranch(${JSON.stringify(p)},${JSON.stringify(s)})
+    const timer = globalThis.setTimeout
+    globalThis.setTimeout = (fn, ms, ...args) => timer(fn, ms === 15000 ? 1200 : ms === 16000 ? 1500 : ms, ...args)
+    const result = await alignMergedBranch(${JSON.stringify(p)},${JSON.stringify(snapshot)})
     console.log(result)
   `,
       ],
       {
         env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH },
         encoding: 'utf8',
-        timeout: 25000,
+        timeout: 10000,
       },
     )
   const gitBin = fs.existsSync(realGit + '/git')
@@ -168,10 +170,36 @@ exec "${gitBin}" "$@"
 `,
   )
   const stubborn = child()
-  assert.equal(stubborn.stdout.trim(), 'ref commit rejected', stubborn.stderr)
+  assert.equal(stubborn.stdout.trim(), 'ref outcome unknown', stubborn.stderr)
   assert.equal(fs.existsSync(lock), false)
   assert.equal(await local('rev-parse', 'HEAD'), head)
   assert.equal(await local('rev-parse', 'origin/main'), base)
+  // Freeze real Git after it locks both refs but before it acknowledges prepare.
+  fs.writeFileSync(
+    wrapper,
+    `#!/bin/sh
+exec "${gitBin}" "$@"
+`,
+  )
+  fs.writeFileSync(
+    hook,
+    `#!/bin/sh
+if [ "$1" = prepared ]; then kill -STOP "$PPID"; fi
+`,
+    { mode: 0o755 },
+  )
+  const frozen = child()
+  assert.equal(frozen.stdout.trim(), 'ref outcome unknown', frozen.stderr)
+  assert.equal(await local('rev-parse', 'HEAD'), head)
+  assert.equal(await local('rev-parse', 'origin/main'), base)
+  assert.equal(fs.existsSync(lock), false)
+  // Only this disposable fixture owns the locks left by SIGKILL.
+  for (const name of ['refs/heads/topic', 'refs/remotes/origin/main', 'HEAD']) {
+    const file = path.resolve(root, await local('rev-parse', '--git-path', name + '.lock'))
+    if (name !== 'HEAD') assert.ok(fs.existsSync(file))
+    fs.rmSync(file, { force: true })
+  }
+  fs.unlinkSync(hook)
   assert.ok(await local('diff', '--name-only', 'origin/main...HEAD'))
   fs.writeFileSync(
     hook,
@@ -200,12 +228,39 @@ if [ "$1" = committed ]; then kill -TERM "$PPID"; fi
   await g('update-ref', '-d', 'refs/remotes/origin/main')
   assert.equal(await alignMergedBranch(p, { ...s, head: merge, merge: later }), null)
   assert.equal(await local('rev-parse', 'origin/main'), later)
+  // Build merge objects only in the remote repository.
+  const remote = (...args) =>
+    git(dir + '/remote.git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', ...args)
+  const tree = await remote('rev-parse', 'main^{tree}')
+  const first = await remote('commit-tree', tree, '-p', later, '-m', 'first')
+  const second = await remote('commit-tree', tree, '-p', first, '-m', 'second')
+  await remote('update-ref', 'refs/heads/main', first)
+  await assert.rejects(local('cat-file', '-e', first))
+  fs.writeFileSync(
+    wrapper,
+    `#!/bin/sh
+if [ "$1" = fetch ]; then
+  "${gitBin}" "$@" || exit 1
+  exec "${gitBin}" --git-dir="${dir}/remote.git" update-ref refs/heads/main ${second}
+fi
+exec "${gitBin}" "$@"
+`,
+  )
+  const advanced = child({ ...s, head: later, merge: first })
+  assert.equal(advanced.stdout.trim(), 'remote main moved', advanced.stderr)
+  assert.equal(await local('rev-parse', 'HEAD'), later)
+  assert.equal(await local('rev-parse', 'origin/main'), later)
+  await assert.rejects(local('cat-file', '-e', second))
+  assert.equal(await alignMergedBranch(p, { ...s, head: later, merge: second }), null)
+  assert.equal(await local('rev-parse', 'HEAD'), second)
+  assert.equal(await local('rev-parse', 'origin/main'), second)
+  await g('merge', '--ff-only', second)
   fs.writeFileSync(dir + '/file', 'different')
   await g('commit', '-am', 'different tree')
   await g('push', 'origin', 'main')
   const different = await g('rev-parse', 'main')
-  assert.equal(await alignMergedBranch(p, { ...s, head: later, merge: different }), 'different trees')
-  await g('replace', different, later)
-  assert.equal(await alignMergedBranch(p, { ...s, head: later, merge: different }), 'different trees')
-  assert.equal(await local('rev-parse', 'HEAD'), later)
+  assert.equal(await alignMergedBranch(p, { ...s, head: second, merge: different }), 'different trees')
+  await g('replace', different, second)
+  assert.equal(await alignMergedBranch(p, { ...s, head: second, merge: different }), 'different trees')
+  assert.equal(await local('rev-parse', 'HEAD'), second)
 })

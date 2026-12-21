@@ -48,12 +48,12 @@ async function sameTrees(root, s) {
   return head === merge && trees === (await git(root, ...args))
 }
 
-async function outcome(root, ref, s, previous) {
+async function outcome(root, ref, s, previous, forced) {
   try {
     const branch = await git(root, 'rev-parse', ref)
     const tracking = await trackingTip(root)
     if (branch === s.merge && tracking === s.merge) return null
-    if (branch === s.head && tracking === previous) return 'ref commit rejected'
+    if (!forced && branch === s.head && tracking === previous) return 'ref commit rejected'
   } catch {
     // The checkout might have disappeared after Git accepted the commit.
   }
@@ -102,13 +102,16 @@ async function move(root, dir, ref, s, previous) {
   )
   child.stdin.on('error', () => {})
   const finished = once(child, 'exit').catch(() => [-1])
+  let forced = false
+  const lines = createInterface({ input: child.stdout })
+  finished.then(() => lines.close())
   const deadline = setTimeout(() => child.kill('SIGTERM'), 15000)
   const escalation = setTimeout(() => {
-    child.kill('SIGKILL')
+    forced = child.kill('SIGKILL')
+    lines.close()
     child.stdout.destroy()
     child.stdin.destroy()
   }, 16000)
-  const lines = createInterface({ input: child.stdout })
   try {
     child.stdin.write(
       `start\nupdate ${main} ${s.merge} ${previous}\nupdate ${ref} ${s.merge} ${s.head}\nprepare\n`,
@@ -131,14 +134,14 @@ async function move(root, dir, ref, s, previous) {
           (stopping && 'watcher stopping')
         child.stdin.end(reason ? 'abort\n' : 'commit\n')
         const [code] = await finished
-        if (reason) return reason
+        if (reason && !forced) return reason
         if (code === 0) return null
       } finally {
         release()
       }
-      return outcome(root, ref, s, previous)
+      return outcome(root, ref, s, previous, forced)
     }
-    return 'ref preparation failed'
+    return forced ? 'ref outcome unknown' : 'ref preparation failed'
   } finally {
     child.stdin.end()
     await finished
