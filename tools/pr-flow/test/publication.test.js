@@ -70,6 +70,7 @@ fake(
   'codex',
   `
 const candidates=input.includes('Verify each candidate')?JSON.parse(input.trim().split('\\n').at(-1)).candidates:null
+if(candidates)fs.writeFileSync(home+'/anchors.json',JSON.stringify(JSON.parse(input.trim().split('\\n').at(-1)).anchors))
 const result=candidates?{decisions:candidates.map(f=>({...f,verdict:'publish',evidence:'Throws on null',fix:'Guard the input'}))}:{findings:[{file:'one.js',line:1,issue:'Missing guard',severity:'high'}]}
 log({type:'thread.started',model:'test-codex-actual'})
 log({item:{type:'agent_message',text:JSON.stringify(result)}})
@@ -239,13 +240,21 @@ test('an inline review of a renamed file only targets the actual changes', async
   await git(root, 'config', 'user.email', 'test@example.org')
   await git(root, 'config', 'user.name', 'Test')
   await git(root, 'config', 'commit.gpgsign', 'false')
+  await git(root, 'config', 'diff.renameLimit', '1')
   const rows = Array.from({ length: 20 }, (_, i) => 'line ' + i)
+  fs.writeFileSync(root + '/cli', rows.map(x => 'cli ' + x).join('\n'))
+  fs.writeFileSync(root + '/pure', 'unchanged')
   fs.writeFileSync(root + '/old name.js', rows.join('\n'))
   await git(root, 'add', '.')
   await git(root, 'commit', '-m', 'base')
   const base = await git(root, 'rev-parse', 'HEAD')
   const file = 'next [test].js'
   await git(root, 'mv', 'old name.js', file)
+  await git(root, 'mv', 'pure', 'moved')
+  fs.unlinkSync(root + '/cli')
+  fs.mkdirSync(root + '/cli')
+  fs.writeFileSync(root + '/cli/index.js', rows.map(x => 'cli ' + x).join('\n') + '\nnew')
+  fs.writeFileSync(root + '/cli/other.js', 'unrelated sibling')
   rows[2] = 'replacement'
   fs.writeFileSync(root + '/' + file, rows.join('\n'))
   fs.writeFileSync(root + '/other.js', 'unrelated')
@@ -257,6 +266,10 @@ test('an inline review of a renamed file only targets the actual changes', async
   assert.deepEqual([...lines.keys()], [file])
   assert.deepEqual([...lines.get(file)], [3])
   assert.deepEqual([...removed.get(file)], [3])
+  assert.equal(await publicationDiff(root, { base, head }, ['pure']), '')
+  const nested = await publicationDiff(root, { base, head }, ['cli/index.js'])
+  assert.match(nested, /rename from cli/)
+  assert.doesNotMatch(nested, /unrelated sibling/)
 })
 
 test('one review during CI, recover uncertain writes and return only open GitHub threads to the original agent', async () => {
@@ -266,10 +279,14 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   await git(root, 'config', 'user.email', 'test@example.org')
   await git(root, 'config', 'user.name', 'Test')
   await git(root, 'config', 'commit.gpgsign', 'false')
-  await git(root, 'commit', '--allow-empty', '-m', 'base')
+  const tail = 'unchanged line\n'.repeat(12)
+  save(root + '/old.js', 'before\n' + tail)
+  await git(root, 'add', '.')
+  await git(root, 'commit', '-m', 'base')
   const base = await git(root, 'rev-parse', 'HEAD')
   await git(root, 'switch', '-c', 'topic')
-  save(root + '/one.js', 'input.foo()\n')
+  await git(root, 'mv', 'old.js', 'one.js')
+  save(root + '/one.js', 'input.foo()\n' + tail)
   await git(root, 'add', 'one.js')
   await git(root, 'commit', '-m', 'test')
   await git(root, 'remote', 'add', 'origin', root)
@@ -308,6 +325,8 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   const tick = async () => processSnapshot(p, await snapshot(p), c, () => {})
   save(home + '/disconnect', '1')
   await assert.rejects(tick(), /gh failed/)
+  assert.deepEqual(read(home + '/anchors.json')['one.js'], { RIGHT: [1], LEFT: [1] })
+  assert.equal(p.reviewDraft.body.comments[0].line, 1)
   assert.equal(p.reviewDraft.delivery.creates, 1)
   assert.equal(read(home + '/pr.json').reviews.nodes[0].state, 'PENDING')
   assert.ok(p.metrics.some((m) => m.reportedModel === 'test-codex-actual'))
@@ -380,6 +399,17 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   assert.equal(restored.reviewDraft.delivery.creates, 1)
   assert.ok(restored.reviewDraft.body.comments.length)
   fs.unlinkSync(home + '/before-post')
+  const { sendDraft } = await import('../review-publication.js')
+  const obsolete = (delivery) => {
+    const copy = structuredClone(restored)
+    copy.reviewDraft.body.comments[0].line = 3
+    copy.reviewDraft.delivery = delivery
+    return copy
+  }
+  const known = obsolete({ creates: 0, id: '42' })
+  await sendDraft(known, c, () => {})
+  assert.equal(known.reviewDraft.delivery.checks, 1)
+  assert.equal(read(home + '/pr.json').reviews.totalCount, 0)
   const job = jobFile(restored.key)
   persist(restored)
   save(home + '/before-submit', '1')
@@ -392,6 +422,14 @@ test('one review during CI, recover uncertain writes and return only open GitHub
     assert.equal(draft.reviews.nodes[0].state, 'PENDING')
     fs.unlinkSync(home + '/before-submit')
 
+    // Pending server drafts must be verified, even if a stale local line is invalid.
+    for (const creates of [0, 1]) {
+      const uncertain = obsolete({ creates, quickRetries: 2 })
+      await sendDraft(uncertain, c, () => {})
+      assert.equal(uncertain.reviewDraft.delivery.id, '42')
+      assert.equal(uncertain.reviewDraft.delivery.commentChecks, 1)
+      assert.deepEqual(read(home + '/pr.json'), draft)
+    }
     const reports = () => files(state + '/diagnostics').map((file) => read(file))
       .filter((entry) => entry.operation === 'verify draft comments')
     save(home + '/lag', '1')
@@ -438,13 +476,15 @@ test('one review during CI, recover uncertain writes and return only open GitHub
     fs.unlinkSync(job)
   }
   // A reconciled, rejected draft predating rename detection must go back to triage.
-  const rejected = structuredClone(restored)
-  rejected.reviewDraft.body.comments[0].line = 98
-  rejected.reviewDraft.delivery = { creates: 0 }
+  const rejected = obsolete({ creates: 0 })
   save(home + '/pr.json', data)
   await processSnapshot(rejected, await snapshot(rejected), c, () => {})
   assert.equal(rejected.reviewDraft, undefined)
   assert.equal(read(home + '/pr.json').reviews.totalCount, 0)
+  const valid = structuredClone(restored)
+  valid.reviewDraft.delivery = { creates: 0 }
+  await processSnapshot(valid, await snapshot(valid), c, () => {})
+  assert.equal(read(home + '/pr.json').reviews.nodes[0].state, 'COMMENTED')
   const changed = structuredClone(restored)
   save(home + '/pr.json', { ...data, baseRefOid: 'different' })
   await processSnapshot(changed, await snapshot(changed), c, () => {})
@@ -492,22 +532,27 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   )
 
   const { revisionId } = await import('../review-publication.js')
+  // Targeted validation requires a follow-up that edits the file without renaming it.
+  save(root + '/one.js', 'input?.foo()\n' + tail)
+  await git(root, 'commit', '-am', 'guard input')
+  const fixed = await git(root, 'rev-parse', 'HEAD')
   const prior = payload(
-    { head: base },
+    { head },
     [],
     ['engineering'],
     1,
-    revisionId({ head: base, base }),
+    revisionId({ head, base }),
     false,
   )
   save(home + '/pr.json', {
     ...data,
+    headRefOid: fixed,
     reviews: group([{ body: prior.body, author: { login: 'me' }, state: 'COMMENTED' }]),
   })
   const targeted = {
     ...p,
     key: 'acme/demo#42',
-    reviewed: base,
+    reviewed: head,
     reviewBase: base,
     reviewRound: 1,
     task: undefined,
@@ -515,8 +560,8 @@ test('one review during CI, recover uncertain writes and return only open GitHub
     seen: [],
     reviewRuns: [],
     validationFix: {
-      previous: base,
-      head,
+      previous: head,
+      head: fixed,
       base,
       issues: [{ file: 'one.js', issue: 'guard input' }],
     },

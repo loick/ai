@@ -27,7 +27,7 @@ const clean = (value) =>
     .replaceAll('![', '! [')
     .trim()
 
-export function changedLines(diff) {
+export function changedLines(diff, requested) {
   const lines = new Map(),
     removed = new Map()
   let file, oldFile, left, right
@@ -193,21 +193,24 @@ export async function publicationDiff(root, s, paths) {
   // lines in the destination cannot become inline review anchors.
   const range = s.base + '...' + s.head
   const files = new Set(paths)
-  const renames = await git(
-    root,
-    'diff',
-    '--no-ext-diff',
-    '--find-renames',
-    '--diff-filter=R',
-    '--name-status',
-    '-z',
-    range,
+  const pathspecs = () => [...files].map((file) => ':(top,literal)' + file)
+  const endpoints = await git(
+    root, 'diff', '--no-ext-diff', '--no-renames', '--diff-filter=AD', '--name-only', '-z',
+    range, '--', ...pathspecs(),
   )
-  const fields = renames.split('\0')
-  for (let i = 0; i + 2 < fields.length; i += 3) {
-    if (files.has(fields[i + 2])) files.add(fields[i + 1])
+  if (endpoints) {
+    // A local diff.renameLimit must not silently turn edited renames into additions.
+    const renames = await git(
+      root, 'diff', '--no-ext-diff', '--find-renames', '-l0', '--diff-filter=R',
+      '--name-status', '-z', range,
+    )
+    const fields = renames.split('\0')
+    for (let i = 0; i + 2 < fields.length; i += 3) {
+      const from = fields[i + 1], to = fields[i + 2]
+      if (files.has(from) || files.has(to)) files.add(from).add(to)
+    }
   }
-  return git(
+  const patch = await git(
     root,
     '-c',
     'core.quotePath=false',
@@ -216,10 +219,17 @@ export async function publicationDiff(root, s, paths) {
     '--no-color',
     '--unified=3',
     '--find-renames',
+    '-l0',
     range,
     '--',
-    ...[...files].map((file) => ':(top,literal)' + file),
+    ...pathspecs(),
   )
+  // A literal path can also select descendants after a file becomes a directory.
+  return patch.split(/(?=^diff --git )/m).filter((part) => {
+    const header = part.split(/^@@ /m, 1)[0]
+    const path = header.match(/^\+\+\+ b\/(.*)$/m) ?? header.match(/^--- a\/(.*)$/m)
+    return path && files.has(path[1].replace(/\t$/, ''))
+  }).join('')
 }
 
 export async function publishReview(p, s, c, report, incremental, saveNow) {
@@ -408,7 +418,13 @@ export async function sendDraft(p, c, saveNow) {
   // Reconciliation can reset a rejected draft created with the old diff.
   // Never discard a pending review or retry an uncertain write here.
   if (!pending.length && !draft.delivery?.id && draft.delivery?.creates === 0 && body.comments?.length) {
-    const { lines, removed } = changedLines(await publicationDiff(p.root, latest, draft.paths))
+    const requested = new Map()
+    for (const { path, line } of body.comments) {
+      if (!requested.has(path)) requested.set(path, new Set())
+      requested.get(path).add(line)
+    }
+    const patch = await publicationDiff(p.root, latest, requested.keys())
+    const { lines, removed } = changedLines(patch, requested)
     const invalid = body.comments.some(
       ({ path, side, line }) => !(side === 'LEFT' ? removed : lines).get(path)?.has(line),
     )
