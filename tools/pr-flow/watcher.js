@@ -664,10 +664,17 @@ async function pollPR(key, manual) {
         if (s.closed === 'MERGED' && s.merge) {
           try {
             const checkout = await current(p.root)
-            if (checkout.root === p.root && checkout.repo === p.repo && await alignMergedBranch(p, s))
-              progress(p, c, 'Aligned local branch with origin/main')
+            const reason =
+              checkout.root === p.root && checkout.repo === p.repo
+                ? await alignMergedBranch(p, s, list())
+                : 'repository changed'
+            progress(
+              p,
+              c,
+              reason ? 'Skipped local alignment: ' + reason : 'Aligned local branch with origin/main',
+            )
           } catch {
-            progress(p, c, 'Skipped local branch alignment after merge (Git unavailable or checkout changed)')
+            progress(p, c, 'Skipped local alignment: repository unavailable')
           }
         }
         progress(p, c, s.closed)

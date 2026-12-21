@@ -145,15 +145,17 @@ export async function snapshot(p, verify) {
   const pr = check(data?.repository?.pullRequest, 'PR unavailable')
   check(['OPEN', 'CLOSED', 'MERGED'].includes(pr.state), 'Unexpected GitHub state')
   if (pr.state !== 'OPEN')
-    return verify ? false : {
-      closed: pr.state,
-      closedAt: pr.closedAt,
-      createdAt: pr.createdAt,
-      branch: pr.headRefName,
-      head: pr.headRefOid,
-      baseBranch: pr.baseRefName,
-      merge: !pr.isCrossRepository && pr.author?.login === data.viewer.login ? pr.mergeCommit?.oid : null,
-    }
+    return verify
+      ? false
+      : {
+          closed: pr.state,
+          closedAt: pr.closedAt,
+          createdAt: pr.createdAt,
+          branch: pr.headRefName,
+          head: pr.headRefOid,
+          baseBranch: pr.baseRefName,
+          merge: !pr.isCrossRepository && pr.author?.login === data.viewer.login ? pr.mergeCommit?.oid : null,
+        }
   check(
     pr.author?.login === data.viewer.login && !pr.isCrossRepository,
     'Only your same-repository PRs are supported',
