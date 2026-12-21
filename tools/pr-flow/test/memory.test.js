@@ -251,3 +251,14 @@ test('CLI migration and company insights work across organizations', () => {
   assert.equal(JSON.parse(cli('insights', '--company', 'third')).prs, 1)
   assert.equal(JSON.parse(cli('migrate-history')).local, 0)
 })
+
+test('consecutive identical sync failures count each attempt', async () => {
+  save(home + '/config/config.yaml', { history: { enabled: true, storage: 'git', directory: home + '/absent' } })
+  save(state + '/pending-diagnostics/test.json', {})
+  const total = () => files(state + '/diagnostics').map(f => JSON.parse(fs.readFileSync(f)))
+    .filter(r => r.operation === 'history sync').reduce((n,r) => n + r.occurrences, 0)
+  const before = total()
+  await flushHistory()
+  await flushHistory()
+  assert.equal(total() - before, 2)
+})

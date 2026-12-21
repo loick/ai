@@ -611,7 +611,22 @@ test('paired experiment runs Sonnet only alongside eligible small Opus reviews',
   assert.equal(risk.comparison, undefined)
   assert.equal(risk.metrics[0].evaluation, 'sensitive')
   assert.equal((await review({ ...ctx, reviewRound: 2 }, '+ok', 'later')).comparison, undefined)
-  const first = await review({ ...ctx, reviewRound: undefined, localRound: 1 }, '+ok', 'simple')
+  const { localReview } = await import('../publish.js')
+  const local = temp + '/paired-local'
+  fs.mkdirSync(local)
+  await git(local,'init','-b','topic')
+  await git(local,'config','user.email','test@example.org')
+  await git(local,'config','user.name','tester')
+  await git(local,'config','commit.gpgsign','false')
+  await git(local,'commit','--allow-empty','-m','base')
+  const base = await git(local,'rev-parse','HEAD')
+  async function revision(text) {
+    fs.writeFileSync(local+'/demo.js',text)
+    await git(local,'add','demo.js')
+    await git(local,'commit','-m','update')
+    return localReview({root:local,repo:ctx.repo,c,author:'codex'},{base,intent:'simple'})
+  }
+  const first = await revision('one')
   assert.deepEqual(
     first.metrics.filter((m) => m.provider === 'claude').map((m) => m.model),
     ['opus', 'sonnet'],
@@ -619,6 +634,10 @@ test('paired experiment runs Sonnet only alongside eligible small Opus reviews',
   assert.equal(first.metrics.at(-1).name, 'comparison')
   assert.equal(first.metrics[0].evaluation, 'completed')
   assert.equal(first.metrics.at(-1).reviewMode, 'comparison')
+  const second = await revision('two')
+  assert.equal(second.comparison,undefined)
+  assert.deepEqual(second.comparisons,JSON.parse(JSON.stringify([first.comparison])))
+  assert.equal(second.metrics.filter(m=>m.name==='comparison').length,1)
   const again = await review(ctx, '+ok', 'again')
   assert.equal(again.comparison, undefined)
   assert.equal(again.metrics[0].evaluation, 'monthly-limit')

@@ -30,9 +30,9 @@ function engineeringChecks(signal) {
     checks.push(
       'Check list and detail invalidation after writes and whether late rollbacks overwrite newer edits.',
     )
-  if (/viewer|tenant|actingCompany|accountId|companyId/i.test(signal))
+  if (/\bviewer|\btenant|actingCompany|accountId|companyId/i.test(signal))
     checks.push('Trace pending reads and writes across viewer or tenant changes for stale results.')
-  if (/\b(?:test|it|describe)\s*\(|\.(?:test|spec)\./i.test(signal))
+  if (/(?:^|[^.\w])(?:test|it|describe)\s*\(|\.(?:test|spec)\./i.test(signal))
     checks.push(
       'Would the assertions fail before the fix? Check that a swallowed failure cannot pass the test.',
     )
@@ -244,7 +244,6 @@ async function providerOutput(job, target, options, metric, structured) {
       const event = envelope(line)
       if (!event?.type && !event?.item && !event?.usage)
         throw new OutputError(job.name, target, 'envelope', null)
-      if (event.type === 'turn.failed') throw Error(String(event.error?.message || ''))
       if (event.item?.type === 'agent_message') result = event.item.text
       if (event.usage) metric.usage = event.usage
       const modelId =
@@ -255,7 +254,11 @@ async function providerOutput(job, target, options, metric, structured) {
         event.turn?.model
       const usd = event.total_cost_usd ?? event.usage?.cost_usd
       if (Number.isFinite(usd) && usd >= 0) metric.cost = usd
-      if (typeof modelId === 'string' && modelId) metric.reportedModel = modelId
+      if (typeof modelId === 'string' && modelId) {
+        if (metric.reportedModel && metric.reportedModel !== modelId) metric.incompleteModel = true
+        metric.reportedModel = modelId
+      }
+      if (event.type === 'turn.failed') throw Error(String(event.error?.message || ''))
     }
   } else if (provider === 'claude') {
     if (structured)
@@ -265,7 +268,6 @@ async function providerOutput(job, target, options, metric, structured) {
     )
     if (!response || typeof response !== 'object' || Array.isArray(response))
       throw new OutputError(job.name, target, 'envelope', null)
-    if (response.is_error) throw Error(String(response.result || response.error?.message || ''))
     result =
       structured && Object.hasOwn(response, 'structured_output')
         ? response.structured_output
@@ -277,6 +279,7 @@ async function providerOutput(job, target, options, metric, structured) {
     metric.cost =
       response.total_cost_usd ??
       (models.length === 1 ? response.modelUsage[models[0]]?.costUSD : undefined)
+    if (response.is_error) throw Error(String(response.result || response.error?.message || ''))
   } else {
     result = await run(
       'vibe',
@@ -362,9 +365,13 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
           incident.message += ' · ' + incident.category
         }
         await diagnose(ctx, incident, false, metric.attempts)
+        metric.ms = Date.now() - started
+        // The finally block adds the last attempt before the caller handles the failure.
+        if (job.name === 'comparison') incident.failedMetric = metric
         throw incident
       } finally {
         if (
+          attempt.incompleteModel ||
           !attempt.reportedModel ||
           (metric.reportedModel && metric.reportedModel !== attempt.reportedModel)
         )
@@ -538,9 +545,11 @@ export function comparisonOverlap(primary, alternative) {
   }
 }
 
-function comparisonSkip(ctx, diff, jobs, parts, primary) {
+export function comparisonSkip(ctx, diff, jobs, parts, primary, metric) {
   const exp = ctx.c.evaluation
   if (!exp.enabled) return 'disabled'
+  if (!Number.isFinite(exp.sample_rate) || exp.sample_rate < 0 || exp.sample_rate > 1)
+    return 'invalid-rate'
   if (ctx.validationJob) return 'validation'
   if (parts !== 1) return 'multiple-batches'
   if (exp.sonnet_vs_opus) {
@@ -551,11 +560,15 @@ function comparisonSkip(ctx, diff, jobs, parts, primary) {
       ctx.c.providers.claude.billing !== 'subscription'
     )
       return 'not-subscription-opus'
-    if (
-      diff.length > 12000 ||
-      diff.split('\n').filter((line) => /^[+-](?![+-])/.test(line)).length > 120
-    )
-      return 'too-large'
+    if (metric.reportedModel && !/opus/i.test(metric.reportedModel)) return 'model-mismatch'
+    if (diff.length > 12000) return 'too-large'
+    let inHunk = !diff.startsWith('diff --git ')
+    let changed = 0
+    for (const line of diff.split('\n')) {
+      if (line.startsWith('diff --git ')) inHunk = false
+      else if (line.startsWith('@@ ')) inHunk = true
+      else if (inHunk && /^[+-]/.test(line) && ++changed > 120) return 'too-large'
+    }
     if (
       jobs.some((j) => ['security', 'database'].includes(j.name)) ||
       /auth|payment|billing|migration|permission|secret|transaction/i.test(diff)
@@ -615,7 +628,7 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
     ).length
   const exp = ctx.c.evaluation
   const paired = exp.sonnet_vs_opus
-  const reason = comparisonSkip(ctx, diff, jobs, parts, reviewPlan[0])
+  const reason = comparisonSkip(ctx, diff, jobs, parts, reviewPlan[0], metrics[0])
   if (exp.enabled && reason) metrics[0].evaluation = reason
   let comparison
   if (!reason) {
@@ -680,9 +693,25 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
           primary: baseline.length,
           alternative: compared.length,
         }
-        metrics[0].evaluation = 'completed'
+        const mismatch =
+          paired && other.metric.reportedModel && !/sonnet/i.test(other.metric.reportedModel)
+        metrics[0].evaluation = mismatch ? 'model-mismatch' : 'completed'
+        if (mismatch) comparison.modelMismatch = true
         metrics.push(other.metric)
-      } catch {
+      } catch (error) {
+        if (error.failedMetric) {
+          const { usage, ...metric } = error.failedMetric
+          const counts = {}
+          for (const key of [
+            'input_tokens',
+            'output_tokens',
+            'cached_input_tokens',
+            'cache_read_input_tokens',
+            'cache_creation_input_tokens',
+          ])
+            if (Number.isSafeInteger(usage?.[key]) && usage[key] >= 0) counts[key] = usage[key]
+          metrics.push({ ...metric, usage: counts, failed: true, reviewMode: 'comparison' })
+        }
         metrics[0].evaluation = 'failed'
         comparison = { skipped: true, recordedAt: Date.now() }
       }

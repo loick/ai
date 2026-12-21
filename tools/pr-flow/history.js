@@ -71,7 +71,8 @@ export function syncFailureKind(error) {
   if (message === 'Archive clone must be clean') return 'dirty-clone'
   if (/Archive (branch|has unrelated commits|rebase already)/.test(message)) return 'branch-state'
   if (/conflict|could not apply|non-fast-forward/i.test(message)) return 'git-conflict'
-  if (/authentication failed|could not read Username|publickey/i.test(message)) return 'authentication'
+  if (/authentication failed|could not read Username|publickey/i.test(message))
+    return 'authentication'
   if (/Memory path collision|diverged|timeline/i.test(message)) return 'memory-conflict'
   return failureKind(error)
 }
@@ -89,8 +90,7 @@ export async function flushHistory() {
     await locked('sync', () => sync(false))
   } catch (error) {
     if (error.message !== 'Busy: sync') {
-      if (read(state + '/history-error.json')?.message !== error.message)
-        await incident(error, 'history sync', false, 1, undefined, syncFailureKind(error))
+      await incident(error, 'history sync', false, 1, undefined, syncFailureKind(error))
       save(state + '/history-error.json', { time: Date.now(), message: error.message })
       console.error('History sync deferred. Run pr-flow sync to retry.')
     }
@@ -301,25 +301,36 @@ export async function sync(includeConfig, migrate = false) {
 }
 function diagnosticSummary(sources, sinceTime, scope) {
   // Sync copies reports under the same name. A local daily summary may be newer.
-  const reports = new Map()
-  for (const source of sources) {
-    for (const file of files(path.join(path.dirname(source), 'diagnostics'))) {
-      const report = read(file)
-      if (!report || !(Date.parse(report.time) >= sinceTime) || (scope && !scope.has(report.pr)))
-        continue
+  const dirs = sources.map((source) => path.join(path.dirname(source), 'diagnostics'))
+  const names = new Set()
+  const cutoff = new Date(Math.max(0, sinceTime)).toISOString().slice(0, 10)
+  for (const dir of dirs) {
+    for (const file of files(dir)) {
       const name = path.basename(file)
-      if (!reports.has(name) || reports.get(name).time <= report.time) reports.set(name, report)
+      // Daily summaries never span UTC dates. Legacy names still need a timestamp check.
+      if (/^\d{4}-\d{2}-\d{2}-/.test(name) && name.slice(0, 10) < cutoff) continue
+      names.add(name)
     }
   }
+  let reports = 0
   const byCause = Object.create(null)
   let occurrences = 0,
     recovered = 0
-  for (const report of reports.values()) {
-    const n = report.occurrences ?? 1
+  for (const name of names) {
+    let report
+    for (const dir of dirs) {
+      const copy = read(path.join(dir, name))
+      if (copy && (!report || copy.time >= report.time)) report = copy
+    }
+    if (!report || !(Date.parse(report.time) >= sinceTime) || (scope && !scope.has(report.pr)))
+      continue
+    reports++
+    const n =
+      Number.isSafeInteger(report.occurrences) && report.occurrences > 0 ? report.occurrences : 1
     const cause =
       report.type === 'review-output'
         ? [report.provider, report.stage, report.category].filter(Boolean).join('/')
-        : [report.operation, report.kind].join('/')
+        : [report.operation, report.kind].filter(Boolean).join('/')
     const group = (byCause[cause] ??= { occurrences: 0, recovered: 0 })
     occurrences += n
     group.occurrences += n
@@ -329,7 +340,7 @@ function diagnosticSummary(sources, sinceTime, scope) {
     }
   }
   return {
-    reports: reports.size,
+    reports,
     occurrences,
     recovered,
     unrecovered: occurrences - recovered,

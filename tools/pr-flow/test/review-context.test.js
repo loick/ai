@@ -361,16 +361,67 @@ test('archive errors distinguish local state, credentials, conflicts and network
     ['Authentication failed', 'authentication'],
     ['Could not resolve host', 'transport'],
     ['unclassified', 'failure'],
-  ]) assert.equal(syncFailureKind(Error(message)), kind)
+  ])
+    assert.equal(syncFailureKind(Error(message)), kind)
 })
 
 test('severe overlap requires matching identities and two severe ratings', async () => {
   const { comparisonOverlap } = await import('../review.js')
-  const baseline = [{ id: 'a', severity: 'critical' }, { id: 'b', severity: 'high' }]
+  const baseline = [
+    { id: 'a', severity: 'critical' },
+    { id: 'b', severity: 'high' },
+  ]
   const alternative = [
     { id: 'a', severity: 'high' },
     { id: 'b', severity: 'low' },
     { id: 'c', severity: 'critical' },
   ]
   assert.deepEqual(comparisonOverlap(baseline, alternative), { overlap: 2, severeOverlap: 1 })
+})
+
+test('paired evaluation checks signed hunk lines, rates and the reported model', async () => {
+  const { comparisonSkip } = await import('../review.js')
+  const c = config()
+  c.evaluation = { enabled: true, sonnet_vs_opus: true, sample_rate: 1 }
+  c.providers.claude.enabled = true
+  const reason = (n, reportedModel = 'opus') =>
+    comparisonSkip(
+      { c, reviewRound: 1, key: 'a' },
+      'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n' +
+        '+- bullet\n-+ bullet\n'.repeat(60) +
+        '+x\n'.repeat(n),
+      [],
+      1,
+      { provider: 'claude', model: 'opus' },
+      { reportedModel },
+    )
+  assert.equal(reason(0), undefined)
+  assert.equal(reason(1), 'too-large')
+  assert.equal(reason(0, 'sonnet'), 'model-mismatch')
+  for (const rate of [undefined, NaN, Infinity, -1, 1.1, '1']) {
+    c.evaluation.sample_rate = rate
+    assert.equal(reason(0), 'invalid-rate')
+  }
+})
+
+test('production regex and reviewer names avoid unrelated engineering checks', () => {
+  const text = plan('+const reviewer = regexp.test(value)', config())[0].instructions
+  assert.doesNotMatch(text, /across viewer|fail before/)
+})
+
+test('invalid diagnostic counts fall back to one and old daily files are skipped', () => {
+  const repo = 'org/counts'
+  save(state + '/history/counts.json', { repo, number: 8, time: Date.now(), metrics: [] })
+  const dir = state + '/diagnostics/'
+  fs.mkdirSync(dir, {recursive:true})
+  fs.writeFileSync(dir + '2000-01-01-old.json', 'invalid')
+  for (const [i, occurrences] of ['2', 0, -2, 1.5].entries())
+    save(dir + 'count' + i + '.json', {
+      type: 'technical',
+      operation: 'legacy',
+      time: new Date().toISOString(),
+      occurrences,
+    })
+  assert.equal(insights({ since: '1d' }).diagnostics.byCause.legacy.occurrences, 4)
+  fs.unlinkSync(dir + '2000-01-01-old.json')
 })

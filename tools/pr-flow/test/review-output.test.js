@@ -28,6 +28,7 @@ const schema=args.includes(flag)?args[args.indexOf(flag)+1]:null
 const shape=schema?JSON.parse(name==='claude'?schema:fs.readFileSync(schema,'utf8')):null
 fs.appendFileSync(log, JSON.stringify({schema:shape?.required,strict:prompt.includes('STRICT JSON')})+'\\n')
 if(name==='codex'){
+ if(process.env.FLOW_TEST_CONFLICT)console.log(JSON.stringify({type:'turn.started',model:'other'}))
  console.log(JSON.stringify({model_slug:'codex-real',total_cost_usd:0,item:{type:'agent_message',text:'{"findings":[]}'}}))
 }else{
  const messages=JSON.parse(fs.readFileSync(root+'/responses.json','utf8'))
@@ -195,9 +196,55 @@ test('nonzero CLI exits classify structured errors without storing command outpu
   const { run } = await import('../store.js')
   const { providerFailure } = await import('../diagnostics.js')
   await assert.rejects(
-    run(process.execPath, ['-e', 'console.error("PRIVATE");console.log("insufficient_quota");process.exitCode=1'], {
-      classifyFailure: providerFailure,
-    }),
+    run(
+      process.execPath,
+      ['-e', 'console.error("PRIVATE");console.log("insufficient_quota");process.exitCode=1'],
+      {
+        classifyFailure: providerFailure,
+      },
+    ),
     (error) => error.category === 'quota' && !error.message.includes('PRIVATE'),
   )
+})
+
+test('a failed comparison retains priced attempts and only numeric usage fields', async () => {
+  for (const name of ['claude', 'codex']) fs.rmSync(home + '/' + name + '.log', { force: true })
+  const c = structuredClone(defaults)
+  c.providers.claude.enabled = true
+  c.review.reviewers = { engineering: 'always' }
+  c.routing.strategy = 'thorough'
+  c.evaluation = { enabled: true, sonnet_vs_opus: true, sample_rate: 1, max_runs: 5 }
+  fs.writeFileSync(
+    home + '/responses.json',
+    JSON.stringify([
+      { result: valid, model: 'opus' },
+      incident,
+      {
+        is_error: true,
+        result: 'PRIVATE',
+        model: 'sonnet',
+        total_cost_usd: 0.02,
+        usage: { input_tokens: 3, output_tokens: 1, text: 'PRIVATE' },
+      },
+    ]),
+  )
+  const report = await review({ key: 'cmp', author: 'codex', c, reviewRound: 1 }, '+code', 'test')
+  assert.equal(report.metrics[0].evaluation, 'failed')
+  const m = report.metrics[1]
+  assert.equal(m.failed, true)
+  assert.equal(m.cost, 0.05)
+  assert.equal(m.usage.input_tokens, 13)
+  assert.equal(m.count, undefined)
+  assert.doesNotMatch(JSON.stringify(m), /PRIVATE/)
+})
+
+test('conflicting model IDs within one Codex stream stay unknown', async () => {
+  process.env.FLOW_TEST_CONFLICT = '1'
+  try {
+    const m = (await invoke(valid)).metrics[1]
+    assert.equal(m.incompleteModel, true)
+    assert.equal(m.reportedModel, undefined)
+  } finally {
+    delete process.env.FLOW_TEST_CONFLICT
+  }
 })
