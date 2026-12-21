@@ -313,13 +313,14 @@ function diagnosticSummary(sources, sinceTime, scope) {
       copies.get(name).push(file)
     }
   }
+  let unreadableReports = 0
   let reports = 0
   const byCause = Object.create(null)
   let occurrences = 0,
     recovered = 0
   for (const paths of copies.values()) {
     let report
-    let newest = sinceTime
+    let newest = -Infinity
     for (const file of paths) {
       let copy
       try {
@@ -328,14 +329,18 @@ function diagnosticSummary(sources, sinceTime, scope) {
         if (error instanceof SyntaxError) continue
         throw error
       }
-      if (typeof copy?.time !== 'string' || (scope && !scope.has(copy.pr))) continue
+      if (typeof copy?.time !== 'string') continue
       const time = Date.parse(copy.time)
       if (time >= newest) {
         newest = time
         report = copy
       }
     }
-    if (!report) continue
+    if (!report) {
+      unreadableReports++
+      continue
+    }
+    if (newest < sinceTime || (scope && !scope.has(report.pr))) continue
     reports++
     const n =
       Number.isSafeInteger(report.occurrences) && report.occurrences > 0 ? report.occurrences : 1
@@ -353,6 +358,7 @@ function diagnosticSummary(sources, sinceTime, scope) {
   }
   return {
     reports,
+    unreadableReports,
     occurrences,
     recovered,
     unrecovered: occurrences - recovered,

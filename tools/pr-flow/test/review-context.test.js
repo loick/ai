@@ -446,8 +446,43 @@ test('a valid diagnostic survives malformed copies in either source', () => {
       save(dir + '/diagnostics/example' + (1 - i) + '.json', {})
     }
     assert.equal(insights().diagnostics.byCause.copy.occurrences, 2)
+    for (const [i, dir] of [state, root].entries()) {
+      fs.writeFileSync(dir + '/diagnostics/example' + (1 - i) + '.json', '{')
+    }
+    assert.equal(insights().diagnostics.byCause.copy.occurrences, 2)
+    assert.equal(insights().diagnostics.unreadableReports, 0)
+    fs.writeFileSync(root + '/diagnostics/broken.json', '{')
+    assert.equal(insights().diagnostics.unreadableReports, 1)
+    fs.writeFileSync(state + '/diagnostics/broken.json', '{')
+    assert.equal(insights().diagnostics.unreadableReports, 1)
   } finally {
     if (original) fs.writeFileSync(file, original)
     else fs.rmSync(file)
   }
+})
+
+test('bare multi-file patches exclude headers but count signed content', async () => {
+  const { comparisonSkip } = await import('../review.js')
+  const c = config()
+  c.evaluation = { enabled: true, sonnet_vs_opus: true, sample_rate: 1 }
+  const file = (name, n) =>
+    '--- a/' +
+    name +
+    '\n+++ b/' +
+    name +
+    '\n@@ -1 +1,' +
+    (n - 1) +
+    ' @@\n--- deleted\n+++ added\n' +
+    '+line\n'.repeat(n - 2)
+  const reason = (n) =>
+    comparisonSkip(
+      { c, reviewRound: 1, key: 'a' },
+      file('a', 60) + file('b', n),
+      [],
+      1,
+      { provider: 'claude', model: 'opus' },
+      {},
+    )
+  assert.equal(reason(60), undefined)
+  assert.equal(reason(61), 'too-large')
 })

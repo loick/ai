@@ -551,6 +551,41 @@ export function comparisonOverlap(primary, alternative) {
 const opusModel = /^(?:claude-)?opus(?:[-.]\d+)*$/i
 const sonnetModel = /^(?:claude-)?sonnet(?:[-.]\d+)*$/i
 
+function changedLineCount(diff) {
+  const lines = diff.split('\n')
+  let oldLeft = 0,
+    newLeft = 0,
+    changed = 0
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const hunk = line.match(/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/)
+    if (hunk) {
+      oldLeft = Number(hunk[1] ?? 1)
+      newLeft = Number(hunk[2] ?? 1)
+      continue
+    }
+    if (line.startsWith('diff --git ')) {
+      oldLeft = newLeft = 0
+      continue
+    }
+    // A removed line and an added line can themselves resemble file headers.
+    if (
+      oldLeft <= 0 &&
+      newLeft <= 0 &&
+      line.startsWith('--- ') &&
+      lines[i + 1]?.startsWith('+++ ') &&
+      lines[i + 2]?.startsWith('@@ ')
+    ) {
+      i++
+      continue
+    }
+    if (line[0] === ' ' || line[0] === '-') oldLeft--
+    if (line[0] === ' ' || line[0] === '+') newLeft--
+    if (line[0] === '+' || line[0] === '-') changed++
+  }
+  return changed
+}
+
 export function comparisonSkip(ctx, diff, jobs, parts, primary, metric) {
   const exp = ctx.c.evaluation
   if (!exp.enabled) return 'disabled'
@@ -568,13 +603,7 @@ export function comparisonSkip(ctx, diff, jobs, parts, primary, metric) {
       return 'not-subscription-opus'
     if (metric.reportedModel && !opusModel.test(metric.reportedModel)) return 'model-mismatch'
     if (diff.length > 12000) return 'too-large'
-    let inHunk = !/^(?:diff --git |--- [^\n]+\n\+\+\+ )/.test(diff)
-    let changed = 0
-    for (const line of diff.split('\n')) {
-      if (line.startsWith('diff --git ')) inHunk = false
-      else if (line.startsWith('@@ ')) inHunk = true
-      else if (inHunk && /^[+-]/.test(line) && ++changed > 120) return 'too-large'
-    }
+    if (changedLineCount(diff) > 120) return 'too-large'
     if (
       jobs.some((j) => ['security', 'database'].includes(j.name)) ||
       /auth|payment|billing|migration|permission|secret|transaction/i.test(diff)
