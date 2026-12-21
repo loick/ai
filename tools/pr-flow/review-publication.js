@@ -27,7 +27,18 @@ const clean = (value) =>
     .replaceAll('![', '! [')
     .trim()
 
-export function changedLines(diff) {
+// With core.quotePath=false Git still C-quotes backslashes, quotes and controls.
+function headerPath(row) {
+  const name = row.slice(4).replace(/\t$/, '')
+  if (name === '/dev/null') return
+  if (!name.startsWith('"')) return name.slice(2)
+  const escapes = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' }
+  return name.slice(3, -1).replace(/\\([0-7]{3}|.)/g, (_, code) =>
+    code.length === 3 ? String.fromCharCode(parseInt(code, 8)) : escapes[code] ?? code,
+  )
+}
+
+export function changedLines(diff, requested) {
   const lines = new Map(),
     removed = new Map()
   let file, oldFile, left, right
@@ -36,9 +47,9 @@ export function changedLines(diff) {
       file = oldFile = left = right = undefined
       continue
     }
-    if (right === undefined && row.startsWith('--- a/')) oldFile = row.slice(6).replace(/\t$/, '')
+    if (right === undefined && row.startsWith('--- ')) oldFile = headerPath(row)
     if (right === undefined && row.startsWith('+++ ')) {
-      file = row.startsWith('+++ b/') ? row.slice(6).replace(/\t$/, '') : oldFile
+      file = headerPath(row) ?? oldFile
       if (file && !lines.has(file)) {
         lines.set(file, new Set())
         removed.set(file, new Set())
@@ -50,10 +61,14 @@ export function changedLines(diff) {
       right = Number(match[2])
       continue
     }
-    if (!file || right === undefined) continue
-    if (row.startsWith('+')) lines.get(file).add(right++)
-    else if (row.startsWith('-')) removed.get(file).add(left++)
-    else if (row.startsWith(' ')) {
+    if (!file || right === undefined || row.startsWith('\\')) continue
+    if (row.startsWith('+')) {
+      if (!requested || requested.get(file)?.has(right)) lines.get(file).add(right)
+      right++
+    } else if (row.startsWith('-')) {
+      if (!requested || requested.get(file)?.has(left)) removed.get(file).add(left)
+      left++
+    } else {
       left++
       right++
     }
@@ -187,6 +202,87 @@ export function triageBatches(diff, candidates, limit) {
   }
   return chunks.filter((chunk) => chunk.candidates.length)
 }
+
+export async function publicationDiff(root, s, paths) {
+  // Git filters paths before detecting renames. Include the source so unchanged
+  // lines in the destination cannot become inline review anchors.
+  const range = s.base + '...' + s.head
+  const files = new Set(paths)
+  const pathspecs = () => [...files].map((file) => ':(top,literal)' + file)
+  const status = (...specs) => git(
+    root, 'diff', '--no-ext-diff', '--no-renames', '--diff-filter=AD', '--name-status',
+    '-z', range, '--', ...specs,
+  )
+  const limit = 1000
+  const endpoints = new Map()
+  const pairs = new Map()
+  if (await status(...pathspecs())) {
+    const changes = (await status()).split('\0')
+    let added = 0, deleted = 0
+    for (let i = 0; i + 1 < changes.length; i += 2) {
+      if (files.has(changes[i + 1])) endpoints.set(changes[i + 1], changes[i])
+      if (changes[i] === 'A') added++
+      else deleted++
+    }
+    // Git silently falls back to exact matches above its similarity budget.
+    check(added * deleted <= limit ** 2, 'Rename detection budget exceeded. Inspect the diff before publishing.')
+    if (added && deleted) {
+      const renames = await git(
+        root, 'diff', '--no-ext-diff', '--find-renames', '-l' + limit, '--diff-filter=R',
+        '--raw', '--no-abbrev', '-z', range,
+      )
+      const fields = renames.split('\0')
+      for (let i = 0; i + 2 < fields.length; i += 3) {
+        const from = fields[i + 1], to = fields[i + 2]
+        if (files.has(from) || files.has(to)) {
+          // Raw records include both modes and object IDs. An unchanged
+          // gitlink may point to a commit absent from the superproject.
+          const [oldMode, newMode, before, after] = fields[i].slice(1).split(' ')
+          if (before !== after) {
+            check(oldMode !== '160000' && newMode !== '160000', 'Cannot anchor a changed submodule rename.')
+            pairs.set(from, to)
+          }
+          files.delete(from)
+          files.delete(to)
+        }
+      }
+    }
+  }
+
+  // A file can be a directory on the opposite side. Compare matched blobs
+  // directly and separate additions from deletions so siblings never enter
+  // the patch or the argument list, even for large directory transitions.
+  const diff = (...args) => git(
+    root, '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color',
+    '--unified=3', '--src-prefix=a/', '--dst-prefix=b/', ...args,
+  )
+  const patches = []
+  // Keep the combined patch within the existing single-command output budget.
+  let bytes = 0
+  function append(patch) {
+    if (!patch) return
+    bytes += Buffer.byteLength(patch) + (patches.length ? 1 : 0)
+    check(bytes <= 16_000_000, 'Publication diff exceeds 16 MB. Review fewer paths at once.')
+    patches.push(patch)
+  }
+  check(pairs.size <= 64, 'Too many edited renames in one publication. Review fewer paths at once.')
+  if (pairs.size) {
+    const base = await git(root, 'merge-base', s.base, s.head)
+    for (const [from, to] of pairs) {
+      append(await diff(base + ':' + from, s.head + ':' + to))
+    }
+  }
+  for (const [kind, filter] of [['A', 'A'], ['D', 'D'], [undefined, 'ad']]) {
+    const selected = [...files].filter((file) => endpoints.get(file) === kind)
+    if (!selected.length) continue
+    append(await diff(
+      '--no-renames', '--diff-filter=' + filter, range, '--',
+      ...selected.map((file) => ':(top,literal)' + file),
+    ))
+  }
+  return patches.join('\n')
+}
+
 export async function publishReview(p, s, c, report, incremental, saveNow) {
   const revision = revisionId(s)
   if (s.flowReviews.includes(revision)) return s
@@ -215,18 +311,7 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
   }
   const inline = candidates.filter((f) => !binary.has(f.file))
   if (inline.length) {
-    const selected = await git(
-      p.root,
-      '-c',
-      'core.quotePath=false',
-      'diff',
-      '--no-ext-diff',
-      '--no-color',
-      '--unified=3',
-      range,
-      '--',
-      ...pathspecs(inline),
-    )
+    const selected = await publicationDiff(p.root, s, inline.map((f) => f.file))
     const batches = triageBatches(selected, inline, c.review.max_chars)
     for (const { diff, lines, removed, candidates } of batches) {
       const imports = await dependencies(
@@ -380,6 +465,24 @@ export async function sendDraft(p, c, saveNow) {
     }
     delete p.reviewDraft
     return null
+  }
+  // Reconciliation can reset a rejected draft created with the old diff.
+  // Never discard a pending review or retry an uncertain write here.
+  if (!pending.length && !draft.delivery?.id && draft.delivery?.creates === 0 && body.comments?.length) {
+    const requested = new Map()
+    for (const { path, line } of body.comments) {
+      if (!requested.has(path)) requested.set(path, new Set())
+      requested.get(path).add(line)
+    }
+    const patch = await publicationDiff(p.root, latest, requested.keys())
+    const { lines, removed } = changedLines(patch, requested)
+    const invalid = body.comments.some(
+      ({ path, side, line }) => !(side === 'LEFT' ? removed : lines).get(path)?.has(line),
+    )
+    if (invalid) {
+      delete p.reviewDraft
+      return null
+    }
   }
   const delivery = (draft.delivery ??= { creates: 0 })
   const endpoint = 'repos/' + p.repo + '/pulls/' + p.number + '/reviews'
