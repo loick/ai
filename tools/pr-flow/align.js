@@ -32,6 +32,59 @@ async function unsafe(root, dir, ref) {
     return 'local changes'
 }
 
+const absent = '0'.repeat(40)
+async function trackingTip(root) {
+  const value = await git(root, 'for-each-ref', '--format=%(objectname) %(symref)', main)
+  if (value) return /^[a-f0-9]{40}$/.test(value) ? value : null
+  // for-each-ref omits dangling symbolic refs.
+  const symbolic = await git(root, 'symbolic-ref', '-q', main).catch(() => '')
+  return symbolic ? null : absent
+}
+
+async function sameTrees(root, s) {
+  const args = ['rev-parse', s.head + '^{tree}', s.merge + '^{tree}']
+  const trees = await git(root, '--no-replace-objects', ...args)
+  const [head, merge] = trees.split('\n')
+  return head === merge && trees === (await git(root, ...args))
+}
+
+async function outcome(root, ref, s, previous) {
+  try {
+    const branch = await git(root, 'rev-parse', ref)
+    const tracking = await trackingTip(root)
+    if (branch === s.merge && tracking === s.merge) return null
+    if (branch === s.head && tracking === previous) return 'ref commit rejected'
+  } catch {
+    // The checkout might have disappeared after Git accepted the commit.
+  }
+  return 'ref outcome unknown'
+}
+
+// Defer normal shutdown while any prepared transaction owns an index lock.
+const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
+let active = 0
+let stopping
+function defer(signal) {
+  stopping = signal
+}
+function acquire(lock) {
+  const fd = fs.openSync(lock, 'wx')
+  if (++active === 1) for (const signal of signals) process.on(signal, defer)
+  return () => {
+    try {
+      const current = fs.statSync(lock, { throwIfNoEntry: false })
+      const owned = fs.fstatSync(fd)
+      if (current?.ino === owned.ino && current.dev === owned.dev) fs.unlinkSync(lock)
+    } finally {
+      fs.closeSync(fd)
+      if (--active === 0) {
+        for (const signal of signals) process.off(signal, defer)
+        if (stopping) process.kill(process.pid, stopping)
+      }
+    }
+  }
+}
+
 // Git rejects symref-verify HEAD and an update to its referent in the same
 // transaction. Prepare locks the refs first, then check the checkout again.
 async function move(root, dir, ref, s, previous) {
@@ -45,10 +98,16 @@ async function move(root, dir, ref, s, previous) {
       'pr-flow: align merged branch with origin/main',
       '--stdin',
     ],
-    { cwd: root, timeout: 15000, stdio: ['pipe', 'pipe', 'ignore'] },
+    { cwd: root, stdio: ['pipe', 'pipe', 'ignore'] },
   )
   child.stdin.on('error', () => {})
-  const finished = once(child, 'close').catch(() => [-1])
+  const finished = once(child, 'exit').catch(() => [-1])
+  const deadline = setTimeout(() => child.kill('SIGTERM'), 15000)
+  const escalation = setTimeout(() => {
+    child.kill('SIGKILL')
+    child.stdout.destroy()
+    child.stdin.destroy()
+  }, 16000)
   const lines = createInterface({ input: child.stdout })
   try {
     child.stdin.write(
@@ -57,21 +116,36 @@ async function move(root, dir, ref, s, previous) {
     for await (const line of lines) {
       if (line !== 'prepare: ok') continue
       const lock = path.join(dir, 'index.lock')
-      const fd = fs.openSync(lock, 'wx')
+      let release
       try {
-        const reason = await unsafe(root, dir, ref)
+        release = acquire(lock)
+      } catch (error) {
+        if (error.code === 'EEXIST') return 'index locked'
+        throw error
+      }
+      try {
+        const reason =
+          (await unsafe(root, dir, ref)) ||
+          ((await trackingTip(root)) !== previous && 'tracking ref changed') ||
+          (!(await sameTrees(root, s)) && 'different trees') ||
+          (stopping && 'watcher stopping')
         child.stdin.end(reason ? 'abort\n' : 'commit\n')
         const [code] = await finished
-        return reason || (code === 0 ? null : 'ref commit failed')
+        if (reason) return reason
+        if (code === 0) return null
       } finally {
-        fs.closeSync(fd)
-        fs.unlinkSync(lock)
+        release()
       }
+      return outcome(root, ref, s, previous)
     }
     return 'ref preparation failed'
   } finally {
     child.stdin.end()
     await finished
+    clearTimeout(deadline)
+    clearTimeout(escalation)
+    child.stdout.destroy()
+    child.stdin.destroy()
   }
 }
 
@@ -90,7 +164,7 @@ export async function alignMergedBranch(p, s, jobs = []) {
   )
     return 'ineligible merge'
   if (p.paused || p.pendingPush) return 'paused or push pending'
-  if (p.parent || jobs.some((job) => job?.parent === p.key && p.key)) return 'stacked PR'
+  if (p.parent || (p.key && jobs.some((job) => job?.parent === p.key))) return 'stacked PR'
   const ref = 'refs/heads/' + branch
   let stage = 'checkout verification'
   try {
@@ -99,39 +173,41 @@ export async function alignMergedBranch(p, s, jobs = []) {
     const reason = await unsafe(root, dir, ref)
     if (reason) return reason
     if ((await git(root, 'rev-parse', 'HEAD')) !== s.head) return 'local tip changed'
-    const tracking = await git(root, 'for-each-ref', '--format=%(objectname) %(symref)', main)
-    if (!/^[a-f0-9]{40}$/.test(tracking)) return 'missing or symbolic tracking ref'
-
-    // Fetch objects only. A symbolic tracking ref must never redirect a fetch
-    // into an unrelated local branch. Update both refs together after validation.
-    stage = 'fetch'
-    await git(
-      root,
-      'fetch',
-      '--no-tags',
-      '--no-prune',
-      '--no-write-fetch-head',
-      '--no-recurse-submodules',
-      '--refmap=',
-      'origin',
-      'refs/heads/main',
-    )
+    const tracking = await trackingTip(root)
+    if (!tracking) return 'symbolic tracking ref'
+    const remoteMatches = async () =>
+      (await git(root, 'ls-remote', '--refs', 'origin', 'refs/heads/main')) === s.merge + '\trefs/heads/main'
     stage = 'remote verification'
-    const tip = await git(root, 'ls-remote', '--refs', 'origin', 'refs/heads/main')
-    if (tip !== s.merge + '\trefs/heads/main') return 'remote main moved'
-    stage = 'tree verification'
-    const trees = await git(
+    if (!(await remoteMatches())) return 'remote main moved'
+    const present = await git(
       root,
+      '--no-lazy-fetch',
       '--no-replace-objects',
-      'rev-parse',
-      s.head + '^{tree}',
+      'cat-file',
+      '-e',
       s.merge + '^{tree}',
+    ).then(
+      () => true,
+      () => false,
     )
-    if (
-      trees.split('\n')[0] !== trees.split('\n')[1] ||
-      trees !== (await git(root, 'rev-parse', s.head + '^{tree}', s.merge + '^{tree}'))
-    )
-      return 'different trees'
+    if (!present) {
+      stage = 'fetch'
+      await git(
+        root,
+        'fetch',
+        '--no-tags',
+        '--no-prune',
+        '--no-write-fetch-head',
+        '--no-recurse-submodules',
+        '--refmap=',
+        'origin',
+        'refs/heads/main',
+      )
+      stage = 'remote verification'
+      if (!(await remoteMatches())) return 'remote main moved'
+    }
+    stage = 'tree verification'
+    if (!(await sameTrees(root, s))) return 'different trees'
     stage = 'ref transaction'
     return await move(root, dir, ref, s, tracking)
   } catch {
