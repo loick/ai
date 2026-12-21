@@ -1380,27 +1380,73 @@ test('PR Flow findings need a recorded decision but only external bot threads ge
   assert.equal(job.pending, undefined)
 })
 
-test('binary findings do not block text triage or acquire invented line anchors', async () => {
-  const { triageBatches } = await import('../review-publication.js')
-  const file = 'posts/ci/planches/08.png'
-  const binary = { ...candidate, id: 'binary', file }
-  const patch = [
-    'diff --git a/' + file + ' b/' + file,
-    'new file mode 100644',
-    'index 0000000..9b5d5b6',
-    'Binary files /dev/null and b/' + file + ' differ',
-  ].join('\n')
-  const text = 'diff --git a/one.js b/one.js\n--- a/one.js\n+++ b/one.js\n@@ -0,0 +1 @@\n+code'
-  assert.deepEqual(triageBatches(patch, [binary], 120000), [])
-  const changed = patch.replace('/dev/null', 'a/' + file)
-  assert.deepEqual(triageBatches(changed, [binary], 120000), [])
-  const summary = payload({ head: 'abcdef12' }, [], [], 1, 'rev', false, undefined, false, 1)
-  assert.match(summary.body, /Skipped 1 binary review candidate/)
-  assert.equal(summary.comments, undefined)
-  const mixed = patch + '\n' + text
-  const batches = triageBatches(mixed, [binary, candidate], 120000)
-  assert.deepEqual(batches.flatMap((batch) => batch.candidates), [candidate])
-  assert.throws(() => triageBatches(patch, [candidate], 120000), /No valid inline anchor/)
-  const deleted = patch.replace('files /dev/null and b/' + file, 'files a/' + file + ' and /dev/null')
-  assert.deepEqual(triageBatches(deleted, [binary], 120000), [])
+test('publishReview counts binary candidates and only anchors changed text', async () => {
+  const { publishReview, triageBatches } = await import('../review-publication.js')
+  const root = fs.mkdtempSync(home + '/binary-')
+  await git(root, 'init', '-b', 'topic')
+  await git(root, 'config', 'user.email', 'test@example.org')
+  await git(root, 'config', 'user.name', 'Test')
+  await git(root, 'config', 'commit.gpgsign', 'false')
+  const bytes = Buffer.alloc(4096)
+  for (const name of ['old.png', 'deleted.png', 'changed.png'])
+    fs.writeFileSync(root + '/' + name, bytes)
+  await git(root, 'add', '.')
+  await git(root, 'commit', '-m', 'base')
+  const base = await git(root, 'rev-parse', 'HEAD')
+  fs.unlinkSync(root + '/deleted.png')
+  fs.renameSync(root + '/old.png', root + '/new.png')
+  bytes[0] = 1
+  for (const name of ['new.png', 'changed.png', 'a"b.png'])
+    fs.writeFileSync(root + '/' + name, bytes)
+  fs.writeFileSync(root + '/one.js', 'code\rBinary files /dev/null and b/missing.png differ\n')
+  await git(root, 'add', '.')
+  await git(root, 'commit', '-m', 'binary and text changes')
+  const head = await git(root, 'rev-parse', 'HEAD')
+  const diff = await git(root, 'diff', base, head)
+  assert.throws(
+    () => triageBatches(diff, [{ ...candidate, file: 'missing.png' }], 120000),
+    /anchor/,
+  )
+
+  async function publish(names) {
+    save(home + '/pr.json', {
+      state: 'OPEN',
+      author: { login: 'me' },
+      headRefOid: head,
+      baseRefOid: base,
+      baseRefName: 'main',
+      headRefName: 'topic',
+      reviews: group([]),
+      comments: group([]),
+      reviewThreads: group([]),
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: 'PENDING' } } }] },
+    })
+    fs.writeFileSync(home + '/sent', '')
+    const p = {
+      root,
+      repo: 'acme/demo',
+      key: 'acme/demo#4',
+      number: 4,
+      branch: 'topic',
+      metrics: [],
+      seen: [],
+    }
+    const report = {
+      plan: [{ name: 'engineering' }],
+      metrics: [{ name: 'engineering' }],
+      findings: names.map((file, i) => ({ ...candidate, file, id: String(i + 1).repeat(16) })),
+    }
+    await publishReview(p, await snapshot(p), config(), report, false, () => {})
+    return JSON.parse(fs.readFileSync(home + '/sent', 'utf8'))
+  }
+
+  const only = await publish(['a"b.png'])
+  assert.ok(only.body.includes('Skipped 1 binary review candidate without commentable lines.'))
+  assert.equal(only.comments, undefined)
+  const mixed = await publish(['old.png', 'new.png', 'changed.png', 'deleted.png', 'one.js'])
+  assert.ok(mixed.body.includes('Skipped 4 binary review candidates without commentable lines.'))
+  assert.deepEqual(
+    mixed.comments.map((c) => c.path),
+    ['one.js'],
+  )
 })

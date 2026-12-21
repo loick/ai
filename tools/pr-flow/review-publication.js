@@ -151,7 +151,9 @@ export function payload(
         ' flagged by multiple reviewers'
       : 'No new verified findings.',
     ...(skippedBinary
-      ? [`Skipped ${skippedBinary} binary review candidate(s) without commentable lines.`]
+      ? [
+          `Skipped ${skippedBinary} binary review candidate${skippedBinary === 1 ? '' : 's'} without commentable lines.`,
+        ]
       : []),
     '<!-- pr-flow-review:' + revision + ' -->',
   ].join('\n\n')
@@ -167,8 +169,6 @@ export function triageBatches(diff, candidates, limit) {
     ...changedLines(diff),
     candidates: [],
   }))
-  // Only Git's binary markers justify skipping an anchor. Unknown paths still fail.
-  const binaryMarkers = new Set(diff.match(/^Binary files .* differ$/gm))
   for (const candidate of candidates) {
     let best,
       distance = Infinity
@@ -182,14 +182,6 @@ export function triageBatches(diff, candidates, limit) {
           }
         }
     }
-    if (!best) {
-      const file = candidate.file
-      if (
-        binaryMarkers.has(`Binary files /dev/null and b/${file} differ`) ||
-        binaryMarkers.has(`Binary files a/${file} and b/${file} differ`) ||
-        binaryMarkers.has(`Binary files a/${file} and /dev/null differ`)
-      ) continue
-    }
     check(best, 'No valid inline anchor for ' + candidate.file)
     best.candidates.push(candidate)
   }
@@ -200,9 +192,29 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
   if (s.flowReviews.includes(revision)) return s
   const candidates = report.findings.filter((f) => !s.flowFindings.includes(f.id))
   let findings = []
-  let skippedBinary = 0
+  // NUL-delimited numstat preserves literal paths. Disable rename detection here
+  // so each side gets its own record, independent of quoting or patch contents.
+  const range = s.base + '...' + s.head
+  const pathspecs = (items) => [...new Set(items.map((f) => ':(top,literal)' + f.file))]
+  const binary = new Set()
   if (candidates.length) {
-    const paths = [...new Set(candidates.map((f) => f.file))]
+    const stats = await git(
+      p.root,
+      'diff',
+      '--no-ext-diff',
+      '--numstat',
+      '-z',
+      '--no-renames',
+      range,
+      '--',
+      ...pathspecs(candidates),
+    )
+    for (const row of stats.split('\0')) {
+      if (row.startsWith('-\t-\t')) binary.add(row.slice(4))
+    }
+  }
+  const inline = candidates.filter((f) => !binary.has(f.file))
+  if (inline.length) {
     const selected = await git(
       p.root,
       '-c',
@@ -211,12 +223,11 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
       '--no-ext-diff',
       '--no-color',
       '--unified=3',
-      s.base + '...' + s.head,
+      range,
       '--',
-      ...paths.map((file) => ':(top,literal)' + file),
+      ...pathspecs(inline),
     )
-    const batches = triageBatches(selected, candidates, c.review.max_chars)
-    skippedBinary = candidates.length - batches.reduce((n, b) => n + b.candidates.length, 0)
+    const batches = triageBatches(selected, inline, c.review.max_chars)
     for (const { diff, lines, removed, candidates } of batches) {
       const imports = await dependencies(
         p.root,
@@ -274,7 +285,7 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
     incremental,
     levels,
     report.plan[0]?.reason === 'validation',
-    skippedBinary,
+    candidates.length - inline.length,
   )
   const exclusive = new Set(findings.filter((f) => f.reviewers.length === 1).map((f) => f.id))
   for (const metric of report.metrics) {
