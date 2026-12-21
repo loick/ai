@@ -1,20 +1,20 @@
 ---
 name: ci-optimization
-description: Investigate and benchmark slow or costly CI, pre-commit or pre-push hooks, and CPU or memory contention across concurrent agents, or decide what to test when writing or reviewing a CI workflow or script.
+description: Investigate and benchmark slow or costly CI, pre-commit or pre-push hooks, CPU or memory contention, and repeated agent fixes or corrective pushes. Decide what to test when writing or reviewing a CI workflow or script.
 ---
 
 # Optimize CI and local Git hooks
 
-For a workflow test review, go directly to [Choose what to test](#choose-what-to-test). For a slow commit or push, start with [local hooks](#measure-local-hooks). For CI performance, start with real runs.
+For a workflow test review, go directly to [Choose what to test](#choose-what-to-test). For a slow commit or push, start with [local hooks](#measure-local-hooks). For repeated pushes or fix loops, [measure agent iteration costs](#measure-agent-iteration-costs). For CI performance, start with real runs.
 
 ## Measure local hooks
 
-1. Reproduce the actual hook in a disposable checkout with the same configuration, staged changes and unstaged edits. For pre-push, reproduce the outgoing ref range against a disposable remote. Keep the original index, working tree and remote untouched.
+1. Reproduce the actual hook in a disposable checkout with the same configuration, staged changes and unstaged edits. For pre-push, seed a disposable remote with the original destination refs and replay the same updates, including ref creations and deletions. Keep the original index, working tree and remote untouched.
 2. Time the entire hook and each child command. Record machine limits, CPU saturation, peak memory across the process tree, swap activity and any crashes. Count concurrent hooks, tasks per hook and workers per tool. Check for overlapping writes by formatters and fixers before running tasks together.
 3. For independent tasks such as lint and type checking, compare the current schedule with serial execution, then try a worker cap separately. Repeat paired trials from the same state, first in isolation and then under typical concurrent agent load. Match cache warmth and inputs. Stop if memory pressure or instability puts the machine at risk.
-4. Choose the fastest stable schedule that keeps the workstation responsive. Report whole-hook and individual timings separately. Verify a clean change passes and a known violation still blocks the operation. Check partially staged files, unrelated edits and auto-fixes against the original behavior. Keep the checks enabled.
+4. Choose the fastest stable schedule that keeps the workstation responsive. Report whole-hook and individual timings separately. Compare executed checks and their inputs against the baseline. Verify a clean change passes. Introduce one isolated violation per mandatory check and confirm each independently blocks the operation. Check partially staged files, unrelated edits and auto-fixes against the original behavior. Keep the checks enabled.
 
-Nested parallelism can exhaust a shared machine. For example, [TypeScript 7](https://devblogs.microsoft.com/typescript/announcing-typescript-7.0/) can parallelize type checking inside a parallel build. Test a supported limit at one layer at a time.
+Nested parallelism can exhaust a shared machine. For example, [TypeScript 7](https://devblogs.microsoft.com/typescript/announcing-typescript-7.0/) can parallelize type checking inside a parallel build. Vary one documented limit per trial, such as build concurrency with type-checker parallelism fixed or vice versa.
 
 ## Start with real runs
 
@@ -26,11 +26,11 @@ Set the target before choosing an experiment, such as p95 time to the required v
 
 When failures or retries drive the wait, measure first-attempt failure rate, pass-on-retry rate, and minutes spent rerunning. Compare attempts on the same revision and keep the original failure visible. Classify confirmed regressions, intermittent failures, runner failures, and unknowns separately. [Google's experience with flaky tests](https://testing.googleblog.com/2016/05/flaky-tests-at-google-and-how-we.html)
 
-## Investigate concurrent agents
+## Measure agent iteration costs
 
 - **Queued builds.** Compare peak and off-peak waits for similar changes. If eligible runners sit idle, inspect provider limits, concurrency groups and scheduler rules before adding capacity. Measure push-to-verdict time separately from workflow runtime. [Harness on bursts of PR checks](https://www.harness.io/blog/when-code-stops-being-the-bottleneck)
 - **Repeated fixes.** When task identifiers are available, group runs across revisions by task. Separate same-revision retries from corrective pushes. Track time to first actionable failure, attempts to green and total runner minutes per task. Report abandoned and unfinished tasks separately.
-- **Recurring diagnostics.** For a frequent lint or type error, replay the same failures with and without a concrete repair example in the diagnostic. Hold the model, tools and rules fixed. Compare first-fix success and verify the agent fixed the code without suppressing the check. [OpenAI on agent-facing diagnostics](https://openai.com/index/harness-engineering/)
+- **Recurring diagnostics.** For a frequent lint or type error, replay the same failures with and without a concrete repair example in the diagnostic. Start each trial in a fresh session with identical initial context and a fresh copy of the same failing checkout. Hold the model, tools and rules fixed. Compare first-fix success and verify the agent fixed the code without suppressing the check. [OpenAI on agent-facing diagnostics](https://openai.com/index/harness-engineering/)
 
 ## Pick the smallest useful experiment
 
@@ -55,7 +55,7 @@ Name the failure a developer or downstream job would observe. If the normal PR r
 
 Freeze the proposed selection before observing outcomes, then run the full suite on the same revision. Compare how many confirmed faulty revisions would still be blocked, how many would be missed, and how much work would be avoided. Count a revision as caught if at least one selected test would report the regression. Report intermittent failures separately and give the number of faulty revisions observed. Run the full suite when selection inputs are missing or ambiguous. [Meta's predictive test selection study](https://arxiv.org/abs/1810.05286)
 
-For a fast exploratory loop, keep any sampled tests reproducible across attempts by recording the seed and selected test identities. Always include targeted regression tests. [Anthropic’s compiler experiment](https://www.anthropic.com/research/building-c-compiler)
+For a fast exploratory loop, keep any sampled tests reproducible across attempts by recording the seed and selected test identities. Always include targeted regression tests. [Anthropic's compiler experiment](https://www.anthropic.com/research/building-c-compiler)
 
 Limit reduced suites to local iteration and PR feedback. Preserve mandatory hook checks. Account for the full suite on the merge candidate through execution or valid cached results. In a controlled trial, verify that a regression missed by the PR selector still blocks the merge.
 
