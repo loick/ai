@@ -43,6 +43,9 @@ test('ready PRs stay in activity without new or previously queued session alerts
   assert.match(job.activity.at(-1).text, /Ready for review/)
   assert.deepEqual(files(dir), [])
   save(dir + '/legacy.json', { key: job.key, status: job.status })
+  assert.equal(hook(job.session, 'Stop'), '')
+  assert.deepEqual(files(dir), [])
+  save(dir + '/legacy.json', { key: job.key, status: job.status })
   const blocked = { ...job, key: 'owner/app#4', status: 'needs-attention' }
   save(state + '/prs/blocked.json', blocked)
   save(dir + '/next.json', { key: blocked.key, status: blocked.status })

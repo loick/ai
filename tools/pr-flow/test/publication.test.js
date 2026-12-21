@@ -1387,22 +1387,24 @@ test('publishReview counts binary candidates and only anchors changed text', asy
   await git(root, 'config', 'user.email', 'test@example.org')
   await git(root, 'config', 'user.name', 'Test')
   await git(root, 'config', 'commit.gpgsign', 'false')
-  const bytes = Buffer.alloc(4096)
-  for (const name of ['old.png', 'deleted.png', 'changed.png'])
-    fs.writeFileSync(root + '/' + name, bytes)
+  await git(root, 'config', 'diff.renames', 'true')
+  const binary = (name, value) => fs.writeFileSync(root + '/' + name, Buffer.from([0, value]))
+  binary('old.png', 1)
+  binary('deleted.png', 2)
+  binary('changed.png', 3)
   await git(root, 'add', '.')
   await git(root, 'commit', '-m', 'base')
   const base = await git(root, 'rev-parse', 'HEAD')
   fs.unlinkSync(root + '/deleted.png')
   fs.renameSync(root + '/old.png', root + '/new.png')
-  bytes[0] = 1
-  for (const name of ['new.png', 'changed.png', 'a"b.png'])
-    fs.writeFileSync(root + '/' + name, bytes)
+  binary('changed.png', 4)
+  binary('a"b.png', 5)
   fs.writeFileSync(root + '/one.js', 'code\rBinary files /dev/null and b/missing.png differ\n')
   await git(root, 'add', '.')
   await git(root, 'commit', '-m', 'binary and text changes')
   const head = await git(root, 'rev-parse', 'HEAD')
   const diff = await git(root, 'diff', base, head)
+  assert.ok(diff.includes('rename from old.png\nrename to new.png'))
   assert.throws(
     () => triageBatches(diff, [{ ...candidate, file: 'missing.png' }], 120000),
     /anchor/,
@@ -1440,11 +1442,15 @@ test('publishReview counts binary candidates and only anchors changed text', asy
     return JSON.parse(fs.readFileSync(home + '/sent', 'utf8'))
   }
 
+  await assert.rejects(publish(['one.js', 'missing.png']), /No valid inline anchor for missing\.png/)
+  assert.equal(fs.readFileSync(home + '/sent', 'utf8'), '')
   const only = await publish(['a"b.png'])
   assert.ok(only.body.includes('Skipped 1 binary review candidate without commentable lines.'))
   assert.equal(only.comments, undefined)
-  const mixed = await publish(['old.png', 'new.png', 'changed.png', 'deleted.png', 'one.js'])
-  assert.ok(mixed.body.includes('Skipped 4 binary review candidates without commentable lines.'))
+  const mixed = await publish([
+    'old.png', 'new.png', 'changed.png', 'deleted.png', 'changed.png', 'one.js',
+  ])
+  assert.ok(mixed.body.includes('Skipped 5 binary review candidates without commentable lines.'))
   assert.deepEqual(
     mixed.comments.map((c) => c.path),
     ['one.js'],
