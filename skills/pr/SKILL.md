@@ -19,7 +19,7 @@ Before coding, register the intended work on the local board. For a known series
 
 ## One implementation agent per PR
 
-When delegation is available and permitted, assign one subagent to each PR that needs code changes, including a single PR. Follow the delegation rules in pr-watch. Give the worker its own unlocked worktree and branch, scope, acceptance criteria, base, constraints and relevant lessons. It implements, tests and commits locally under step 2. Keep its handle with the work item, then associate it with the published PR for later rounds. Skip creating a worker for an already committed change until a correction needs one.
+When delegation is available and permitted, assign one subagent to each PR that needs code changes, including a single PR. Follow the delegation rules in pr-watch. For initial implementation, give the worker its own unlocked worktree and branch, scope, acceptance criteria, base, constraints and relevant lessons. It implements, tests and commits locally under step 2. For every correction, including the first assignment on an existing PR, use the checkout selected by pr-watch step 3. Keep its handle with the work item, then associate it with the published PR for later rounds. Skip creating a worker for an already committed change until a correction needs one.
 
 ## Parallel development
 
