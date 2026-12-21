@@ -1,3 +1,4 @@
+import { alignMergedBranch } from './align.js'
 import { githubWriteStatus, rateRejected, WriteDeferred } from './github-writes.js'
 import { monitorOrigin } from './origin-monitor.js'
 import { incident } from './diagnostics.js'
@@ -660,6 +661,22 @@ async function pollPR(key, manual) {
       delete p.retryOperation
       if (s.closed) {
         fs.rmSync(state + '/requests/' + hash(key), { recursive: true, force: true })
+        if (s.closed === 'MERGED' && s.merge) {
+          try {
+            const checkout = await current(p.root)
+            const reason =
+              checkout.root === p.root && checkout.repo === p.repo
+                ? await alignMergedBranch(p, s, list())
+                : 'repository changed'
+            progress(
+              p,
+              c,
+              reason ? 'Skipped local alignment: ' + reason : 'Aligned local branch with origin/main',
+            )
+          } catch {
+            progress(p, c, 'Skipped local alignment: repository unavailable')
+          }
+        }
         progress(p, c, s.closed)
         if (s.closedAt) p.snapshot = { ...p.snapshot, createdAt: s.createdAt, closedAt: s.closedAt }
         archive(p, c, s.closed)

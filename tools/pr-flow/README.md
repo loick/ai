@@ -110,6 +110,8 @@ pr-flow stop
 
 Cross-session requests are queued on disk. A successful takeover suspends automation for the PR. If a writer is busy, wait for takeover to succeed before editing. The lock protects cooperating clients on this machine. A separate clone on another computer cannot see it. Use a single watcher machine. Local branches in your development checkout can lag behind watcher commits. Fetch before manual work.
 
+After GitHub confirms a merge into `main`, the watcher aligns the checked-out PR branch with `origin/main` when the worktree is clean, the local tip still matches the PR head, and the fetched main tip is the merge commit with exactly the same files. This clears the branch diff after a squash merge. The watcher skips stacked PRs and active Git operations. It never pushes this update or rewrites files. A failed alignment does not block archival. The previous branch tip remains in the local reflog.
+
 While GitHub reports a merge queue entry, the board shows its position and queue checks separately from PR checks. The watcher continues polling and defers corrections and merge requests until the PR leaves the queue.
 
 When the registered worktree directory disappears, the watcher suspends polling for that PR. After 60 seconds of observed absence it stops tracking locally and skips automatic rediscovery. Explicitly watch from a fresh checkout to register again. Claimed corrections, queued requests, outstanding replies and uncertain writes require inspection first. Closing an agent window alone does not stop tracking.

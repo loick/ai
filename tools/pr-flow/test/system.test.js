@@ -471,9 +471,37 @@ process.exit(result.status ?? 1)
   assert.doesNotMatch(board, /Auto-merge|Waiting for CI|BLOCKED/)
   assert.equal(calls().match(/pr merge/g).length, merges)
   pr.state = 'MERGED'
-  save(temp + '/pr.json', pr)
-  await cli('tick')
-  assert.equal((await json('status', '--json')).prs.length, 0)
+  const job = read(jobFile(key))
+  const archived = async () => {
+    save(jobFile(key), job)
+    save(temp + '/pr.json', pr)
+    await cli('tick')
+    assert.equal((await json('status', '--json')).prs.length, 0)
+    const result = await json('show', key)
+    assert.equal(result.status, 'MERGED')
+    return result.activity.map((entry) => entry.text).join('\n')
+  }
+  await archived() // GitHub omitted the merge commit.
+  pr.headRefOid = await git(root, 'rev-parse', 'HEAD')
+  const tree = await git(root, 'rev-parse', 'HEAD^{tree}')
+  const merged = await git(root, 'commit-tree', tree, '-p', base, '-m', 'squash')
+  pr.mergeCommit = { oid: merged }
+  await git(root, 'push', 'origin', merged + ':refs/heads/main')
+  assert.match(await archived(), /repository unavailable/)
+  // Present the local bare fixture as the registered GitHub repository.
+  mock(
+    'git',
+    `
+if(args.join(' ')==='remote get-url origin') console.log('https://github.com/acme/demo.git')
+else process.exit(require('node:child_process').spawnSync(${JSON.stringify(realGit)},args,{stdio:'inherit'}).status ?? 1)
+`,
+  )
+  try {
+    assert.match(await archived(), /Aligned local branch with origin\/main/)
+    assert.equal(await git(root, 'rev-parse', 'HEAD'), merged)
+  } finally {
+    fs.unlinkSync(temp + '/git')
+  }
   assert.equal(insights({ org: 'acme' }).prs, 1)
   assert.equal(insights({ org: 'other' }).prs, 0)
   assert.doesNotMatch(
