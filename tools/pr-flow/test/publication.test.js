@@ -69,8 +69,9 @@ const fake = (name, body) =>
 fake(
   'codex',
   `
-const candidates=input.includes('Verify each candidate')?JSON.parse(input.trim().split('\\n').at(-1)).candidates:null
-if(candidates)fs.writeFileSync(home+'/anchors.json',JSON.stringify(JSON.parse(input.trim().split('\\n').at(-1)).anchors))
+const verification=input.includes('Verify each candidate')?JSON.parse(input.trim().split('\\n').at(-1)):null
+const candidates=verification?.candidates
+if(candidates)fs.writeFileSync(home+'/anchors.json',JSON.stringify(verification.anchors))
 const result=candidates?{decisions:candidates.map(f=>({...f,verdict:'publish',evidence:'Throws on null',fix:'Guard the input'}))}:{findings:[{file:'one.js',line:1,issue:'Missing guard',severity:'high'}]}
 log({type:'thread.started',model:'test-codex-actual'})
 log({item:{type:'agent_message',text:JSON.stringify(result)}})
@@ -241,6 +242,10 @@ test('an inline review of a renamed file only targets the actual changes', async
   await git(root, 'config', 'user.name', 'Test')
   await git(root, 'config', 'commit.gpgsign', 'false')
   await git(root, 'config', 'diff.renameLimit', '1')
+  await git(root, 'config', 'diff.noprefix', 'true')
+  fs.mkdirSync(root + '/lib')
+  fs.writeFileSync(root + '/lib/old.js', 'lib row\n'.repeat(25))
+  fs.writeFileSync(root + '/a"b.js', 'old')
   const rows = Array.from({ length: 20 }, (_, i) => 'line ' + i)
   fs.writeFileSync(root + '/cli', rows.map(x => 'cli ' + x).join('\n'))
   fs.writeFileSync(root + '/pure', 'unchanged')
@@ -251,10 +256,14 @@ test('an inline review of a renamed file only targets the actual changes', async
   const file = 'next [test].js'
   await git(root, 'mv', 'old name.js', file)
   await git(root, 'mv', 'pure', 'moved')
+  fs.renameSync(root + '/lib/old.js', root + '/archive.js')
+  fs.rmdirSync(root + '/lib')
+  fs.writeFileSync(root + '/lib', 'lib row\n'.repeat(25) + 'new')
+  fs.writeFileSync(root + '/a"b.js', 'new')
   fs.unlinkSync(root + '/cli')
   fs.mkdirSync(root + '/cli')
   fs.writeFileSync(root + '/cli/index.js', rows.map(x => 'cli ' + x).join('\n') + '\nnew')
-  fs.writeFileSync(root + '/cli/other.js', 'unrelated sibling')
+  fs.writeFileSync(root + '/cli/other.js', 'unrelated sibling'.repeat(60000))
   rows[2] = 'replacement'
   fs.writeFileSync(root + '/' + file, rows.join('\n'))
   fs.writeFileSync(root + '/other.js', 'unrelated')
@@ -266,7 +275,12 @@ test('an inline review of a renamed file only targets the actual changes', async
   assert.deepEqual([...lines.keys()], [file])
   assert.deepEqual([...lines.get(file)], [3])
   assert.deepEqual([...removed.get(file)], [3])
-  assert.equal(await publicationDiff(root, { base, head }, ['pure']), '')
+  const pure = changedLines(await publicationDiff(root, { base, head }, ['pure']))
+  assert.equal(pure.lines.size + pure.removed.size, 0)
+  const quoted = changedLines(await publicationDiff(root, { base, head }, ['a"b.js']))
+  assert.deepEqual([...quoted.lines.get('a"b.js')], [1])
+  const replacement = changedLines(await publicationDiff(root, { base, head }, ['lib']))
+  assert.equal(replacement.lines.get('lib').size, 26)
   const nested = await publicationDiff(root, { base, head }, ['cli/index.js'])
   assert.match(nested, /rename from cli/)
   assert.doesNotMatch(nested, /unrelated sibling/)

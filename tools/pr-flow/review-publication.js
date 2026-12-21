@@ -27,6 +27,17 @@ const clean = (value) =>
     .replaceAll('![', '! [')
     .trim()
 
+// With core.quotePath=false Git still C-quotes backslashes, quotes and controls.
+function headerPath(row) {
+  const name = row.slice(4).replace(/\t$/, '')
+  if (name === '/dev/null') return
+  if (!name.startsWith('"')) return name.slice(2)
+  const escapes = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' }
+  return name.slice(3, -1).replace(/\\([0-7]{3}|.)/g, (_, code) =>
+    code.length === 3 ? String.fromCharCode(parseInt(code, 8)) : escapes[code] ?? code,
+  )
+}
+
 export function changedLines(diff, requested) {
   const lines = new Map(),
     removed = new Map()
@@ -36,9 +47,9 @@ export function changedLines(diff, requested) {
       file = oldFile = left = right = undefined
       continue
     }
-    if (right === undefined && row.startsWith('--- a/')) oldFile = row.slice(6).replace(/\t$/, '')
+    if (right === undefined && row.startsWith('--- ')) oldFile = headerPath(row)
     if (right === undefined && row.startsWith('+++ ')) {
-      file = row.startsWith('+++ b/') ? row.slice(6).replace(/\t$/, '') : oldFile
+      file = headerPath(row) ?? oldFile
       if (file && !lines.has(file)) {
         lines.set(file, new Set())
         removed.set(file, new Set())
@@ -50,10 +61,14 @@ export function changedLines(diff, requested) {
       right = Number(match[2])
       continue
     }
-    if (!file || right === undefined) continue
-    if (row.startsWith('+')) lines.get(file).add(right++)
-    else if (row.startsWith('-')) removed.get(file).add(left++)
-    else if (row.startsWith(' ')) {
+    if (!file || right === undefined || row.startsWith('\\')) continue
+    if (row.startsWith('+')) {
+      if (!requested || requested.get(file)?.has(right)) lines.get(file).add(right)
+      right++
+    } else if (row.startsWith('-')) {
+      if (!requested || requested.get(file)?.has(left)) removed.get(file).add(left)
+      left++
+    } else {
       left++
       right++
     }
@@ -194,23 +209,45 @@ export async function publicationDiff(root, s, paths) {
   const range = s.base + '...' + s.head
   const files = new Set(paths)
   const pathspecs = () => [...files].map((file) => ':(top,literal)' + file)
-  const endpoints = await git(
-    root, 'diff', '--no-ext-diff', '--no-renames', '--diff-filter=AD', '--name-only', '-z',
-    range, '--', ...pathspecs(),
+  const status = (...specs) => git(
+    root, 'diff', '--no-ext-diff', '--no-renames', '--diff-filter=AD', '--name-status',
+    '-z', range, '--', ...specs,
   )
-  if (endpoints) {
-    // A local diff.renameLimit must not silently turn edited renames into additions.
-    const renames = await git(
-      root, 'diff', '--no-ext-diff', '--find-renames', '-l0', '--diff-filter=R',
-      '--name-status', '-z', range,
-    )
-    const fields = renames.split('\0')
-    for (let i = 0; i + 2 < fields.length; i += 3) {
-      const from = fields[i + 1], to = fields[i + 2]
-      if (files.has(from) || files.has(to)) files.add(from).add(to)
+  const limit = 1000
+  const exclude = []
+  if (await status(...pathspecs())) {
+    const changes = (await status()).split('\0')
+    let added = 0, deleted = 0
+    for (let i = 0; i + 1 < changes.length; i += 2) {
+      if (changes[i] === 'A') added++
+      else deleted++
+    }
+    // Git silently falls back to exact matches above its similarity budget.
+    check(added * deleted <= limit ** 2, 'Rename detection budget exceeded. Inspect the diff before publishing.')
+    if (added && deleted) {
+      const renames = await git(
+        root, 'diff', '--no-ext-diff', '--find-renames', '-l' + limit, '--diff-filter=R',
+        '--name-status', '-z', range,
+      )
+      const fields = renames.split('\0')
+      for (let i = 0; i + 2 < fields.length; i += 3) {
+        const from = fields[i + 1], to = fields[i + 2]
+        if (files.has(from) || files.has(to)) files.add(from).add(to)
+      }
+    }
+    // A literal endpoint may also name a directory on the other side.
+    for (let i = 1; i < changes.length; i += 2) {
+      const file = changes[i]
+      if (files.has(file)) continue
+      for (let j = file.indexOf('/'); j >= 0; j = file.indexOf('/', j + 1)) {
+        if (files.has(file.slice(0, j))) {
+          exclude.push(':(top,literal,exclude)' + file)
+          break
+        }
+      }
     }
   }
-  const patch = await git(
+  return git(
     root,
     '-c',
     'core.quotePath=false',
@@ -219,17 +256,14 @@ export async function publicationDiff(root, s, paths) {
     '--no-color',
     '--unified=3',
     '--find-renames',
-    '-l0',
+    '-l' + limit,
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
     range,
     '--',
     ...pathspecs(),
+    ...exclude,
   )
-  // A literal path can also select descendants after a file becomes a directory.
-  return patch.split(/(?=^diff --git )/m).filter((part) => {
-    const header = part.split(/^@@ /m, 1)[0]
-    const path = header.match(/^\+\+\+ b\/(.*)$/m) ?? header.match(/^--- a\/(.*)$/m)
-    return path && files.has(path[1].replace(/\t$/, ''))
-  }).join('')
 }
 
 export async function publishReview(p, s, c, report, incremental, saveNow) {
