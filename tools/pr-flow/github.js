@@ -13,7 +13,7 @@ const query = `query($owner:String!,$repo:String!,$number:Int!){
  viewer{login}
  repository(owner:$owner,name:$repo){pullRequest(number:$number){
  id url title body createdAt closedAt state isDraft isCrossRepository author{login} headRefName headRefOid baseRefName baseRefOid
- mergeable mergeStateStatus reviewDecision autoMergeRequest{enabledAt} mergeQueueEntry{position state enqueuedAt}
+ mergeCommit{oid} mergeable mergeStateStatus reviewDecision autoMergeRequest{enabledAt} mergeQueueEntry{position state enqueuedAt}
  commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:1){
    checkRunCountsByState{state count} statusContextCountsByState{state count}
  } }}}}
@@ -145,7 +145,15 @@ export async function snapshot(p, verify) {
   const pr = check(data?.repository?.pullRequest, 'PR unavailable')
   check(['OPEN', 'CLOSED', 'MERGED'].includes(pr.state), 'Unexpected GitHub state')
   if (pr.state !== 'OPEN')
-    return verify ? false : { closed: pr.state, closedAt: pr.closedAt, createdAt: pr.createdAt }
+    return verify ? false : {
+      closed: pr.state,
+      closedAt: pr.closedAt,
+      createdAt: pr.createdAt,
+      branch: pr.headRefName,
+      head: pr.headRefOid,
+      baseBranch: pr.baseRefName,
+      merge: !pr.isCrossRepository && pr.author?.login === data.viewer.login ? pr.mergeCommit?.oid : null,
+    }
   check(
     pr.author?.login === data.viewer.login && !pr.isCrossRepository,
     'Only your same-repository PRs are supported',
