@@ -282,8 +282,31 @@ test('an inline review of a renamed file only targets the actual changes', async
   const replacement = changedLines(await publicationDiff(root, { base, head }, ['lib']))
   assert.equal(replacement.lines.get('lib').size, 26)
   const nested = await publicationDiff(root, { base, head }, ['cli/index.js'])
-  assert.match(nested, /rename from cli/)
+  assert.match(nested, /diff --git a\/cli b\/cli\/index.js/)
   assert.doesNotMatch(nested, /unrelated sibling/)
+})
+
+test('rename budget includes its boundary and handles thousands of siblings', async () => {
+  const root = fs.mkdtempSync(path.join(home, 'rename-budget-'))
+  await git(root, 'init', '-b', 'main')
+  await git(root, 'config', 'user.email', 'test@example.org')
+  await git(root, 'config', 'user.name', 'Test')
+  const write = (command, input) =>
+    execFileSync('git', command, { cwd: root, input, encoding: 'utf8' }).trim()
+  const blob = write(['hash-object', '-w', '--stdin'], 'content\n')
+  const tree = (prefix, n) => write(['mktree'], Array.from({ length: n }, (_, i) =>
+    '100644 blob ' + blob + '\t' + prefix + i + '\n').join(''))
+  const commit = (id, parent) => git(root, 'commit-tree', id, '-m', 'fixture', ...(parent ? ['-p', parent] : []))
+  const base = await commit(tree('old', 1000))
+  const head = await commit(tree('new', 1000), base)
+  assert.equal(await publicationDiff(root, { base, head }, ['new0']), '')
+  const over = await commit(tree('new', 1001), base)
+  await assert.rejects(publicationDiff(root, { base, head: over }, ['new0']), /budget exceeded/)
+  const before = await commit(write(['mktree'], '100644 blob ' + blob + '\tdir\n'))
+  const children = tree('child-' + 'x'.repeat(100), 3000)
+  const after = await commit(write(['mktree'], '040000 tree ' + children + '\tdir\n'), before)
+  const patch = await publicationDiff(root, { base: before, head: after }, ['dir'])
+  assert.equal(patch, '')
 })
 
 test('one review during CI, recover uncertain writes and return only open GitHub threads to the original agent', async () => {

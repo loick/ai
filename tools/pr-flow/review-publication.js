@@ -214,11 +214,13 @@ export async function publicationDiff(root, s, paths) {
     '-z', range, '--', ...specs,
   )
   const limit = 1000
-  const exclude = []
+  const endpoints = new Map()
+  const pairs = new Map()
   if (await status(...pathspecs())) {
     const changes = (await status()).split('\0')
     let added = 0, deleted = 0
     for (let i = 0; i + 1 < changes.length; i += 2) {
+      if (files.has(changes[i + 1])) endpoints.set(changes[i + 1], changes[i])
       if (changes[i] === 'A') added++
       else deleted++
     }
@@ -232,38 +234,38 @@ export async function publicationDiff(root, s, paths) {
       const fields = renames.split('\0')
       for (let i = 0; i + 2 < fields.length; i += 3) {
         const from = fields[i + 1], to = fields[i + 2]
-        if (files.has(from) || files.has(to)) files.add(from).add(to)
-      }
-    }
-    // A literal endpoint may also name a directory on the other side.
-    for (let i = 1; i < changes.length; i += 2) {
-      const file = changes[i]
-      if (files.has(file)) continue
-      for (let j = file.indexOf('/'); j >= 0; j = file.indexOf('/', j + 1)) {
-        if (files.has(file.slice(0, j))) {
-          exclude.push(':(top,literal,exclude)' + file)
-          break
+        if (files.has(from) || files.has(to)) {
+          pairs.set(from, to)
+          files.delete(from)
+          files.delete(to)
         }
       }
     }
   }
-  return git(
-    root,
-    '-c',
-    'core.quotePath=false',
-    'diff',
-    '--no-ext-diff',
-    '--no-color',
-    '--unified=3',
-    '--find-renames',
-    '-l' + limit,
-    '--src-prefix=a/',
-    '--dst-prefix=b/',
-    range,
-    '--',
-    ...pathspecs(),
-    ...exclude,
+
+  // A file can be a directory on the opposite side. Compare matched blobs
+  // directly and separate additions from deletions so siblings never enter
+  // the patch or the argument list, even for large directory transitions.
+  const diff = (...args) => git(
+    root, '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color',
+    '--unified=3', '--src-prefix=a/', '--dst-prefix=b/', ...args,
   )
+  const patches = []
+  if (pairs.size) {
+    const base = await git(root, 'merge-base', s.base, s.head)
+    for (const [from, to] of pairs) {
+      patches.push(await diff(base + ':' + from, s.head + ':' + to))
+    }
+  }
+  for (const [kind, filter] of [['A', 'A'], ['D', 'D'], [undefined, 'ad']]) {
+    const selected = [...files].filter((file) => endpoints.get(file) === kind)
+    if (!selected.length) continue
+    patches.push(await diff(
+      '--no-renames', '--diff-filter=' + filter, range, '--',
+      ...selected.map((file) => ':(top,literal)' + file),
+    ))
+  }
+  return patches.filter(Boolean).join('\n')
 }
 
 export async function publishReview(p, s, c, report, incremental, saveNow) {
