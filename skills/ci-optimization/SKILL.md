@@ -1,18 +1,20 @@
 ---
 name: ci-optimization
-description: Investigate and benchmark slow or costly CI, pre-commit or pre-push hooks, CPU or memory contention, and repeated agent fixes or corrective pushes. Decide what to test when writing or reviewing a CI workflow or script.
+description: Investigate and benchmark slow or costly CI, pre-commit or pre-push hooks, CPU or memory contention across builds and coding agents, and repeated agent fixes or corrective pushes. Decide what to test when writing or reviewing a CI workflow or script.
 ---
 
 # Optimize CI and local Git hooks
 
 For a workflow test review, go directly to [Choose what to test](#choose-what-to-test). For a slow commit or push, start with [local hooks](#measure-local-hooks). For repeated pushes or fix loops, [measure agent iteration costs](#measure-agent-iteration-costs). For CI performance, start with real runs.
 
+External links are optional background. Consult them only when a specific question calls for the source.
+
 ## Measure local hooks
 
-1. Reproduce the actual hook in a disposable checkout with the same configuration, staged changes and unstaged edits. For pre-push, seed a disposable remote with the original destination refs and replay the same updates, including ref creations and deletions. Keep the original index, working tree and remote untouched.
+1. Reproduce the actual hook in a disposable checkout with the same configuration, staged changes and unstaged edits. For pre-push, seed a disposable remote with the original destination refs and replay the same updates, including ref creations and deletions. If the hook uses the remote name or URL, replay its arguments and ref input in a network-isolated sandbox with credentials redacted. Keep actual pushes confined to the disposable remote. Keep the original index, working tree and remote untouched.
 2. Time the entire hook and each child command. Record machine limits, CPU saturation, peak memory across the process tree, swap activity and any crashes. Count concurrent hooks, tasks per hook and workers per tool. Check for overlapping writes by formatters and fixers before running tasks together.
 3. For independent tasks such as lint and type checking, compare the current schedule with serial execution, then try a worker cap separately. Repeat paired trials from the same state, first in isolation and then under typical concurrent agent load. Match cache warmth and inputs. Stop if memory pressure or instability puts the machine at risk.
-4. Choose the fastest stable schedule that keeps the workstation responsive. Report whole-hook and individual timings separately. Compare executed checks and their inputs against the baseline. Verify a clean change passes. Introduce one isolated violation per mandatory check and confirm each independently blocks the operation. Check partially staged files, unrelated edits and auto-fixes against the original behavior. Keep the checks enabled.
+4. Choose the fastest stable schedule that keeps the workstation responsive. Report whole-hook and individual timings separately. Compare executed checks and their inputs against the baseline. Verify a clean change passes. Exercise each mandatory check in isolation within the hook. Verify each rejecting check independently blocks a bad change. For auto-fixes, compare the repair, exit status, staged content and preservation of unstaged edits against baseline, including partially staged files. Keep the checks enabled.
 
 Nested parallelism can exhaust a shared machine. For example, [TypeScript 7](https://devblogs.microsoft.com/typescript/announcing-typescript-7.0/) can parallelize type checking inside a parallel build. Vary one documented limit per trial, such as build concurrency with type-checker parallelism fixed or vice versa.
 
