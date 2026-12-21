@@ -299,7 +299,8 @@ test('rename budget includes its boundary and handles thousands of siblings', as
   const commit = (id, parent) => git(root, 'commit-tree', id, '-m', 'fixture', ...(parent ? ['-p', parent] : []))
   const base = await commit(tree('old', 1000))
   const head = await commit(tree('new', 1000), base)
-  assert.equal(await publicationDiff(root, { base, head }, ['new0']), '')
+  const destinations = Array.from({ length: 1000 }, (_, i) => 'new' + i)
+  assert.equal(await publicationDiff(root, { base, head }, destinations), '')
   const over = await commit(tree('new', 1001), base)
   await assert.rejects(publicationDiff(root, { base, head: over }, ['new0']), /budget exceeded/)
   const before = await commit(write(['mktree'], '100644 blob ' + blob + '\tdir\n'))
@@ -307,6 +308,20 @@ test('rename budget includes its boundary and handles thousands of siblings', as
   const after = await commit(write(['mktree'], '040000 tree ' + children + '\tdir\n'), before)
   const patch = await publicationDiff(root, { base: before, head: after }, ['dir'])
   assert.equal(patch, '')
+
+  const other = write(['hash-object', '-w', '--stdin'], 'deleted file\n')
+  const distinct = await commit(write(['mktree'], '100644 blob ' + other + '\tdir\n'))
+  const replaced = await commit(write(['mktree'], '040000 tree ' + children + '\tdir\n'), distinct)
+  const deletion = await publicationDiff(root, { base: distinct, head: replaced }, ['dir'])
+  assert.match(deletion, /-deleted file/)
+  assert.doesNotMatch(deletion, /child-/)
+  assert.deepEqual([...changedLines(deletion).removed.get('dir')], [1])
+
+  const missing = '1'.repeat(base.length)
+  const link = (name) => write(['mktree', '--missing'], '160000 commit ' + missing + '\t' + name + '\n')
+  const oldLink = await commit(link('old-module'))
+  const newLink = await commit(link('new-module'), oldLink)
+  assert.equal(await publicationDiff(root, { base: oldLink, head: newLink }, ['new-module']), '')
 })
 
 test('one review during CI, recover uncertain writes and return only open GitHub threads to the original agent', async () => {

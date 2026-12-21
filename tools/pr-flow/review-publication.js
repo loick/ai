@@ -229,13 +229,19 @@ export async function publicationDiff(root, s, paths) {
     if (added && deleted) {
       const renames = await git(
         root, 'diff', '--no-ext-diff', '--find-renames', '-l' + limit, '--diff-filter=R',
-        '--name-status', '-z', range,
+        '--raw', '--no-abbrev', '-z', range,
       )
       const fields = renames.split('\0')
       for (let i = 0; i + 2 < fields.length; i += 3) {
         const from = fields[i + 1], to = fields[i + 2]
         if (files.has(from) || files.has(to)) {
-          pairs.set(from, to)
+          // Raw records include both modes and object IDs. An unchanged
+          // gitlink may point to a commit absent from the superproject.
+          const [oldMode, newMode, before, after] = fields[i].slice(1).split(' ')
+          if (before !== after) {
+            check(oldMode !== '160000' && newMode !== '160000', 'Cannot anchor a changed submodule rename.')
+            pairs.set(from, to)
+          }
           files.delete(from)
           files.delete(to)
         }
@@ -251,21 +257,30 @@ export async function publicationDiff(root, s, paths) {
     '--unified=3', '--src-prefix=a/', '--dst-prefix=b/', ...args,
   )
   const patches = []
+  // Keep the combined patch within the existing single-command output budget.
+  let bytes = 0
+  function append(patch) {
+    if (!patch) return
+    bytes += Buffer.byteLength(patch) + (patches.length ? 1 : 0)
+    check(bytes <= 16_000_000, 'Publication diff exceeds 16 MB. Review fewer paths at once.')
+    patches.push(patch)
+  }
+  check(pairs.size <= 64, 'Too many edited renames in one publication. Review fewer paths at once.')
   if (pairs.size) {
     const base = await git(root, 'merge-base', s.base, s.head)
     for (const [from, to] of pairs) {
-      patches.push(await diff(base + ':' + from, s.head + ':' + to))
+      append(await diff(base + ':' + from, s.head + ':' + to))
     }
   }
   for (const [kind, filter] of [['A', 'A'], ['D', 'D'], [undefined, 'ad']]) {
     const selected = [...files].filter((file) => endpoints.get(file) === kind)
     if (!selected.length) continue
-    patches.push(await diff(
+    append(await diff(
       '--no-renames', '--diff-filter=' + filter, range, '--',
       ...selected.map((file) => ':(top,literal)' + file),
     ))
   }
-  return patches.filter(Boolean).join('\n')
+  return patches.join('\n')
 }
 
 export async function publishReview(p, s, c, report, incremental, saveNow) {
