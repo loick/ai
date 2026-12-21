@@ -114,9 +114,10 @@ export async function locked(name, fn, wait = 0) {
 export function run(
   bin,
   args = [],
-  { cwd, input, timeout = 90000, env = process.env, raw = false, tailChars } = {},
+  { cwd, input, timeout = 90000, env = process.env, raw = false, tailChars, classifyFailure } = {},
 ) {
   return new Promise((resolve, reject) => {
+    const started = performance.now()
     const child = spawn(bin, args, { cwd, env, timeout, stdio: 'pipe', windowsHide: true })
     let out = '',
       err = ''
@@ -132,9 +133,17 @@ export function run(
     })
     child.stderr.setEncoding('utf8').on('data', (s) => (err = (err + s).slice(-2000)))
     child.on('error', reject)
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (code === 0) return resolve(raw ? out : out.trim())
-      const error = Error(bin + ' failed (' + code + '): ' + err.slice(-600))
+      const error = Error(bin + ' failed (' + code + '): ' + (classifyFailure ? 'provider failure' : err.slice(-600)))
+      if (classifyFailure) {
+        error.category =
+          out.length > 16000000
+            ? 'output-limit'
+            : signal === 'SIGTERM' && timeout && performance.now() - started >= timeout - 1
+              ? 'timeout'
+              : classifyFailure(err + '\n' + out.slice(-2000))
+      }
       if (bin === 'gh' && args.includes('--include') && out.startsWith('HTTP/')) {
         const headers = out.split(/\r?\n\r?\n/, 1)[0]
         error.retryAfter = Number(headers.match(/^retry-after: *([0-9]+)/im)?.[1])

@@ -607,15 +607,21 @@ test('paired experiment runs Sonnet only alongside eligible small Opus reviews',
   c.routing.strategy = 'thorough'
   c.evaluation = { enabled: true, sonnet_vs_opus: true, sample_rate: 1, max_runs: 1 }
   const ctx = { c, key: 'paired', reviewRound: 1, author: 'codex', repo: 'paired/repo' }
-  assert.equal((await review(ctx, '+payment', 'risk')).comparison, undefined)
+  const risk = await review(ctx, '+payment', 'risk')
+  assert.equal(risk.comparison, undefined)
+  assert.equal(risk.metrics[0].evaluation, 'sensitive')
   assert.equal((await review({ ...ctx, reviewRound: 2 }, '+ok', 'later')).comparison, undefined)
-  const first = await review(ctx, '+ok', 'simple')
+  const first = await review({ ...ctx, reviewRound: undefined, localRound: 1 }, '+ok', 'simple')
   assert.deepEqual(
     first.metrics.filter((m) => m.provider === 'claude').map((m) => m.model),
     ['opus', 'sonnet'],
   )
   assert.equal(first.metrics.at(-1).name, 'comparison')
-  assert.equal((await review(ctx, '+ok', 'again')).comparison, undefined)
+  assert.equal(first.metrics[0].evaluation, 'completed')
+  assert.equal(first.metrics.at(-1).reviewMode, 'comparison')
+  const again = await review(ctx, '+ok', 'again')
+  assert.equal(again.comparison, undefined)
+  assert.equal(again.metrics[0].evaluation, 'monthly-limit')
 })
 test('inactive history stores nothing', async () => {
   const { archive } = await import('../history.js')

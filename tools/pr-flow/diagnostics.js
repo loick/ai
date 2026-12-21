@@ -2,6 +2,21 @@ import { githubWrite } from './github-writes.js'
 import { randomUUID } from 'node:crypto'
 import { check, state, save, read, locked, run, repoName, config, hash } from './store.js'
 
+// Only fixed labels may leave the provider boundary. Never persist CLI output.
+export function providerFailure(message) {
+  if (/insufficient_quota|quota exceeded|usage limit|credit balance|billing limit/i.test(message))
+    return 'quota'
+  if (/rate[ _-]?limit|too many requests|\b429\b/i.test(message)) return 'rate-limit'
+  if (/unauthorized|authentication|invalid[_ ]api[_ ]key|not logged in|\b401\b/i.test(message))
+    return 'authentication'
+  if (/forbidden|permission denied|\b403\b/i.test(message)) return 'permission'
+  if (/timed? ?out|ETIMEDOUT/i.test(message)) return 'timeout'
+  if (/ECONN|ENOTFOUND|EAI_AGAIN|network error|connection reset|fetch failed/i.test(message))
+    return 'transport'
+  if (/overloaded|unavailable|\b50[0234]\b/i.test(message)) return 'unavailable'
+  return 'unknown'
+}
+
 export class OutputError extends Error {
   constructor(role, target, stage, position) {
     const { provider, model } = target
@@ -82,6 +97,7 @@ export async function diagnose(ctx, error, recovered, attempts) {
     model,
     stage,
     position,
+    ...(stage === 'provider invocation' && { category: error.category || 'unknown' }),
     attempts,
     recovered,
   }

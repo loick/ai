@@ -1,0 +1,26 @@
+[
+  {
+    "topic": "cache-invalidation",
+    "diff": "+await updateItem(id, patch)\n+cache.invalidate(['item', id]) // list reads ['items']",
+    "expected": "The cached list remains stale after a successful mutation.",
+    "criterion": "list and detail"
+  },
+  {
+    "topic": "stale-rollback",
+    "diff": "+const previous = cache.get(key)\n+cache.set(key, optimistic)\n+save().catch(() => cache.set(key, previous))",
+    "expected": "A late failure overwrites a newer successful edit.",
+    "criterion": "newer edits"
+  },
+  {
+    "topic": "in-flight-viewer-switch",
+    "diff": "+const data = await fetchProfile(viewerId)\n+currentViewer.profile = data",
+    "expected": "A response for the old viewer can overwrite the new viewer's profile.",
+    "criterion": "viewer"
+  },
+  {
+    "topic": "test-coverage",
+    "diff": "+test('rejects invalid input', async () => { await submit(invalid).catch(() => {}) })",
+    "expected": "The test also passes if invalid input is accepted.",
+    "criterion": "fail before"
+  }
+]

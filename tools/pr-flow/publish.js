@@ -96,7 +96,7 @@ export async function localReview(ctx, opt) {
       const diff = incremental
         ? await git(l.root, 'diff', '--no-ext-diff', prior.head + '...' + l.head)
         : l.diff
-      const report = await review(l, diff, {
+      const report = await review({ ...l, incremental, localRound: rounds }, diff, {
         intent,
         previous: prior?.findings,
         decisions: prior?.decisions,
@@ -104,6 +104,10 @@ export async function localReview(ctx, opt) {
       })
       const data = {
         ...report,
+        comparisons: [
+          ...(prior?.comparisons ?? (prior?.comparison ? [prior.comparison] : [])),
+          ...(report.comparison ? [report.comparison] : []),
+        ],
         initiative: opt.initiative || prior?.initiative,
         head: l.head,
         baseSha: l.baseSha,

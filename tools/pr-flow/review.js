@@ -1,6 +1,6 @@
 import { splitDiff } from './review-context.js'
 import { fileURLToPath } from 'node:url'
-import { decode, diagnose, OutputError } from './diagnostics.js'
+import { decode, diagnose, OutputError, providerFailure } from './diagnostics.js'
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -24,6 +24,21 @@ import {
 
 const engineering =
   'Trace changed behavior to affected callers in the supplied context. For intentional breaks, flag only unintended fallout. Check cache refresh after writes, wire formats, realistic test fixtures, feature gates, edge cases, regressions, missing tests, conventions, domain language, comments, naming, duplication, unnecessary abstractions and coupling. Be demanding even about small actionable improvements. Give a concrete failure or simpler alternative for each claim.'
+function engineeringChecks(signal) {
+  const checks = [engineering]
+  if (/cache|invalidateQueries|setQueryData|optimistic/i.test(signal))
+    checks.push(
+      'Check list and detail invalidation after writes and whether late rollbacks overwrite newer edits.',
+    )
+  if (/viewer|tenant|actingCompany|accountId|companyId/i.test(signal))
+    checks.push('Trace pending reads and writes across viewer or tenant changes for stale results.')
+  if (/\b(?:test|it|describe)\s*\(|\.(?:test|spec)\./i.test(signal))
+    checks.push(
+      'Would the assertions fail before the fix? Check that a swallowed failure cannot pass the test.',
+    )
+  return checks.join(' ')
+}
+
 const specialists = {
   architecture: [
     /domain|application|interface |class |module|service/i,
@@ -101,7 +116,7 @@ export function plan(diff, c, round = 1) {
       critical || ['security', 'architecture'].includes(name) || c.routing.strategy === 'thorough'
     jobs.push({
       name,
-      instructions: local?.instructions || spec?.[1] || engineering,
+      instructions: local?.instructions || spec?.[1] || engineeringChecks(signal),
       reason: activation === 'always' ? 'always' : name === 'second-opinion' ? 'impact' : 'diff',
       tier:
         c.routing.reviewers?.[name]?.tier ||
@@ -203,6 +218,7 @@ const schema = fs.readFileSync(schemaPath, 'utf8')
 
 async function providerOutput(job, target, options, metric, structured) {
   const { provider, model, effort } = target
+  options = { ...options, classifyFailure: providerFailure }
   const flags = model ? ['--model', model] : []
   const envelope = (text) => decode(text, job.name, target, 'envelope')
   let result
@@ -228,9 +244,17 @@ async function providerOutput(job, target, options, metric, structured) {
       const event = envelope(line)
       if (!event?.type && !event?.item && !event?.usage)
         throw new OutputError(job.name, target, 'envelope', null)
+      if (event.type === 'turn.failed') throw Error(String(event.error?.message || ''))
       if (event.item?.type === 'agent_message') result = event.item.text
       if (event.usage) metric.usage = event.usage
-      const modelId = event.model ?? event.response?.model ?? event.usage?.model
+      const modelId =
+        event.model ??
+        event.response?.model ??
+        event.usage?.model ??
+        event.model_slug ??
+        event.turn?.model
+      const usd = event.total_cost_usd ?? event.usage?.cost_usd
+      if (Number.isFinite(usd) && usd >= 0) metric.cost = usd
       if (typeof modelId === 'string' && modelId) metric.reportedModel = modelId
     }
   } else if (provider === 'claude') {
@@ -241,7 +265,7 @@ async function providerOutput(job, target, options, metric, structured) {
     )
     if (!response || typeof response !== 'object' || Array.isArray(response))
       throw new OutputError(job.name, target, 'envelope', null)
-    check(!response.is_error, 'Claude failed')
+    if (response.is_error) throw Error(String(response.result || response.error?.message || ''))
     result =
       structured && Object.hasOwn(response, 'structured_output')
         ? response.structured_output
@@ -250,7 +274,9 @@ async function providerOutput(job, target, options, metric, structured) {
     if (models.length === 1) metric.reportedModel = models[0]
     else if (typeof response.model === 'string') metric.reportedModel = response.model
     metric.usage = response.usage
-    metric.cost = response.total_cost_usd
+    metric.cost =
+      response.total_cost_usd ??
+      (models.length === 1 ? response.modelUsage[models[0]]?.costUSD : undefined)
   } else {
     result = await run(
       'vibe',
@@ -326,16 +352,33 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
           error instanceof OutputError
             ? error
             : new OutputError(job.name, target, 'provider invocation', null)
+        if (!(error instanceof OutputError)) {
+          incident.category =
+            error.code === 'ENOENT'
+              ? 'missing-cli'
+              : error.code === 'EACCES'
+                ? 'permission'
+                : error.category || providerFailure(error.message)
+          incident.message += ' · ' + incident.category
+        }
         await diagnose(ctx, incident, false, metric.attempts)
         throw incident
       } finally {
-        if (attempt.reportedModel) metric.reportedModel = attempt.reportedModel
+        if (
+          !attempt.reportedModel ||
+          (metric.reportedModel && metric.reportedModel !== attempt.reportedModel)
+        )
+          metric.incompleteModel = true
+        if (!metric.incompleteModel) metric.reportedModel = attempt.reportedModel
+        else delete metric.reportedModel
         if (
           !Number.isFinite(attempt.usage?.input_tokens) ||
           !Number.isFinite(attempt.usage?.output_tokens)
         )
           metric.incompleteUsage = true
-        if (Number.isFinite(attempt.cost)) metric.cost = (metric.cost || 0) + attempt.cost
+        if (Number.isFinite(attempt.cost) && attempt.cost >= 0)
+          metric.cost = (metric.cost || 0) + attempt.cost
+        else metric.incompleteCost = true
         if (attempt.usage) {
           if (!metric.usage) metric.usage = { ...attempt.usage }
           else
@@ -448,6 +491,14 @@ function reviewJobs(ctx, part) {
   return ctx.validationJob ? [ctx.validationJob] : plan(part, ctx.c, ctx.reviewRound)
 }
 
+// Keep decisions and evidence. Delivery metadata and GitHub IDs are irrelevant to the delta.
+export function deltaDecisions(decisions) {
+  return decisions.map(({ head, responses, ...decision }) => ({
+    ...decision,
+    responses: responses?.map(({ id, findingId, author, delivery, ...answer }) => answer),
+  }))
+}
+
 export function reviewInputs(ctx, diff, intent) {
   const policies = splitDiff(diff, ctx.c.review.max_chars).map((part) => {
     const jobs = reviewJobs(ctx, part)
@@ -477,6 +528,44 @@ export async function review(ctx, diff, intent, priority = 2) {
     plan: [...new Map(reports.flatMap((r) => r.plan).map((j) => [j.name, j])).values()],
   }
 }
+export function comparisonOverlap(primary, alternative) {
+  const ids = new Set(primary.map((f) => f.id))
+  const severe = (f) => ['critical', 'high'].includes(f.severity)
+  const severeIds = new Set(primary.filter(severe).map((f) => f.id))
+  return {
+    overlap: alternative.filter((f) => ids.has(f.id)).length,
+    severeOverlap: alternative.filter((f) => severe(f) && severeIds.has(f.id)).length,
+  }
+}
+
+function comparisonSkip(ctx, diff, jobs, parts, primary) {
+  const exp = ctx.c.evaluation
+  if (!exp.enabled) return 'disabled'
+  if (ctx.validationJob) return 'validation'
+  if (parts !== 1) return 'multiple-batches'
+  if (exp.sonnet_vs_opus) {
+    if ((ctx.reviewRound ?? ctx.localRound) !== 1) return 'not-first-round'
+    if (
+      primary.provider !== 'claude' ||
+      !/opus/i.test(primary.model || '') ||
+      ctx.c.providers.claude.billing !== 'subscription'
+    )
+      return 'not-subscription-opus'
+    if (
+      diff.length > 12000 ||
+      diff.split('\n').filter((line) => /^[+-](?![+-])/.test(line)).length > 120
+    )
+      return 'too-large'
+    if (
+      jobs.some((j) => ['security', 'database'].includes(j.name)) ||
+      /auth|payment|billing|migration|permission|secret|transaction/i.test(diff)
+    )
+      return 'sensitive'
+  }
+  const sample = Number.parseInt(hash(ctx.key + diff).slice(0, 8), 16) / 2 ** 32
+  if (sample >= exp.sample_rate) return 'outside-sample'
+}
+
 async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
   const reviewPlan = preview(diff, ctx.c, ctx.author, jobs)
   const primary = reviewPlan[0].provider
@@ -501,6 +590,14 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
       true,
     )
     const validated = synthesize([result])
+    result.metric.reviewMode =
+      job.name === 'comparison'
+        ? 'comparison'
+        : ctx.validationJob
+          ? 'validation'
+          : ctx.incremental
+            ? 'incremental'
+            : 'full'
     result.metric.candidateIds = validated.map((f) => f.id)
     result.metric.count = validated.length
     result.metric.severe = validated.filter((f) => ['critical', 'high'].includes(f.severity)).length
@@ -518,19 +615,11 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
     ).length
   const exp = ctx.c.evaluation
   const paired = exp.sonnet_vs_opus
-  const eligible =
-    !paired ||
-    (primary === 'claude' &&
-      /opus/i.test(reviewPlan[0].model || '') &&
-      ctx.c.providers.claude.billing === 'subscription' &&
-      ctx.reviewRound === 1 &&
-      diff.length <= 12000 &&
-      diff.split('\n').filter((line) => /^[+-](?![+-])/.test(line)).length <= 120 &&
-      !jobs.some((j) => ['security', 'database'].includes(j.name)) &&
-      !/auth|payment|billing|migration|permission|secret|transaction/i.test(diff))
-  const sample = Number.parseInt(hash(ctx.key + diff).slice(0, 8), 16) / 2 ** 32
+  const reason = comparisonSkip(ctx, diff, jobs, parts, reviewPlan[0])
+  if (exp.enabled && reason) metrics[0].evaluation = reason
   let comparison
-  if (!ctx.validationJob && parts === 1 && eligible && exp.enabled && sample < exp.sample_rate) {
+  if (!reason) {
+    metrics[0].evaluation = 'monthly-limit'
     const path =
       state +
       '/experiments/' +
@@ -571,27 +660,31 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
           )
         }
         const other = await execute(alt, 3, comparisonCtx)
-        const ids = new Set(synthesize([results[0]]).map((f) => f.id))
+        const baseline = synthesize([results[0]])
         const compared = synthesize([other])
         comparison = {
           recordedAt: Date.now(),
           primaryTokens: tokenCount(results[0].metric),
           alternativeTokens: tokenCount(other.metric),
-          primaryModel: results[0].metric.reportedModel || results[0].metric.model,
-          alternativeModel: other.metric.reportedModel || other.metric.model,
-          primaryUsd: results[0].metric.cost,
-          alternativeUsd: other.metric.cost,
+          primaryModel: results[0].metric.reportedModel ?? null,
+          primaryConfiguredModel: results[0].metric.model,
+          alternativeModel: other.metric.reportedModel ?? null,
+          alternativeConfiguredModel: other.metric.model,
+          primaryUsd: results[0].metric.incompleteCost ? null : results[0].metric.cost,
+          alternativeUsd: other.metric.incompleteCost ? null : other.metric.cost,
           primaryMs: results[0].metric.ms,
           alternativeMs: other.metric.ms,
           alternativeSevere: other.metric.severe,
           primarySevere: results[0].metric.severe,
-          overlap: compared.filter((x) => ids.has(x.id)).length,
-          primary: ids.size,
+          ...comparisonOverlap(baseline, compared),
+          primary: baseline.length,
           alternative: compared.length,
         }
+        metrics[0].evaluation = 'completed'
         metrics.push(other.metric)
       } catch {
-        comparison = { skipped: true }
+        metrics[0].evaluation = 'failed'
+        comparison = { skipped: true, recordedAt: Date.now() }
       }
     }
   }

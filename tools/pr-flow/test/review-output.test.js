@@ -28,7 +28,7 @@ const schema=args.includes(flag)?args[args.indexOf(flag)+1]:null
 const shape=schema?JSON.parse(name==='claude'?schema:fs.readFileSync(schema,'utf8')):null
 fs.appendFileSync(log, JSON.stringify({schema:shape?.required,strict:prompt.includes('STRICT JSON')})+'\\n')
 if(name==='codex'){
- console.log(JSON.stringify({item:{type:'agent_message',text:'{"findings":[]}'}}))
+ console.log(JSON.stringify({model_slug:'codex-real',total_cost_usd:0,item:{type:'agent_message',text:'{"findings":[]}'}}))
 }else{
  const messages=JSON.parse(fs.readFileSync(root+'/responses.json','utf8'))
  const out=messages[Math.min(count,messages.length-1)]
@@ -99,7 +99,10 @@ test('rejects repeated ambiguous or truncated output with safe context', async (
   }
 })
 test('distinguishes malformed CLI envelope from model output', async () => {
-  await assert.rejects(invoke({ raw: 'PRIVATE_RESPONSE' }), /engineering.*claude.*test-opus.*envelope/)
+  await assert.rejects(
+    invoke({ raw: 'PRIVATE_RESPONSE' }),
+    /engineering.*claude.*test-opus.*envelope/,
+  )
 })
 
 test('diagnostic publication requires explicit opt-in and a private destination', async () => {
@@ -146,4 +149,55 @@ test('diagnostic publication requires explicit opt-in and a private destination'
   await diagnose(ctx, err, false, 1)
   assert.equal(count(), start + 3)
   assert.equal(fs.readFileSync(sent, 'utf8'), report)
+})
+
+test('provider failures keep only a safe category and never retry as JSON', async () => {
+  const { files, state } = await import('../store.js')
+  const { providerFailure } = await import('../diagnostics.js')
+  for (const [message, category] of [
+    ['insufficient_quota', 'quota'],
+    ['HTTP 429', 'rate-limit'],
+    ['invalid_api_key', 'authentication'],
+    ['ECONNRESET', 'transport'],
+    ['timed out', 'timeout'],
+    ['HTTP 503', 'unavailable'],
+    ['forbidden', 'permission'],
+    ['PRIVATE', 'unknown'],
+  ])
+    assert.equal(providerFailure(message), category)
+  const before = new Set(files(state + '/diagnostics'))
+  await assert.rejects(
+    invoke({ is_error: true, result: 'PRIVATE rate limit' }),
+    /provider invocation.*rate-limit/,
+  )
+  assert.equal(calls('claude').length, 1)
+  const file = files(state + '/diagnostics').find((f) => !before.has(f))
+  const report = fs.readFileSync(file, 'utf8')
+  assert.equal(JSON.parse(report).category, 'rate-limit')
+  assert.doesNotMatch(report, /PRIVATE/)
+})
+
+test('partial retry costs and missing model identity stay explicit', async () => {
+  const report = await invoke(
+    { result: incident },
+    { result: valid, modelUsage: { 'opus-real': { costUSD: 0.02 } } },
+  )
+  const m = report.metrics[0]
+  assert.equal(m.cost, 0.02)
+  assert.equal(m.incompleteCost, true)
+  assert.equal(m.reportedModel, undefined)
+  const codex = report.metrics[1]
+  assert.equal(codex.reportedModel, 'codex-real')
+  assert.equal(codex.cost, 0)
+})
+
+test('nonzero CLI exits classify structured errors without storing command output', async () => {
+  const { run } = await import('../store.js')
+  const { providerFailure } = await import('../diagnostics.js')
+  await assert.rejects(
+    run(process.execPath, ['-e', 'console.error("PRIVATE");console.log("insufficient_quota");process.exitCode=1'], {
+      classifyFailure: providerFailure,
+    }),
+    (error) => error.category === 'quota' && !error.message.includes('PRIVATE'),
+  )
 })

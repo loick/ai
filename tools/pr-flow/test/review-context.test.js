@@ -274,3 +274,103 @@ test('targeted validation respects scope, size, sensitive code and mandatory rev
   c.review.reviewers.architecture = 'always'
   assert.equal(validationJob(ctx, text), undefined)
 })
+
+test('engineering includes relevant regression checks from external misses', () => {
+  const cases = JSON.parse(fs.readFileSync(new URL('./missed-reviews.json', import.meta.url)))
+  for (const sample of cases) {
+    const job = plan(sample.diff, config())[0]
+    assert.ok(job.instructions.includes(sample.criterion), sample.topic)
+    assert.ok(!job.instructions.includes(sample.expected))
+    assert.ok(!plan('+const size = 1', config())[0].instructions.includes(sample.criterion))
+  }
+})
+
+test('incremental context keeps evidence and omits delivery metadata without mutating history', async () => {
+  const { deltaDecisions } = await import('../review.js')
+  const answer = {
+    source: 'bot',
+    path: 'x',
+    decision: 'apply',
+    body: 'guard',
+    reproduction: 'test failed',
+  }
+  const original = [
+    {
+      head: 'sha',
+      reason: 'fix',
+      responses: [{ ...answer, author: 'bot', id: '1', findingId: 'a', delivery: 'github' }],
+    },
+  ]
+  assert.deepEqual(deltaDecisions(original), [{ reason: 'fix', responses: [answer] }])
+  assert.equal(original[0].responses[0].findingId, 'a')
+})
+
+test('insights separates incomplete costs, review modes and experiment outcomes', () => {
+  const repo = 'org/coverage'
+  const metrics = [
+    {
+      name: 'engineering',
+      provider: 'claude',
+      version: 'v',
+      reviewMode: 'incremental',
+      evaluation: 'not-first-round',
+      cost: 0.03,
+      incompleteCost: true,
+      usage: { input_tokens: 10, output_tokens: 2 },
+      ms: 2,
+    },
+  ]
+  save(state + '/history/coverage.json', { repo, time: Date.now(), metrics })
+  const stats = insights({ repo })
+  assert.equal(stats.totals.unknownModelRuns, 1)
+  assert.equal(stats.totals.unknownCost, 1)
+  assert.equal(stats.reviewModes.incremental.tokens, 12)
+  assert.equal(stats.reviewModes.incremental.reportedUsd, 0.03)
+  assert.equal(stats.reviewModes.incremental.unknownCost, 1)
+  assert.equal(stats.evaluation['not-first-round'], 1)
+})
+
+test('diagnostics count daily occurrences and respect PR filters', async () => {
+  const { hash } = await import('../store.js')
+  const repo = 'org/diagnostics'
+  save(state + '/history/diagnostic.json', { repo, number: 4, time: Date.now(), metrics: [] })
+  const entry = {
+    time: new Date().toISOString(),
+    type: 'technical',
+    operation: 'sync',
+    kind: 'transport',
+    pr: hash(repo + '#4').slice(0, 16),
+    occurrences: 5,
+  }
+  save(state + '/diagnostics/one.json', entry)
+  save(state + '/diagnostics/two.json', { ...entry, pr: 'other' })
+  save(state + '/diagnostics/three.json', { ...entry, recovered: true, occurrences: 2 })
+  const d = insights({ repo }).diagnostics
+  assert.equal(d.reports, 2)
+  assert.equal(d.occurrences, 7)
+  assert.equal(d.unrecovered, 5)
+  assert.equal(d.byCause['sync/transport'].recovered, 2)
+})
+
+test('archive errors distinguish local state, credentials, conflicts and network faults', async () => {
+  const { syncFailureKind } = await import('../history.js')
+  for (const [message, kind] of [
+    ['Archive clone must be clean', 'dirty-clone'],
+    ['Archive branch changed', 'branch-state'],
+    ['git failed (1): could not apply abc', 'git-conflict'],
+    ['Authentication failed', 'authentication'],
+    ['Could not resolve host', 'transport'],
+    ['unclassified', 'failure'],
+  ]) assert.equal(syncFailureKind(Error(message)), kind)
+})
+
+test('severe overlap requires matching identities and two severe ratings', async () => {
+  const { comparisonOverlap } = await import('../review.js')
+  const baseline = [{ id: 'a', severity: 'critical' }, { id: 'b', severity: 'high' }]
+  const alternative = [
+    { id: 'a', severity: 'high' },
+    { id: 'b', severity: 'low' },
+    { id: 'c', severity: 'critical' },
+  ]
+  assert.deepEqual(comparisonOverlap(baseline, alternative), { overlap: 2, severeOverlap: 1 })
+})
