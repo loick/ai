@@ -8,7 +8,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-publish-'))
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 process.env.PR_FLOW_HOME = home
 process.env.PATH = home + path.delimiter + process.env.PATH
-const { addedLines, verified, payload, reviewPolicy, draftMismatch } = await import('../review-publication.js')
+const { addedLines, changedLines, publicationDiff, verified, payload, reviewPolicy, draftMismatch } = await import('../review-publication.js')
 const { snapshot, advance, resolve, reply, reconcileReplies, draftComments } = await import('../github.js')
 const { jobFile, persist, processSnapshot, tickOne } = await import('../watcher.js')
 const { config, save, read, git, hash, files, state } = await import('../store.js')
@@ -233,6 +233,32 @@ test('draft verification pins the GraphQL review and validates every comment pag
   await assert.rejects(load({ ...pages, second: { errors: [{}] } }), /Incomplete GitHub/)
 })
 
+test('an inline review of a renamed file only targets the actual changes', async () => {
+  const root = fs.mkdtempSync(path.join(home, 'rename-'))
+  await git(root, 'init', '-b', 'main')
+  await git(root, 'config', 'user.email', 'test@example.org')
+  await git(root, 'config', 'user.name', 'Test')
+  await git(root, 'config', 'commit.gpgsign', 'false')
+  const rows = Array.from({ length: 20 }, (_, i) => 'line ' + i)
+  fs.writeFileSync(root + '/old name.js', rows.join('\n'))
+  await git(root, 'add', '.')
+  await git(root, 'commit', '-m', 'base')
+  const base = await git(root, 'rev-parse', 'HEAD')
+  const file = 'next [test].js'
+  await git(root, 'mv', 'old name.js', file)
+  rows[2] = 'replacement'
+  fs.writeFileSync(root + '/' + file, rows.join('\n'))
+  fs.writeFileSync(root + '/other.js', 'unrelated')
+  await git(root, 'add', '.')
+  await git(root, 'commit', '-m', 'rename and edit')
+  const head = await git(root, 'rev-parse', 'HEAD')
+  const diff = await publicationDiff(root, { base, head }, [file])
+  const { lines, removed } = changedLines(diff)
+  assert.deepEqual([...lines.keys()], [file])
+  assert.deepEqual([...lines.get(file)], [3])
+  assert.deepEqual([...removed.get(file)], [3])
+})
+
 test('one review during CI, recover uncertain writes and return only open GitHub threads to the original agent', async () => {
   const root = home + '/repo'
   fs.mkdirSync(root)
@@ -411,6 +437,14 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   } finally {
     fs.unlinkSync(job)
   }
+  // A reconciled, rejected draft predating rename detection must go back to triage.
+  const rejected = structuredClone(restored)
+  rejected.reviewDraft.body.comments[0].line = 98
+  rejected.reviewDraft.delivery = { creates: 0 }
+  save(home + '/pr.json', data)
+  await processSnapshot(rejected, await snapshot(rejected), c, () => {})
+  assert.equal(rejected.reviewDraft, undefined)
+  assert.equal(read(home + '/pr.json').reviews.totalCount, 0)
   const changed = structuredClone(restored)
   save(home + '/pr.json', { ...data, baseRefOid: 'different' })
   await processSnapshot(changed, await snapshot(changed), c, () => {})

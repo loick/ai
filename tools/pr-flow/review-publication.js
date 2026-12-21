@@ -187,6 +187,41 @@ export function triageBatches(diff, candidates, limit) {
   }
   return chunks.filter((chunk) => chunk.candidates.length)
 }
+
+export async function publicationDiff(root, s, paths) {
+  // Git filters paths before detecting renames. Include the source so unchanged
+  // lines in the destination cannot become inline review anchors.
+  const range = s.base + '...' + s.head
+  const files = new Set(paths)
+  const renames = await git(
+    root,
+    'diff',
+    '--no-ext-diff',
+    '--find-renames',
+    '--diff-filter=R',
+    '--name-status',
+    '-z',
+    range,
+  )
+  const fields = renames.split('\0')
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    if (files.has(fields[i + 2])) files.add(fields[i + 1])
+  }
+  return git(
+    root,
+    '-c',
+    'core.quotePath=false',
+    'diff',
+    '--no-ext-diff',
+    '--no-color',
+    '--unified=3',
+    '--find-renames',
+    range,
+    '--',
+    ...[...files].map((file) => ':(top,literal)' + file),
+  )
+}
+
 export async function publishReview(p, s, c, report, incremental, saveNow) {
   const revision = revisionId(s)
   if (s.flowReviews.includes(revision)) return s
@@ -215,18 +250,7 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
   }
   const inline = candidates.filter((f) => !binary.has(f.file))
   if (inline.length) {
-    const selected = await git(
-      p.root,
-      '-c',
-      'core.quotePath=false',
-      'diff',
-      '--no-ext-diff',
-      '--no-color',
-      '--unified=3',
-      range,
-      '--',
-      ...pathspecs(inline),
-    )
+    const selected = await publicationDiff(p.root, s, inline.map((f) => f.file))
     const batches = triageBatches(selected, inline, c.review.max_chars)
     for (const { diff, lines, removed, candidates } of batches) {
       const imports = await dependencies(
@@ -380,6 +404,18 @@ export async function sendDraft(p, c, saveNow) {
     }
     delete p.reviewDraft
     return null
+  }
+  // Reconciliation can reset a rejected draft created with the old diff.
+  // Never discard a pending review or retry an uncertain write here.
+  if (!pending.length && !draft.delivery?.id && draft.delivery?.creates === 0 && body.comments?.length) {
+    const { lines, removed } = changedLines(await publicationDiff(p.root, latest, draft.paths))
+    const invalid = body.comments.some(
+      ({ path, side, line }) => !(side === 'LEFT' ? removed : lines).get(path)?.has(line),
+    )
+    if (invalid) {
+      delete p.reviewDraft
+      return null
+    }
   }
   const delivery = (draft.delivery ??= { creates: 0 })
   const endpoint = 'repos/' + p.repo + '/pulls/' + p.number + '/reviews'
