@@ -248,3 +248,36 @@ test('conflicting model IDs within one Codex stream stay unknown', async () => {
     delete process.env.FLOW_TEST_CONFLICT
   }
 })
+
+test('unexpected alternative models preserve accounting and primary results', async () => {
+  const c = structuredClone(defaults)
+  c.providers.claude.enabled = true
+  c.review.reviewers = { engineering: 'always' }
+  c.routing.strategy = 'thorough'
+  c.evaluation = { enabled: true, sonnet_vs_opus: true, sample_rate: 1, max_runs: 10 }
+  for (const model of ['opus', 'not-sonnet', 'PRIVATE invalid model']) {
+    fs.rmSync(home + '/claude.log', { force: true })
+    const failed = model.startsWith('PRIVATE')
+    fs.writeFileSync(
+      home + '/responses.json',
+      JSON.stringify([
+        { result: valid, model: 'claude-opus-5-5' },
+        { result: valid, model, total_cost_usd: 0.03, is_error: failed },
+      ]),
+    )
+    const result = await review(
+      { key: 'mismatch', author: 'codex', c, reviewRound: 1 },
+      '+code',
+      'test',
+    )
+    assert.deepEqual(result.findings, [])
+    assert.equal(result.metrics[1].cost, 0.03)
+    if (failed) {
+      assert.equal(result.metrics[1].incompleteModel, true)
+      assert.doesNotMatch(JSON.stringify(result), /PRIVATE/)
+    } else {
+      assert.equal(result.metrics[0].evaluation, 'model-mismatch')
+      assert.equal(result.comparison.modelMismatch, true)
+    }
+  }
+})

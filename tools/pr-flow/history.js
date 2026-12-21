@@ -302,28 +302,40 @@ export async function sync(includeConfig, migrate = false) {
 function diagnosticSummary(sources, sinceTime, scope) {
   // Sync copies reports under the same name. A local daily summary may be newer.
   const dirs = sources.map((source) => path.join(path.dirname(source), 'diagnostics'))
-  const names = new Set()
+  const copies = new Map()
   const cutoff = new Date(Math.max(0, sinceTime)).toISOString().slice(0, 10)
   for (const dir of dirs) {
     for (const file of files(dir)) {
       const name = path.basename(file)
       // Daily summaries never span UTC dates. Legacy names still need a timestamp check.
       if (/^\d{4}-\d{2}-\d{2}-/.test(name) && name.slice(0, 10) < cutoff) continue
-      names.add(name)
+      if (!copies.has(name)) copies.set(name, [])
+      copies.get(name).push(file)
     }
   }
   let reports = 0
   const byCause = Object.create(null)
   let occurrences = 0,
     recovered = 0
-  for (const name of names) {
+  for (const paths of copies.values()) {
     let report
-    for (const dir of dirs) {
-      const copy = read(path.join(dir, name))
-      if (copy && (!report || copy.time >= report.time)) report = copy
+    let newest = sinceTime
+    for (const file of paths) {
+      let copy
+      try {
+        copy = read(file)
+      } catch (error) {
+        if (error instanceof SyntaxError) continue
+        throw error
+      }
+      if (typeof copy?.time !== 'string' || (scope && !scope.has(copy.pr))) continue
+      const time = Date.parse(copy.time)
+      if (time >= newest) {
+        newest = time
+        report = copy
+      }
     }
-    if (!report || !(Date.parse(report.time) >= sinceTime) || (scope && !scope.has(report.pr)))
-      continue
+    if (!report) continue
     reports++
     const n =
       Number.isSafeInteger(report.occurrences) && report.occurrences > 0 ? report.occurrences : 1

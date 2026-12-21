@@ -30,7 +30,10 @@ function engineeringChecks(signal) {
     checks.push(
       'Check list and detail invalidation after writes and whether late rollbacks overwrite newer edits.',
     )
-  if (/\bviewer|\btenant|actingCompany|accountId|companyId/i.test(signal))
+  if (
+    /\bviewer|\btenant|actingCompany|accountId|companyId/i.test(signal) ||
+    /[a-z](Viewer|Tenant)/.test(signal)
+  )
     checks.push('Trace pending reads and writes across viewer or tenant changes for stale results.')
   if (/(?:^|[^.\w])(?:test|it|describe)\s*\(|\.(?:test|spec)\./i.test(signal))
     checks.push(
@@ -545,6 +548,9 @@ export function comparisonOverlap(primary, alternative) {
   }
 }
 
+const opusModel = /^(?:claude-)?opus(?:[-.]\d+)*$/i
+const sonnetModel = /^(?:claude-)?sonnet(?:[-.]\d+)*$/i
+
 export function comparisonSkip(ctx, diff, jobs, parts, primary, metric) {
   const exp = ctx.c.evaluation
   if (!exp.enabled) return 'disabled'
@@ -556,13 +562,13 @@ export function comparisonSkip(ctx, diff, jobs, parts, primary, metric) {
     if ((ctx.reviewRound ?? ctx.localRound) !== 1) return 'not-first-round'
     if (
       primary.provider !== 'claude' ||
-      !/opus/i.test(primary.model || '') ||
+      !opusModel.test(primary.model || '') ||
       ctx.c.providers.claude.billing !== 'subscription'
     )
       return 'not-subscription-opus'
-    if (metric.reportedModel && !/opus/i.test(metric.reportedModel)) return 'model-mismatch'
+    if (metric.reportedModel && !opusModel.test(metric.reportedModel)) return 'model-mismatch'
     if (diff.length > 12000) return 'too-large'
-    let inHunk = !diff.startsWith('diff --git ')
+    let inHunk = !/^(?:diff --git |--- [^\n]+\n\+\+\+ )/.test(diff)
     let changed = 0
     for (const line of diff.split('\n')) {
       if (line.startsWith('diff --git ')) inHunk = false
@@ -694,13 +700,29 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
           alternative: compared.length,
         }
         const mismatch =
-          paired && other.metric.reportedModel && !/sonnet/i.test(other.metric.reportedModel)
+          paired && other.metric.reportedModel && !sonnetModel.test(other.metric.reportedModel)
         metrics[0].evaluation = mismatch ? 'model-mismatch' : 'completed'
         if (mismatch) comparison.modelMismatch = true
         metrics.push(other.metric)
       } catch (error) {
         if (error.failedMetric) {
-          const { usage, ...metric } = error.failedMetric
+          const {
+            usage,
+            reportedModel,
+            provider,
+            name,
+            model,
+            version,
+            attempts,
+            ms,
+            cost,
+            recordedAt,
+            incompleteCost,
+            incompleteUsage,
+          } = error.failedMetric
+          const known =
+            provider === 'claude' &&
+            (opusModel.test(reportedModel) || sonnetModel.test(reportedModel))
           const counts = {}
           for (const key of [
             'input_tokens',
@@ -710,7 +732,22 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
             'cache_creation_input_tokens',
           ])
             if (Number.isSafeInteger(usage?.[key]) && usage[key] >= 0) counts[key] = usage[key]
-          metrics.push({ ...metric, usage: counts, failed: true, reviewMode: 'comparison' })
+          metrics.push({
+            provider,
+            name,
+            model,
+            version,
+            attempts,
+            ms,
+            cost,
+            recordedAt,
+            incompleteCost,
+            incompleteUsage,
+            ...(known ? { reportedModel } : { incompleteModel: true }),
+            usage: counts,
+            failed: true,
+            reviewMode: 'comparison',
+          })
         }
         metrics[0].evaluation = 'failed'
         comparison = { skipped: true, recordedAt: Date.now() }

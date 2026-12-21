@@ -384,10 +384,11 @@ test('paired evaluation checks signed hunk lines, rates and the reported model',
   const c = config()
   c.evaluation = { enabled: true, sonnet_vs_opus: true, sample_rate: 1 }
   c.providers.claude.enabled = true
-  const reason = (n, reportedModel = 'opus') =>
+  const reason = (n, reportedModel = 'opus', prefix = 'diff --git a/a b/a\n') =>
     comparisonSkip(
       { c, reviewRound: 1, key: 'a' },
-      'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n' +
+      prefix +
+        '--- a/a\n+++ b/a\n@@ -1 +1 @@\n' +
         '+- bullet\n-+ bullet\n'.repeat(60) +
         '+x\n'.repeat(n),
       [],
@@ -397,6 +398,9 @@ test('paired evaluation checks signed hunk lines, rates and the reported model',
     )
   assert.equal(reason(0), undefined)
   assert.equal(reason(1), 'too-large')
+  assert.equal(reason(0, 'claude-opus-5-5', ''), undefined)
+  assert.equal(reason(1, 'opus', ''), 'too-large')
+  assert.equal(reason(0, 'not-opus'), 'model-mismatch')
   assert.equal(reason(0, 'sonnet'), 'model-mismatch')
   for (const rate of [undefined, NaN, Infinity, -1, 1.1, '1']) {
     c.evaluation.sample_rate = rate
@@ -407,13 +411,15 @@ test('paired evaluation checks signed hunk lines, rates and the reported model',
 test('production regex and reviewer names avoid unrelated engineering checks', () => {
   const text = plan('+const reviewer = regexp.test(value)', config())[0].instructions
   assert.doesNotMatch(text, /across viewer|fail before/)
+  for (const id of ['currentViewer', 'activeTenantId'])
+    assert.match(plan('+' + id, config())[0].instructions, /across viewer/)
 })
 
 test('invalid diagnostic counts fall back to one and old daily files are skipped', () => {
   const repo = 'org/counts'
   save(state + '/history/counts.json', { repo, number: 8, time: Date.now(), metrics: [] })
   const dir = state + '/diagnostics/'
-  fs.mkdirSync(dir, {recursive:true})
+  fs.mkdirSync(dir, { recursive: true })
   fs.writeFileSync(dir + '2000-01-01-old.json', 'invalid')
   for (const [i, occurrences] of ['2', 0, -2, 1.5].entries())
     save(dir + 'count' + i + '.json', {
@@ -424,4 +430,24 @@ test('invalid diagnostic counts fall back to one and old daily files are skipped
     })
   assert.equal(insights({ since: '1d' }).diagnostics.byCause.legacy.occurrences, 4)
   fs.unlinkSync(dir + '2000-01-01-old.json')
+})
+
+test('a valid diagnostic survives malformed copies in either source', () => {
+  const file = home + '/config/config.yaml'
+  const original = fs.existsSync(file) ? fs.readFileSync(file) : null
+  const root = home + '/remote'
+  try {
+    save(file, { history: { storage: 'git', directory: root } })
+    for (const [i, dir] of [state, root].entries()) {
+      save(dir + '/diagnostics/example' + i + '.json', {
+        operation: 'copy',
+        time: new Date().toISOString(),
+      })
+      save(dir + '/diagnostics/example' + (1 - i) + '.json', {})
+    }
+    assert.equal(insights().diagnostics.byCause.copy.occurrences, 2)
+  } finally {
+    if (original) fs.writeFileSync(file, original)
+    else fs.rmSync(file)
+  }
 })
