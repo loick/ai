@@ -1379,3 +1379,28 @@ test('PR Flow findings need a recorded decision but only external bot threads ge
   assert.doesNotMatch(JSON.stringify(pr), /Internal evidence/)
   assert.equal(job.pending, undefined)
 })
+
+test('binary findings do not block text triage or acquire invented line anchors', async () => {
+  const { triageBatches } = await import('../review-publication.js')
+  const file = 'posts/ci/planches/08.png'
+  const binary = { ...candidate, id: 'binary', file }
+  const patch = [
+    'diff --git a/' + file + ' b/' + file,
+    'new file mode 100644',
+    'index 0000000..9b5d5b6',
+    'Binary files /dev/null and b/' + file + ' differ',
+  ].join('\n')
+  const text = 'diff --git a/one.js b/one.js\n--- a/one.js\n+++ b/one.js\n@@ -0,0 +1 @@\n+code'
+  assert.deepEqual(triageBatches(patch, [binary], 120000), [])
+  const changed = patch.replace('/dev/null', 'a/' + file)
+  assert.deepEqual(triageBatches(changed, [binary], 120000), [])
+  const summary = payload({ head: 'abcdef12' }, [], [], 1, 'rev', false, undefined, false, 1)
+  assert.match(summary.body, /Skipped 1 binary review candidate/)
+  assert.equal(summary.comments, undefined)
+  const mixed = patch + '\n' + text
+  const batches = triageBatches(mixed, [binary, candidate], 120000)
+  assert.deepEqual(batches.flatMap((batch) => batch.candidates), [candidate])
+  assert.throws(() => triageBatches(patch, [candidate], 120000), /No valid inline anchor/)
+  const deleted = patch.replace('files /dev/null and b/' + file, 'files a/' + file + ' and /dev/null')
+  assert.deepEqual(triageBatches(deleted, [binary], 120000), [])
+})
