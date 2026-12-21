@@ -1,5 +1,5 @@
 import { incident } from './diagnostics.js'
-import { gh } from './recovery.js'
+import { failureKind, gh } from './recovery.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
@@ -66,6 +66,17 @@ export function remember(p, closed) {
   if (h.storage === 'git') save(state + '/pending-memory/' + hash(p.key) + '.json', entry)
 }
 
+export function syncFailureKind(error) {
+  const message = error.message || ''
+  if (message === 'Archive clone must be clean') return 'dirty-clone'
+  if (/Archive (branch|has unrelated commits|rebase already)/.test(message)) return 'branch-state'
+  if (/conflict|could not apply|non-fast-forward/i.test(message)) return 'git-conflict'
+  if (/authentication failed|could not read Username|publickey/i.test(message))
+    return 'authentication'
+  if (/Memory path collision|diverged|timeline/i.test(message)) return 'memory-conflict'
+  return failureKind(error)
+}
+
 export async function flushHistory() {
   const h = config().history
   if (!h.enabled || h.storage !== 'git' || !h.directory) return
@@ -79,8 +90,7 @@ export async function flushHistory() {
     await locked('sync', () => sync(false))
   } catch (error) {
     if (error.message !== 'Busy: sync') {
-      if (read(state + '/history-error.json')?.message !== error.message)
-        await incident(error, 'history sync')
+      await incident(error, 'history sync', false, 1, undefined, syncFailureKind(error))
       save(state + '/history-error.json', { time: Date.now(), message: error.message })
       console.error('History sync deferred. Run pr-flow sync to retry.')
     }
@@ -289,6 +299,73 @@ export async function sync(includeConfig, migrate = false) {
   fs.rmSync(state + '/history-error.json', { force: true })
   return { migrated, exported: entries.length, memories: memories.length }
 }
+function diagnosticSummary(sources, sinceTime, scope) {
+  // Sync copies reports under the same name. A local daily summary may be newer.
+  const dirs = sources.map((source) => path.join(path.dirname(source), 'diagnostics'))
+  const copies = new Map()
+  const cutoff = new Date(Math.max(0, sinceTime)).toISOString().slice(0, 10)
+  for (const dir of dirs) {
+    for (const file of files(dir)) {
+      const name = path.basename(file)
+      // Daily summaries never span UTC dates. Legacy names still need a timestamp check.
+      if (/^\d{4}-\d{2}-\d{2}-/.test(name) && name.slice(0, 10) < cutoff) continue
+      if (!copies.has(name)) copies.set(name, [])
+      copies.get(name).push(file)
+    }
+  }
+  let unreadableReports = 0
+  let reports = 0
+  const byCause = Object.create(null)
+  let occurrences = 0,
+    recovered = 0
+  for (const paths of copies.values()) {
+    let report
+    let newest = -Infinity
+    for (const file of paths) {
+      let copy
+      try {
+        copy = read(file)
+      } catch (error) {
+        if (error instanceof SyntaxError) continue
+        throw error
+      }
+      if (typeof copy?.time !== 'string') continue
+      const time = Date.parse(copy.time)
+      if (time >= newest) {
+        newest = time
+        report = copy
+      }
+    }
+    if (!report) {
+      unreadableReports++
+      continue
+    }
+    if (newest < sinceTime || (scope && !scope.has(report.pr))) continue
+    reports++
+    const n =
+      Number.isSafeInteger(report.occurrences) && report.occurrences > 0 ? report.occurrences : 1
+    const cause =
+      report.type === 'review-output'
+        ? [report.provider, report.stage, report.category].filter(Boolean).join('/')
+        : [report.operation, report.kind].filter(Boolean).join('/')
+    const group = (byCause[cause] ??= { occurrences: 0, recovered: 0 })
+    occurrences += n
+    group.occurrences += n
+    if (report.recovered) {
+      recovered += n
+      group.recovered += n
+    }
+  }
+  return {
+    reports,
+    unreadableReports,
+    occurrences,
+    recovered,
+    unrecovered: occurrences - recovered,
+    byCause,
+  }
+}
+
 export function insights({ repo, org, company, since } = {}) {
   const days = Number(since?.replace(/d$/, '') || 36500)
   check(days > 0, 'Expected --since 30d')
@@ -348,6 +425,8 @@ export function insights({ repo, org, company, since } = {}) {
     misses = {},
     missesBySource = {},
     comparisons = []
+  const reviewModes = Object.create(null),
+    evaluation = Object.create(null)
   const reviewReasons = {},
     deferrals = {}
   for (const row of rows) {
@@ -408,8 +487,9 @@ export function insights({ repo, org, company, since } = {}) {
       t.shared += m.shared || 0
       t.findings += m.count || 0
       if (m.count === 0) t.empty++
-      if (typeof m.cost === 'number') t.reportedUsd += m.cost
-      else t.unknownCost++
+      const knownCost = Number.isFinite(m.cost) && m.cost >= 0
+      if (knownCost) t.reportedUsd += m.cost
+      if (!knownCost || m.incompleteCost) t.unknownCost++
       if (!m.reportedModel) t.unknownModelRuns++
       if (
         m.incompleteUsage ||
@@ -421,7 +501,23 @@ export function insights({ repo, org, company, since } = {}) {
         (m.provider === 'claude'
           ? m.usage?.cache_read_input_tokens
           : m.usage?.cached_input_tokens) || 0
-      t.tokens += tokenCount(m) ?? 0
+      const tokens = tokenCount(m)
+      t.tokens += tokens ?? 0
+      if (m.evaluation) evaluation[m.evaluation] = (evaluation[m.evaluation] || 0) + 1
+      if (m.reviewMode) {
+        const mode = (reviewModes[m.reviewMode] ??= {
+          runs: 0,
+          tokens: 0,
+          reportedUsd: 0,
+          unknownCost: 0,
+          incompleteUsageRuns: 0,
+        })
+        mode.runs++
+        mode.tokens += tokens ?? 0
+        if (knownCost) mode.reportedUsd += m.cost
+        if (!knownCost || m.incompleteCost) mode.unknownCost++
+        if (m.incompleteUsage || tokens === null) mode.incompleteUsageRuns++
+      }
     }
     for (const [name, count] of Object.entries(row.outcomes || {})) {
       if (name.startsWith('miss:')) misses[name] = (misses[name] || 0) + count
@@ -482,14 +578,24 @@ export function insights({ repo, org, company, since } = {}) {
     'cachedInputTokens',
     'reportedUsd',
     'unknownCost',
+    'unknownModelRuns',
     'runs',
     'incompleteUsageRuns',
   ])
     totals[field] = Object.values(reviewers).reduce((n, r) => n + r[field], 0)
   return {
     prs: rows.length,
+    diagnostics: diagnosticSummary(
+      sources,
+      sinceTime,
+      repo || org || company
+        ? new Set(rows.map((row) => hash(row.repo + '#' + row.number).slice(0, 16)))
+        : null,
+    ),
     totals,
     openPRs: rows.filter((r) => r.open).length,
+    reviewModes,
+    evaluation,
     reviewReasons,
     deferrals,
     reviewers,

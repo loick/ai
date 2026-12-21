@@ -274,3 +274,215 @@ test('targeted validation respects scope, size, sensitive code and mandatory rev
   c.review.reviewers.architecture = 'always'
   assert.equal(validationJob(ctx, text), undefined)
 })
+
+test('engineering includes relevant regression checks from external misses', () => {
+  const cases = JSON.parse(fs.readFileSync(new URL('./missed-reviews.json', import.meta.url)))
+  for (const sample of cases) {
+    const job = plan(sample.diff, config())[0]
+    assert.ok(job.instructions.includes(sample.criterion), sample.topic)
+    assert.ok(!job.instructions.includes(sample.expected))
+    assert.ok(!plan('+const size = 1', config())[0].instructions.includes(sample.criterion))
+  }
+})
+
+test('incremental context keeps evidence and omits delivery metadata without mutating history', async () => {
+  const { deltaDecisions } = await import('../review.js')
+  const answer = {
+    source: 'bot',
+    path: 'x',
+    decision: 'apply',
+    body: 'guard',
+    reproduction: 'test failed',
+  }
+  const original = [
+    {
+      head: 'sha',
+      reason: 'fix',
+      responses: [{ ...answer, author: 'bot', id: '1', findingId: 'a', delivery: 'github' }],
+    },
+  ]
+  assert.deepEqual(deltaDecisions(original), [{ reason: 'fix', responses: [answer] }])
+  assert.equal(original[0].responses[0].findingId, 'a')
+})
+
+test('insights separates incomplete costs, review modes and experiment outcomes', () => {
+  const repo = 'org/coverage'
+  const metrics = [
+    {
+      name: 'engineering',
+      provider: 'claude',
+      version: 'v',
+      reviewMode: 'incremental',
+      evaluation: 'not-first-round',
+      cost: 0.03,
+      incompleteCost: true,
+      usage: { input_tokens: 10, output_tokens: 2 },
+      ms: 2,
+    },
+  ]
+  save(state + '/history/coverage.json', { repo, time: Date.now(), metrics })
+  const stats = insights({ repo })
+  assert.equal(stats.totals.unknownModelRuns, 1)
+  assert.equal(stats.totals.unknownCost, 1)
+  assert.equal(stats.reviewModes.incremental.tokens, 12)
+  assert.equal(stats.reviewModes.incremental.reportedUsd, 0.03)
+  assert.equal(stats.reviewModes.incremental.unknownCost, 1)
+  assert.equal(stats.evaluation['not-first-round'], 1)
+})
+
+test('diagnostics count daily occurrences and respect PR filters', async () => {
+  const { hash } = await import('../store.js')
+  const repo = 'org/diagnostics'
+  save(state + '/history/diagnostic.json', { repo, number: 4, time: Date.now(), metrics: [] })
+  const entry = {
+    time: new Date().toISOString(),
+    type: 'technical',
+    operation: 'sync',
+    kind: 'transport',
+    pr: hash(repo + '#4').slice(0, 16),
+    occurrences: 5,
+  }
+  save(state + '/diagnostics/one.json', entry)
+  save(state + '/diagnostics/two.json', { ...entry, pr: 'other' })
+  save(state + '/diagnostics/three.json', { ...entry, recovered: true, occurrences: 2 })
+  const d = insights({ repo }).diagnostics
+  assert.equal(d.reports, 2)
+  assert.equal(d.occurrences, 7)
+  assert.equal(d.unrecovered, 5)
+  assert.equal(d.byCause['sync/transport'].recovered, 2)
+})
+
+test('archive errors distinguish local state, credentials, conflicts and network faults', async () => {
+  const { syncFailureKind } = await import('../history.js')
+  for (const [message, kind] of [
+    ['Archive clone must be clean', 'dirty-clone'],
+    ['Archive branch changed', 'branch-state'],
+    ['git failed (1): could not apply abc', 'git-conflict'],
+    ['Authentication failed', 'authentication'],
+    ['Could not resolve host', 'transport'],
+    ['unclassified', 'failure'],
+  ])
+    assert.equal(syncFailureKind(Error(message)), kind)
+})
+
+test('severe overlap requires matching identities and two severe ratings', async () => {
+  const { comparisonOverlap } = await import('../review.js')
+  const baseline = [
+    { id: 'a', severity: 'critical' },
+    { id: 'b', severity: 'high' },
+  ]
+  const alternative = [
+    { id: 'a', severity: 'high' },
+    { id: 'b', severity: 'low' },
+    { id: 'c', severity: 'critical' },
+  ]
+  assert.deepEqual(comparisonOverlap(baseline, alternative), { overlap: 2, severeOverlap: 1 })
+})
+
+test('paired evaluation checks signed hunk lines, rates and the reported model', async () => {
+  const { comparisonSkip } = await import('../review.js')
+  const c = config()
+  c.evaluation = { enabled: true, sonnet_vs_opus: true, sample_rate: 1 }
+  c.providers.claude.enabled = true
+  const reason = (n, reportedModel = 'opus', prefix = 'diff --git a/a b/a\n') =>
+    comparisonSkip(
+      { c, reviewRound: 1, key: 'a' },
+      prefix +
+        '--- a/a\n+++ b/a\n@@ -1 +1 @@\n' +
+        '+- bullet\n-+ bullet\n'.repeat(60) +
+        '+x\n'.repeat(n),
+      [],
+      1,
+      { provider: 'claude', model: 'opus' },
+      { reportedModel },
+    )
+  assert.equal(reason(0), undefined)
+  assert.equal(reason(1), 'too-large')
+  assert.equal(reason(0, 'claude-opus-5-5', ''), undefined)
+  assert.equal(reason(1, 'opus', ''), 'too-large')
+  assert.equal(reason(0, 'not-opus'), 'model-mismatch')
+  assert.equal(reason(0, 'sonnet'), 'model-mismatch')
+  for (const rate of [undefined, NaN, Infinity, -1, 1.1, '1']) {
+    c.evaluation.sample_rate = rate
+    assert.equal(reason(0), 'invalid-rate')
+  }
+})
+
+test('production regex and reviewer names avoid unrelated engineering checks', () => {
+  const text = plan('+const reviewer = regexp.test(value)', config())[0].instructions
+  assert.doesNotMatch(text, /across viewer|fail before/)
+  for (const id of ['currentViewer', 'activeTenantId'])
+    assert.match(plan('+' + id, config())[0].instructions, /across viewer/)
+})
+
+test('invalid diagnostic counts fall back to one and old daily files are skipped', () => {
+  const repo = 'org/counts'
+  save(state + '/history/counts.json', { repo, number: 8, time: Date.now(), metrics: [] })
+  const dir = state + '/diagnostics/'
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(dir + '2000-01-01-old.json', 'invalid')
+  for (const [i, occurrences] of ['2', 0, -2, 1.5].entries())
+    save(dir + 'count' + i + '.json', {
+      type: 'technical',
+      operation: 'legacy',
+      time: new Date().toISOString(),
+      occurrences,
+    })
+  assert.equal(insights({ since: '1d' }).diagnostics.byCause.legacy.occurrences, 4)
+  fs.unlinkSync(dir + '2000-01-01-old.json')
+})
+
+test('a valid diagnostic survives malformed copies in either source', () => {
+  const file = home + '/config/config.yaml'
+  const original = fs.existsSync(file) ? fs.readFileSync(file) : null
+  const root = home + '/remote'
+  try {
+    save(file, { history: { storage: 'git', directory: root } })
+    for (const [i, dir] of [state, root].entries()) {
+      save(dir + '/diagnostics/example' + i + '.json', {
+        operation: 'copy',
+        time: new Date().toISOString(),
+      })
+      save(dir + '/diagnostics/example' + (1 - i) + '.json', {})
+    }
+    assert.equal(insights().diagnostics.byCause.copy.occurrences, 2)
+    for (const [i, dir] of [state, root].entries()) {
+      fs.writeFileSync(dir + '/diagnostics/example' + (1 - i) + '.json', '{')
+    }
+    assert.equal(insights().diagnostics.byCause.copy.occurrences, 2)
+    assert.equal(insights().diagnostics.unreadableReports, 0)
+    fs.writeFileSync(root + '/diagnostics/broken.json', '{')
+    assert.equal(insights().diagnostics.unreadableReports, 1)
+    fs.writeFileSync(state + '/diagnostics/broken.json', '{')
+    assert.equal(insights().diagnostics.unreadableReports, 1)
+  } finally {
+    if (original) fs.writeFileSync(file, original)
+    else fs.rmSync(file)
+  }
+})
+
+test('bare multi-file patches exclude headers but count signed content', async () => {
+  const { comparisonSkip } = await import('../review.js')
+  const c = config()
+  c.evaluation = { enabled: true, sonnet_vs_opus: true, sample_rate: 1 }
+  const file = (name, n) =>
+    '--- a/' +
+    name +
+    '\n+++ b/' +
+    name +
+    '\n@@ -1 +1,' +
+    (n - 1) +
+    ' @@\n--- deleted\n+++ added\n' +
+    '+line\n'.repeat(n - 2)
+  const reason = (n) =>
+    comparisonSkip(
+      { c, reviewRound: 1, key: 'a' },
+      file('a', 60) + file('b', n),
+      [],
+      1,
+      { provider: 'claude', model: 'opus' },
+      {},
+    )
+  assert.equal(reason(60), undefined)
+  assert.equal(reason(61), 'too-large')
+})

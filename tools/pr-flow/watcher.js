@@ -24,7 +24,7 @@ import {
   trackedPRs,
 } from './store.js'
 import { capacity, localWork, published } from './work.js'
-import { review, reviewInputs, validationJob } from './review.js'
+import { deltaDecisions, review, reviewInputs, validationJob } from './review.js'
 import { snapshot, fetchRefs, advance, manualFeedback, humanReview, replyPublished } from './github.js'
 import { budgetReached, enqueue, ordered, resetBudget } from './origin.js'
 import { stop, finishResponses } from './corrections.js'
@@ -134,7 +134,7 @@ export async function register(ctx, number, opt = {}, prior) {
         reviewBase: s.base,
         metrics: cached.metrics,
         decisions: cached.decisions,
-        comparisons: cached.comparison ? [cached.comparison] : [],
+        comparisons: cached.comparisons ?? (cached.comparison ? [cached.comparison] : []),
       })
     }
     p.intent =
@@ -355,6 +355,7 @@ export async function processSnapshot(p, s, c, saveNow) {
       '--no-ext-diff',
       (incremental ? p.reviewed : s.base) + '...' + s.head,
     )
+    ctx.incremental = Boolean(incremental)
     ctx.reviewRound = round
     ctx.reviewLevels = levels
     const fix = p.validationFix
@@ -373,9 +374,10 @@ export async function processSnapshot(p, s, c, saveNow) {
           ? 'Targeted validation · engineering · ' + levels.join(', ')
           : 'Review started · round ' + round + ' · ' + count + ' reviewers · ' + levels.join(', '),
       )
+    const recent = p.decisions.slice(-10)
     const intent = ctx.validationJob
       ? { intent: p.intent, issues: fix.issues }
-      : { intent: p.intent, decisions: p.decisions.slice(-10) }
+      : { intent: p.intent, decisions: incremental ? deltaDecisions(recent) : recent }
     const inputs = reviewInputs(ctx, diff, intent)
     const cache = p.reviewCache
     const reason = !cache

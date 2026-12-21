@@ -28,7 +28,8 @@ const schema=args.includes(flag)?args[args.indexOf(flag)+1]:null
 const shape=schema?JSON.parse(name==='claude'?schema:fs.readFileSync(schema,'utf8')):null
 fs.appendFileSync(log, JSON.stringify({schema:shape?.required,strict:prompt.includes('STRICT JSON')})+'\\n')
 if(name==='codex'){
- console.log(JSON.stringify({item:{type:'agent_message',text:'{"findings":[]}'}}))
+ if(process.env.FLOW_TEST_CONFLICT)console.log(JSON.stringify({type:'turn.started',model:'other'}))
+ console.log(JSON.stringify({model_slug:'codex-real',total_cost_usd:0,item:{type:'agent_message',text:'{"findings":[]}'}}))
 }else{
  const messages=JSON.parse(fs.readFileSync(root+'/responses.json','utf8'))
  const out=messages[Math.min(count,messages.length-1)]
@@ -99,7 +100,10 @@ test('rejects repeated ambiguous or truncated output with safe context', async (
   }
 })
 test('distinguishes malformed CLI envelope from model output', async () => {
-  await assert.rejects(invoke({ raw: 'PRIVATE_RESPONSE' }), /engineering.*claude.*test-opus.*envelope/)
+  await assert.rejects(
+    invoke({ raw: 'PRIVATE_RESPONSE' }),
+    /engineering.*claude.*test-opus.*envelope/,
+  )
 })
 
 test('diagnostic publication requires explicit opt-in and a private destination', async () => {
@@ -146,4 +150,134 @@ test('diagnostic publication requires explicit opt-in and a private destination'
   await diagnose(ctx, err, false, 1)
   assert.equal(count(), start + 3)
   assert.equal(fs.readFileSync(sent, 'utf8'), report)
+})
+
+test('provider failures keep only a safe category and never retry as JSON', async () => {
+  const { files, state } = await import('../store.js')
+  const { providerFailure } = await import('../diagnostics.js')
+  for (const [message, category] of [
+    ['insufficient_quota', 'quota'],
+    ['HTTP 429', 'rate-limit'],
+    ['invalid_api_key', 'authentication'],
+    ['ECONNRESET', 'transport'],
+    ['timed out', 'timeout'],
+    ['HTTP 503', 'unavailable'],
+    ['forbidden', 'permission'],
+    ['PRIVATE', 'unknown'],
+  ])
+    assert.equal(providerFailure(message), category)
+  const before = new Set(files(state + '/diagnostics'))
+  await assert.rejects(
+    invoke({ is_error: true, result: 'PRIVATE rate limit' }),
+    /provider invocation.*rate-limit/,
+  )
+  assert.equal(calls('claude').length, 1)
+  const file = files(state + '/diagnostics').find((f) => !before.has(f))
+  const report = fs.readFileSync(file, 'utf8')
+  assert.equal(JSON.parse(report).category, 'rate-limit')
+  assert.doesNotMatch(report, /PRIVATE/)
+})
+
+test('partial retry costs and missing model identity stay explicit', async () => {
+  const report = await invoke(
+    { result: incident },
+    { result: valid, modelUsage: { 'opus-real': { costUSD: 0.02 } } },
+  )
+  const m = report.metrics[0]
+  assert.equal(m.cost, 0.02)
+  assert.equal(m.incompleteCost, true)
+  assert.equal(m.reportedModel, undefined)
+  const codex = report.metrics[1]
+  assert.equal(codex.reportedModel, 'codex-real')
+  assert.equal(codex.cost, 0)
+})
+
+test('nonzero CLI exits classify structured errors without storing command output', async () => {
+  const { run } = await import('../store.js')
+  const { providerFailure } = await import('../diagnostics.js')
+  await assert.rejects(
+    run(
+      process.execPath,
+      ['-e', 'console.error("PRIVATE");console.log("insufficient_quota");process.exitCode=1'],
+      {
+        classifyFailure: providerFailure,
+      },
+    ),
+    (error) => error.category === 'quota' && !error.message.includes('PRIVATE'),
+  )
+})
+
+test('a failed comparison retains priced attempts and only numeric usage fields', async () => {
+  for (const name of ['claude', 'codex']) fs.rmSync(home + '/' + name + '.log', { force: true })
+  const c = structuredClone(defaults)
+  c.providers.claude.enabled = true
+  c.review.reviewers = { engineering: 'always' }
+  c.routing.strategy = 'thorough'
+  c.evaluation = { enabled: true, sonnet_vs_opus: true, sample_rate: 1, max_runs: 5 }
+  fs.writeFileSync(
+    home + '/responses.json',
+    JSON.stringify([
+      { result: valid, model: 'opus' },
+      incident,
+      {
+        is_error: true,
+        result: 'PRIVATE',
+        model: 'sonnet',
+        total_cost_usd: 0.02,
+        usage: { input_tokens: 3, output_tokens: 1, text: 'PRIVATE' },
+      },
+    ]),
+  )
+  const report = await review({ key: 'cmp', author: 'codex', c, reviewRound: 1 }, '+code', 'test')
+  assert.equal(report.metrics[0].evaluation, 'failed')
+  const m = report.metrics[1]
+  assert.equal(m.failed, true)
+  assert.equal(m.cost, 0.05)
+  assert.equal(m.usage.input_tokens, 13)
+  assert.equal(m.count, undefined)
+  assert.doesNotMatch(JSON.stringify(m), /PRIVATE/)
+})
+
+test('conflicting model IDs within one Codex stream stay unknown', async () => {
+  process.env.FLOW_TEST_CONFLICT = '1'
+  try {
+    const m = (await invoke(valid)).metrics[1]
+    assert.equal(m.incompleteModel, true)
+    assert.equal(m.reportedModel, undefined)
+  } finally {
+    delete process.env.FLOW_TEST_CONFLICT
+  }
+})
+
+test('unexpected alternative models preserve accounting and primary results', async () => {
+  const c = structuredClone(defaults)
+  c.providers.claude.enabled = true
+  c.review.reviewers = { engineering: 'always' }
+  c.routing.strategy = 'thorough'
+  c.evaluation = { enabled: true, sonnet_vs_opus: true, sample_rate: 1, max_runs: 10 }
+  for (const model of ['opus', 'not-sonnet', 'PRIVATE invalid model']) {
+    fs.rmSync(home + '/claude.log', { force: true })
+    const failed = model.startsWith('PRIVATE')
+    fs.writeFileSync(
+      home + '/responses.json',
+      JSON.stringify([
+        { result: valid, model: 'claude-opus-5-5' },
+        { result: valid, model, total_cost_usd: 0.03, is_error: failed },
+      ]),
+    )
+    const result = await review(
+      { key: 'mismatch', author: 'codex', c, reviewRound: 1 },
+      '+code',
+      'test',
+    )
+    assert.deepEqual(result.findings, [])
+    assert.equal(result.metrics[1].cost, 0.03)
+    if (failed) {
+      assert.equal(result.metrics[1].incompleteModel, true)
+      assert.doesNotMatch(JSON.stringify(result), /PRIVATE/)
+    } else {
+      assert.equal(result.metrics[0].evaluation, 'model-mismatch')
+      assert.equal(result.comparison.modelMismatch, true)
+    }
+  }
 })
