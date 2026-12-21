@@ -22,7 +22,7 @@ export function progress(p, c, message, { alert = false } = {}) {
   const entry = { time: Date.now(), text }
   p.activity = [...(p.activity || []), entry].slice(-50)
   try {
-    if (p.session && alert && ['needs-attention', 'ready-for-you'].includes(p.status)) {
+    if (p.session && alert && p.status === 'needs-attention') {
       const dir = folder(p.session)
       save(dir + '/' + entry.time + '-' + randomUUID() + '.json', { key: p.key, status: p.status })
       for (const f of files(dir).sort().slice(0, -50)) fs.rmSync(f, { force: true })
@@ -47,7 +47,6 @@ export function consume(session, jobs) {
       const job = jobs.find((p) => p.session === session && p.key === entry?.key)
       if (!job || job.paused || job.status !== entry.status) continue
       if (job.status === 'needs-attention') alerts.add(job.key + ' · pr-flow show ' + job.key)
-      if (job.status === 'ready-for-you') alerts.add(job.key + ' · Ready for review')
     }
     if (alerts.size)
       return {

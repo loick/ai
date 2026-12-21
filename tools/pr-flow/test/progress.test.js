@@ -8,7 +8,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prflow-progress-'))
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 process.env.PR_FLOW_HOME = home
 const { progress, summarize } = await import('../progress.js')
-const { save, state } = await import('../store.js')
+const { save, state, hash, files } = await import('../store.js')
 const c = { notifications: { progress: true } }
 const p = { key: 'owner/app#1', session: 'origin' }
 const hook = (session_id, hook_event_name, stop_hook_active = false) =>
@@ -33,6 +33,26 @@ test('routine activity stays local and current alerts are shown once per PR', ()
   progress(job, c, 'blocked', { alert: true })
   save(file, { ...job, paused: true })
   assert.equal(hook('origin', 'Stop'), '')
+})
+
+test('ready PRs stay in activity without new or previously queued session alerts', () => {
+  const job = { key: 'owner/app#3', session: 'ready', status: 'ready-for-you' }
+  const dir = state + '/progress/' + hash(job.session)
+  save(state + '/prs/ready.json', job)
+  progress(job, c, 'Ready for review', { alert: true })
+  assert.match(job.activity.at(-1).text, /Ready for review/)
+  assert.deepEqual(files(dir), [])
+  save(dir + '/legacy.json', { key: job.key, status: job.status })
+  assert.equal(hook(job.session, 'Stop'), '')
+  assert.deepEqual(files(dir), [])
+  save(dir + '/legacy.json', { key: job.key, status: job.status })
+  const blocked = { ...job, key: 'owner/app#4', status: 'needs-attention' }
+  save(state + '/prs/blocked.json', blocked)
+  save(dir + '/next.json', { key: blocked.key, status: blocked.status })
+  const result = JSON.parse(hook(job.session, 'UserPromptSubmit'))
+  assert.equal(result.systemMessage, 'PR Flow · owner/app#4 · pr-flow show owner/app#4')
+  assert.deepEqual(files(dir), [])
+  assert.equal(hook(job.session, 'Stop'), '')
 })
 
 test('origin hook only offers waiting tasks in the matching conversation', () => {

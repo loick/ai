@@ -105,6 +105,7 @@ export function payload(
   incremental,
   levels = Object.keys(colors),
   validation = false,
+  skippedBinary = 0,
 ) {
   const counts = Object.entries(colors)
     .filter(([level]) => levels.includes(level))
@@ -149,6 +150,11 @@ export function payload(
         findings.filter((f) => f.reviewers.length > 1).length +
         ' flagged by multiple reviewers'
       : 'No new verified findings.',
+    ...(skippedBinary
+      ? [
+          `Skipped ${skippedBinary} binary review candidate${skippedBinary === 1 ? '' : 's'} without commentable lines.`,
+        ]
+      : []),
     '<!-- pr-flow-review:' + revision + ' -->',
   ].join('\n\n')
   return { commit_id: s.head, event: 'COMMENT', body, ...(comments.length ? { comments } : {}) }
@@ -186,8 +192,29 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
   if (s.flowReviews.includes(revision)) return s
   const candidates = report.findings.filter((f) => !s.flowFindings.includes(f.id))
   let findings = []
+  // NUL-delimited numstat preserves literal paths. Disable rename detection here
+  // so each side gets its own record, independent of quoting or patch contents.
+  const range = s.base + '...' + s.head
+  const pathspecs = (items) => [...new Set(items.map((f) => ':(top,literal)' + f.file))]
+  const binary = new Set()
   if (candidates.length) {
-    const paths = [...new Set(candidates.map((f) => f.file))]
+    const stats = await git(
+      p.root,
+      'diff',
+      '--no-ext-diff',
+      '--numstat',
+      '-z',
+      '--no-renames',
+      range,
+      '--',
+      ...pathspecs(candidates),
+    )
+    for (const row of stats.split('\0')) {
+      if (row.startsWith('-\t-\t')) binary.add(row.slice(4))
+    }
+  }
+  const inline = candidates.filter((f) => !binary.has(f.file))
+  if (inline.length) {
     const selected = await git(
       p.root,
       '-c',
@@ -196,11 +223,11 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
       '--no-ext-diff',
       '--no-color',
       '--unified=3',
-      s.base + '...' + s.head,
+      range,
       '--',
-      ...paths.map((file) => ':(top,literal)' + file),
+      ...pathspecs(inline),
     )
-    const batches = triageBatches(selected, candidates, c.review.max_chars)
+    const batches = triageBatches(selected, inline, c.review.max_chars)
     for (const { diff, lines, removed, candidates } of batches) {
       const imports = await dependencies(
         p.root,
@@ -258,6 +285,7 @@ export async function publishReview(p, s, c, report, incremental, saveNow) {
     incremental,
     levels,
     report.plan[0]?.reason === 'validation',
+    candidates.length - inline.length,
   )
   const exclusive = new Set(findings.filter((f) => f.reviewers.length === 1).map((f) => f.id))
   for (const metric of report.metrics) {

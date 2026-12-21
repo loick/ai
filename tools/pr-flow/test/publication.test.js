@@ -1379,3 +1379,80 @@ test('PR Flow findings need a recorded decision but only external bot threads ge
   assert.doesNotMatch(JSON.stringify(pr), /Internal evidence/)
   assert.equal(job.pending, undefined)
 })
+
+test('publishReview counts binary candidates and only anchors changed text', async () => {
+  const { publishReview, triageBatches } = await import('../review-publication.js')
+  const root = fs.mkdtempSync(home + '/binary-')
+  await git(root, 'init', '-b', 'topic')
+  await git(root, 'config', 'user.email', 'test@example.org')
+  await git(root, 'config', 'user.name', 'Test')
+  await git(root, 'config', 'commit.gpgsign', 'false')
+  await git(root, 'config', 'diff.renames', 'true')
+  const binary = (name, value) => fs.writeFileSync(root + '/' + name, Buffer.from([0, value]))
+  binary('old.png', 1)
+  binary('deleted.png', 2)
+  binary('changed.png', 3)
+  await git(root, 'add', '.')
+  await git(root, 'commit', '-m', 'base')
+  const base = await git(root, 'rev-parse', 'HEAD')
+  fs.unlinkSync(root + '/deleted.png')
+  fs.renameSync(root + '/old.png', root + '/new.png')
+  binary('changed.png', 4)
+  binary('a"b.png', 5)
+  fs.writeFileSync(root + '/one.js', 'code\rBinary files /dev/null and b/missing.png differ\n')
+  await git(root, 'add', '.')
+  await git(root, 'commit', '-m', 'binary and text changes')
+  const head = await git(root, 'rev-parse', 'HEAD')
+  const diff = await git(root, 'diff', base, head)
+  assert.ok(diff.includes('rename from old.png\nrename to new.png'))
+  assert.throws(
+    () => triageBatches(diff, [{ ...candidate, file: 'missing.png' }], 120000),
+    /anchor/,
+  )
+
+  async function publish(names) {
+    save(home + '/pr.json', {
+      state: 'OPEN',
+      author: { login: 'me' },
+      headRefOid: head,
+      baseRefOid: base,
+      baseRefName: 'main',
+      headRefName: 'topic',
+      reviews: group([]),
+      comments: group([]),
+      reviewThreads: group([]),
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: 'PENDING' } } }] },
+    })
+    fs.writeFileSync(home + '/sent', '')
+    const p = {
+      root,
+      repo: 'acme/demo',
+      key: 'acme/demo#4',
+      number: 4,
+      branch: 'topic',
+      metrics: [],
+      seen: [],
+    }
+    const report = {
+      plan: [{ name: 'engineering' }],
+      metrics: [{ name: 'engineering' }],
+      findings: names.map((file, i) => ({ ...candidate, file, id: String(i + 1).repeat(16) })),
+    }
+    await publishReview(p, await snapshot(p), config(), report, false, () => {})
+    return JSON.parse(fs.readFileSync(home + '/sent', 'utf8'))
+  }
+
+  await assert.rejects(publish(['one.js', 'missing.png']), /No valid inline anchor for missing\.png/)
+  assert.equal(fs.readFileSync(home + '/sent', 'utf8'), '')
+  const only = await publish(['a"b.png'])
+  assert.ok(only.body.includes('Skipped 1 binary review candidate without commentable lines.'))
+  assert.equal(only.comments, undefined)
+  const mixed = await publish([
+    'old.png', 'new.png', 'changed.png', 'deleted.png', 'changed.png', 'one.js',
+  ])
+  assert.ok(mixed.body.includes('Skipped 5 binary review candidates without commentable lines.'))
+  assert.deepEqual(
+    mixed.comments.map((c) => c.path),
+    ['one.js'],
+  )
+})
