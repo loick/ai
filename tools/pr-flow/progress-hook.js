@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import { consume, limitPrompt, takeLimits } from './progress.js'
+import { consume, delegationPrompt, limitPrompt, takeLimits } from './progress.js'
 import { running } from './watcher.js'
 import { activeVerification, ordered } from './origin.js'
 import { files, read, state } from './store.js'
@@ -30,7 +30,7 @@ try {
         'At the next safe checkpoint follow pr-watch in this session. '
       if (limits.length) instruction += limitPrompt + ' PRs ' + limits.map(({ key }) => key).join(', ') + '. '
       if (p && (!p.task.claimed || resume)) {
-        instruction += 'Use pr-flow next to resume pending work. Preserve staged changes and check prior writes before continuing.'
+        instruction += 'Use pr-flow next to resume pending work. ' + delegationPrompt + ' Preserve staged changes and check prior writes before continuing.'
       } else if (resume) {
         instruction += 'Continue your own active foreground wait. Otherwise run pr-flow wait now without a timeout. ' +
           'A process search cannot confirm a wait for this session. Keep the command attached and run pr-flow next when actionable. Respect a stopped watcher.'

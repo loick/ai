@@ -70,6 +70,7 @@ test('origin hook only offers waiting tasks in the matching conversation', () =>
   assert.equal(JSON.parse(hook('origin', 'Stop')).decision, 'block')
   const info = hook('origin', 'UserPromptSubmit')
   assert.match(info, /pr-flow next/)
+  assert.match(info, /Delegate authorized diagnosis and fixes/)
   assert.doesNotMatch(info, /evil/)
   job.task.claimed = 1
   save(file, job)

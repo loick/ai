@@ -402,3 +402,13 @@ test('wait surfaces each limit once ahead of sibling CI without consuming other 
   sibling.status = 'waiting-for-origin'
   assert.equal((await wait('owner')).key, sibling.key)
 })
+
+test('enqueue retains legacy tasks when no queue exit is pending', async () => {
+  const { fingerprint } = await import('../github.js')
+  const p = make(1)
+  const s = { head: 'head', base: 'base' }
+  const task = p.task
+  task.signature = hash(JSON.stringify([fingerprint(s), p.requests, p.findings]))
+  await enqueue(p, s, c, [], false)
+  assert.equal(p.task, task)
+})
