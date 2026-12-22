@@ -32,6 +32,36 @@ export function progress(p, c, message, { alert = false } = {}) {
   }
 }
 
+// The foreground wait, hook and idle monitor compete for one notice per limit window.
+const noticeFile = (p) => state + '/limit-notices/' + hash(p.session + ':' + p.key) + '.json'
+export function pendingLimit(p) {
+  return p.session && p.limitNotice && p.budgetReached && p.block && !p.paused &&
+    !p.missingSince && p.status === 'needs-attention' &&
+    read(noticeFile(p))?.id !== p.limitNotice
+}
+
+export function takeLimits(session, jobs) {
+  const decisions = []
+  for (const p of jobs) {
+    if (p.session !== session || !pendingLimit(p)) continue
+    const release = claim(noticeFile(p))
+    if (!release) continue
+    try {
+      if (!pendingLimit(p)) continue
+      save(noticeFile(p), { id: p.limitNotice })
+      decisions.push({ key: p.key, reason: p.block })
+    } finally {
+      release()
+    }
+  }
+  return decisions
+}
+
+export const limitPrompt =
+  'PR Flow limit reached. Use pr-watch and pr-flow show to verify the current limit and original session. ' +
+  'Ask the user once whether to resume with fresh limits, stay paused, take over or unwatch. ' +
+  'Never resume without explicit approval. Continue other authorized PRs.'
+
 export function consume(session, jobs) {
   if (typeof session !== 'string' || !session) return
   if (!fs.existsSync(folder(session))) return

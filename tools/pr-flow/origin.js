@@ -1,10 +1,11 @@
+import { randomUUID } from 'node:crypto'
 import { capacity } from './work.js'
 import { recurrence, signals } from './recurrence.js'
 import { gh, readWithRetry, verifiedWrite } from './recovery.js'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { check, config, files, git, hash, locked, read, state } from './store.js'
 import { manualFeedback, ciEvidence, fingerprint, fresh, fetchRefs, needsDecision, needsReply } from './github.js'
-import { originSession, progress, summarize } from './progress.js'
+import { originSession, progress, summarize, takeLimits } from './progress.js'
 import { stop, learn } from './corrections.js'
 
 export function sessionFor(explicit) {
@@ -42,6 +43,7 @@ export function ordered(prs, session) {
 export function resetBudget(p) {
   p.budget = { started: Date.now(), baseline: p.originRounds || 0 }
   delete p.budgetReached
+  delete p.limitNotice
 }
 
 export function budgetReached(p, c) {
@@ -58,6 +60,7 @@ export function budgetReached(p, c) {
   if (!reason) return false
   delete p.task
   p.budgetReached = true
+  p.limitNotice ??= randomUUID()
   stop(p, 'PR limit reached · ' + reason)
   return true
 }
@@ -133,6 +136,10 @@ async function waitForSession(list, running, session, seconds, scope) {
   for (;;) {
     const active = list()
     const mine = active.filter((p) => p.session === session)
+    if (running() && !read(state + '/stopped.json')) {
+      const limitDecisions = takeLimits(session, mine)
+      if (limitDecisions.length) return { limitDecisions }
+    }
     const task = ordered(mine, session)[0]
     if (task) return { key: task.key, status: task.status, command: 'pr-flow next' }
     const slots = scope && capacity(scope.repo, scope.initiative, active)

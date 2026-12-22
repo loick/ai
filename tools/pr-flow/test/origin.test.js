@@ -365,3 +365,26 @@ test('a checkout returning during the grace period stays registered', async () =
     fs.unlinkSync(jobFile(p.key))
   }
 })
+
+test('wait surfaces each limit once ahead of sibling CI without consuming other sessions', async () => {
+  const { budgetReached, resetBudget } = await import('../origin.js')
+  const p = make(111)
+  const other = make(112, 'other')
+  const sibling = { ...make(113), status: 'waiting-for-ci' }
+  const wait = (session) => waitForWork(() => [p, other, sibling], () => 1, session, 0)
+  for (const job of [p, other]) {
+    resetBudget(job)
+    job.originRounds = 10
+    assert.ok(budgetReached(job, c))
+  }
+  assert.deepEqual((await wait('owner')).limitDecisions, [{ key: p.key, reason: p.block }])
+  assert.match(p.block, /10 corrections/)
+  assert.equal((await wait('owner')).limitDecisions, undefined)
+  assert.equal((await wait('other')).limitDecisions[0].key, other.key)
+  resetBudget(p)
+  p.budget.started -= 180 * 60000
+  assert.ok(budgetReached(p, c))
+  assert.match((await wait('owner')).limitDecisions[0].reason, /180 minutes/)
+  sibling.status = 'waiting-for-origin'
+  assert.equal((await wait('owner')).key, sibling.key)
+})

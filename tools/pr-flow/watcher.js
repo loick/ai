@@ -746,7 +746,7 @@ async function pollPR(key, manual) {
         stop(p, e.message, 'error')
       }
     }
-    if (!manual && !p.error && running() === process.pid && p.task) {
+    if (!manual && !p.error && running() === process.pid && (p.task || p.limitNotice)) {
       try {
         await monitorOrigin(p, c, list, saveNow)
       } catch {

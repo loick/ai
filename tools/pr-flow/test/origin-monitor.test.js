@@ -200,4 +200,27 @@ if [ "$2" = show ]; then cat "$CODEX_HOME/thread.json"; else echo "$@" >> "$CODE
   await poll(p, 1)
   await poll(p, 2)
   assert.match(fs.readFileSync(log, 'utf8'), new RegExp('^thread send ' + threadId + ' .*pr-flow next.*\\n$'))
+
+  await t.test('a worker limit wakes the idle parent across checkouts once', async () => {
+    const held = { ...job(), task: undefined, branch: 'worker', root: home + '/worker',
+      budgetReached: true, limitNotice: 'rounds', status: 'needs-attention', block: 'private' }
+    save(home + '/thread.json', { thread: { ...thread, pendingRequestCount: 1 } })
+    await poll(held, 1)
+    save(home + '/thread.json', { thread })
+    const release = claim('wait:' + session)
+    try {
+      await poll(held, 1)
+    } finally {
+      release()
+    }
+    await poll({ ...held, paused: true }, 1)
+    await poll(held, 1, [], { ...config(), watcher: { auto_resume: false } })
+    assert.equal(fs.readFileSync(log, 'utf8'), '')
+    await poll(held, 1)
+    await poll(structuredClone(held), 2)
+    const calls = fs.readFileSync(log, 'utf8')
+    assert.match(calls, new RegExp('^thread send ' + threadId + ' .*limit reached.*owner/repo#1\\n$'))
+    assert.doesNotMatch(calls, /private/)
+    assert.equal(held.status, 'needs-attention')
+  })
 })

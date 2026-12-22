@@ -122,6 +122,10 @@ Requests, existing work, local reviews and opt-in comparisons are prioritized in
 
 ### Decisions and recovery
 
+PR and development cards show the linked Git worktree currently holding the branch when available. The main checkout is omitted.
+
+For new time or correction limits, the original session receives a decision through an active wait, a session hook or an automatic reminder to an idle, verified T3 Codex thread. These paths share one notice per limit window. The parent checks the PR and asks whether to resume with fresh limits, stay paused, take over manually or stop tracking. An uncertain reminder delivery is never retried automatically. The hold remains visible on the board.
+
 Each PR pauses before further automated work after 10 completed corrections or 180 minutes of tracking, whichever comes first. Wall time includes CI and watcher downtime. Existing jobs start a fresh window on upgrade. Claimed work and its replies can finish. Other PRs continue. After inspection, `pr-flow resume OWNER/REPO#N` on a limit decision starts a fresh window while preserving cumulative counts. Set `pr-flow config set review.max_corrections 10` and `pr-flow config set review.max_minutes 180` globally or with `--repo owner/repo`. Zero disables the corresponding limit.
 
 The watcher compares the last three completed correction tasks locally. A recurring file, issue or CI error adds a rootCause hint to next. The same nonempty set of failures or findings four times in a row, or an A/B/A/B sequence, requests a decision before the next correction. New owner requests and base integration take priority. Use `pr-flow resume OWNER/REPO#N` for one more attempt or `pr-flow takeover OWNER/REPO#N` for manual work. Matching uses normalized bot findings and CI error lines. Reworded findings and changed line numbers can escape detection.

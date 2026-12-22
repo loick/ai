@@ -264,3 +264,43 @@ test('one shared GitHub cooldown for multiple waiting PRs', () => {
   assert.equal(text.match(/GitHub rate limit/g).length, 1)
   assert.doesNotMatch(text, /BLOCKED|errors|RECOVERING/)
 })
+
+test('PR and development cards show only the linked worktree holding their branch', async (t) => {
+  const { mkdtempSync, rmSync, realpathSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { git } = await import('../store.js')
+  const { worktreeLookup } = await import('../board.js')
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'board-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  await git(root, 'init', '-b', 'main')
+  await git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+    '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'base')
+  const path = join(root, 'linked checkout')
+  await git(root, 'worktree', 'add', '-b', 'topic', path)
+  const lookup = worktreeLookup()
+  assert.equal(lookup(root, 'main'), undefined)
+  assert.equal(lookup(root, 'topic'), path)
+  assert.equal(lookup(path, 'topic'), path)
+  assert.equal(lookup(undefined, 'topic'), undefined)
+  const item = { key: 'demo/app:topic', title: 'Topic', agents: [], updated: Date.now() }
+  const text = renderBoard({
+    ...data,
+    prs: [{ ...data.prs[0], worktree: lookup(path, 'topic') }],
+    development: [{ ...item, worktree: lookup(root, 'topic') }],
+  }, { tty: false, columns: 120 })
+  assert.equal(text.match(/Worktree · /g)?.length, 2)
+  assert.match(text, /linked checkout/)
+  await git(root, 'worktree', 'remove', path)
+  assert.equal(worktreeLookup()(root, 'topic'), undefined)
+})
+
+test('choosing pause or manual takeover clears the decision prompt on the board', () => {
+  for (const status of ['pause', 'takeover']) {
+    const held = { ...data.prs[0], status, paused: true, block: 'PR limit reached · 180 minutes elapsed',
+      budgetReached: true, blockKind: 'decision' }
+    const text = renderBoard({ ...data, prs: [held] }, { columns: 120 })
+    assert.match(text, status === 'pause' ? /Paused/ : /Manual takeover/)
+    assert.doesNotMatch(text, /DECISION NEEDED|Restart limits|BLOCKED/)
+  }
+})

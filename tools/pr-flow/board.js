@@ -1,3 +1,45 @@
+import { execFileSync } from 'node:child_process'
+import { homedir } from 'node:os'
+import { sep } from 'node:path'
+
+// A branch may move to another worktree after begin. Refresh once per checkout per frame.
+export function worktreeLookup() {
+  const cache = new Map()
+  return (root, branch) => {
+    if (!root || !branch) return
+    if (!cache.has(root)) {
+      const byBranch = new Map()
+      cache.set(root, byBranch)
+      try {
+        const output = execFileSync('git', ['worktree', 'list', '--porcelain', '-z'], {
+          cwd: root,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 1000,
+        })
+        // Git lists the main checkout first. Only show linked, live branch checkouts.
+        for (const record of output.split('\0\0').slice(1)) {
+          const [location, ...fields] = record.split('\0')
+          const ref = fields.find((field) => field.startsWith('branch refs/heads/'))
+          if (!ref || fields.some((field) => field.startsWith('prunable'))) continue
+          const path = location.slice('worktree '.length)
+          byBranch.set(ref.slice('branch refs/heads/'.length), path)
+          cache.set(path, byBranch)
+        }
+      } catch {
+        // A checkout can disappear while the board is open.
+      }
+    }
+    return cache.get(root).get(branch)
+  }
+}
+
+function showWorktree(row, path) {
+  if (!path) return
+  const home = homedir()
+  row('Worktree · ' + (path.startsWith(home + sep) ? '~' + path.slice(home.length) : path))
+}
+
 const clean = (value) =>
   String(value ?? '')
     .replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')
@@ -88,7 +130,7 @@ export function renderBoard(
     }
   }
   const decision = (p) =>
-    p.block &&
+    !p.paused && p.block &&
     (p.blockKind === 'decision' ||
       (!p.blockKind &&
         /^(Human objection dismissed|Review rebase or restack|Confirm disagreement|Base also fails|No actionable CI)/.test(
@@ -98,7 +140,7 @@ export function renderBoard(
   const retries = prs.filter((p) => p.recovery && !p.block).length
   const decisions = prs.filter(decision).length
   const alerts = prs.filter((p) => p.originDelay?.alert && !p.recovery).length
-  const blocked = prs.filter((p) => p.block).length - decisions
+  const blocked = prs.filter((p) => p.block && !p.paused).length - decisions
   card(blue, (row) => {
     row(
       [
@@ -181,7 +223,7 @@ export function renderBoard(
     const delay = !p.recovery && p.originDelay
     const accent = waiting
       ? amber
-      : p.block || delay?.alert
+      : (p.block && !p.paused) || delay?.alert
         ? red
         : delay || p.recovery || manual || p.status === 'missing-worktree'
           ? amber
@@ -198,7 +240,7 @@ export function renderBoard(
         [
           waiting
             ? 'DECISION NEEDED'
-            : p.block
+            : p.block && !p.paused
               ? '! BLOCKED'
               : p.recovery
                 ? 'RECOVERING'
@@ -234,6 +276,7 @@ export function renderBoard(
       }
       row(p.title, '1')
       row(p.url, '4;96', link)
+      showWorktree(row, p.worktree)
       const human = p.humanReview
       if (human?.pending) {
         row(
@@ -281,7 +324,7 @@ export function renderBoard(
         } else {
           row('Reason · ' + p.block, accent)
           row('Inspect · pr-flow show ' + p.key, amber)
-          if (p.budgetReached) row('Restart limits · pr-flow resume ' + p.key, amber)
+          if (p.budgetReached && !p.paused) row('Restart limits · pr-flow resume ' + p.key, amber)
           if (p.loopReason)
             row('Continue once · pr-flow resume ' + p.key + ' · or take over manually', amber)
           if (
@@ -333,6 +376,7 @@ export function renderBoard(
     card(item.stale ? amber : blue, (row) => {
       row('Development · ' + item.key + (details ? ' · ' + item.id : ''), blue)
       row(item.title, '1')
+      showWorktree(row, item.worktree)
       const age = Math.max(0, Math.floor((Date.now() - item.updated) / 60000))
       row(
         [item.author || 'agent', item.status, (item.stale ? 'stale · ' : '') + age + 'm ago'].join(

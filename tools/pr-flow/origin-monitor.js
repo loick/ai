@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { claim, read, run, state } from './store.js'
+import { limitPrompt, pendingLimit, takeLimits } from './progress.js'
 import { ordered } from './origin.js'
 import { manualFeedback } from './github.js'
 
@@ -90,8 +91,7 @@ async function idleThread(binding, p) {
     !thread.activeRunId &&
     thread.pendingRequestCount === 0 &&
     !thread.archived && !thread.settled && !thread.snoozed &&
-    thread.branch === p.branch &&
-    (!thread.worktreePath || thread.worktreePath === p.root)
+    (!p || (thread.branch === p.branch && (!thread.worktreePath || thread.worktreePath === p.root)))
   )
 }
 
@@ -120,6 +120,7 @@ export function originDelay(p, now = Date.now()) {
 
 // Called only by the daemon under the PR lock. Never wait for nextTask's session lock.
 export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
+  if (pendingLimit(p)) return remindLimit(p, c, saveNow)
   if (!p.task) return
   const task = p.task
   delete task.monitor
@@ -153,11 +154,7 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
       monitor.reason = task.reminder
       return
     }
-    if (
-      !c.watcher.auto_resume ||
-      !c.providers.codex.enabled ||
-      !c.routing.allowed_providers.includes('codex')
-    ) {
+    if (!remindersEnabled(c)) {
       monitor.reason = 'Automatic reminders disabled'
       return
     }
@@ -203,6 +200,38 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
       } catch {
         // Never retry an uncertain queue submission or turn it into a GitHub error.
       }
+    } finally {
+      unlock()
+    }
+  } finally {
+    release()
+  }
+}
+
+function remindersEnabled(c) {
+  return c.watcher.auto_resume && c.providers.codex.enabled && c.routing.allowed_providers.includes('codex')
+}
+
+// A decision belongs to the parent conversation even when the worker owns the checkout.
+async function remindLimit(p, c, saveNow) {
+  if ((p.author && p.author !== 'codex') || !remindersEnabled(c) || read(state + '/stopped.json')) return
+  if (!/^[\w.-]+\/[\w.-]+#\d+$/.test(p.key)) return
+  const release = claim('origin:' + p.session)
+  if (!release) return
+  try {
+    const session = sessionState(p.session)
+    if (!session?.idle) return
+    const binding = await t3Binding(p.session)
+    if (!(await idleThread(binding))) return
+    const unlock = claim('wait:' + p.session)
+    if (!unlock) return
+    try {
+      const latest = sessionState(p.session)
+      if (!latest?.idle || latest.time !== session.time || read(state + '/stopped.json')) return
+      // Make the hold visible to show before waking T3. Never retry an uncertain send.
+      saveNow()
+      if (!takeLimits(p.session, [p]).length) return
+      await run('t3', ['thread', 'send', binding.thread_id, limitPrompt + ' PR ' + p.key], { timeout: 15000 })
     } finally {
       unlock()
     }

@@ -140,3 +140,23 @@ test('after a side conversation, resume one live session wait or prioritize a cl
   save(file, { ...job, session: 'queued', status: 'waiting-for-origin', task: { created: 1 } })
   assert.equal(hook('queued', 'Stop'), '')
 })
+
+test('only the parent hook asks once for a held limit and respects stop and takeover', () => {
+  const job = { key: 'demo/app#7', session: 'parent', status: 'needs-attention',
+    block: 'private', budgetReached: true, limitNotice: 'window' }
+  const file = state + '/prs/limit.json'
+  save(file, { ...job, paused: true })
+  assert.equal(hook('parent', 'Stop'), '')
+  save(file, job)
+  assert.equal(hook('other-parent', 'Stop'), '')
+  assert.equal(hook('parent', 'Stop', true), '')
+  save(state + '/stopped.json', true)
+  assert.equal(hook('parent', 'Stop'), '')
+  fs.unlinkSync(state + '/stopped.json')
+  const result = JSON.parse(hook('parent', 'Stop'))
+  assert.equal(result.decision, 'block')
+  assert.match(result.reason, /Never resume without explicit approval/)
+  assert.match(result.reason, /demo\/app#7/)
+  assert.doesNotMatch(result.reason, /private/)
+  assert.equal(hook('parent', 'UserPromptSubmit'), '')
+})
