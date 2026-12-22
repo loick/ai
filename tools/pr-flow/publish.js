@@ -1,6 +1,6 @@
 import { gh, verifiedWrite } from './recovery.js'
 import { trackedPRs, check, git, hash, state, read, save, locked } from './store.js'
-import { localWork, reservePublication, trackStage } from './work.js'
+import { checkReservation, localWork, reservePublication, trackStage } from './work.js'
 import { review, preview } from './review.js'
 export const record = (repo, branch) => state + '/local/' + hash(repo + ':' + branch) + '.json'
 export const initiative = (repo, name) => state + '/initiatives/' + hash(repo + ':' + name) + '.json'
@@ -135,6 +135,7 @@ export function validateLinearLink(settings, body = '') {
 }
 export async function publish(ctx, opt, register) {
   const l = await local(ctx, opt)
+  checkReservation(l.work, opt)
   opt = { ...opt, initiative: opt.initiative || l.work?.initiative }
   return locked(l.key, async () =>
     trackStage(l, 'publishing', async () => {

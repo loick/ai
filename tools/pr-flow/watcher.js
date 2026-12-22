@@ -25,10 +25,10 @@ import {
   trackedPRs,
   jobFile,
 } from './store.js'
-import { capacity, localWork, published } from './work.js'
+import { capacity, checkReservation, localWork, published } from './work.js'
 import { deltaDecisions, review, reviewInputs, validationJob } from './review.js'
 import { snapshot, fetchRefs, advance, manualFeedback, humanReview, replyPublished } from './github.js'
-import { budgetReached, enqueue, ordered, resetBudget } from './origin.js'
+import { bindOrigin, budgetReached, enqueue, ordered, resetBudget } from './origin.js'
 import { stop, finishResponses } from './corrections.js'
 import { archive, remember, recall, flushHistory } from './history.js'
 import { record, initiative } from './publish.js'
@@ -81,6 +81,10 @@ export async function register(ctx, number, opt = {}, prior) {
   return locked(key, async () => {
     const existing = read(jobFile(key))
     if (existing) {
+      if (opt.worker !== undefined) {
+        bindOrigin(existing, opt)
+        persist(existing)
+      }
       await published(existing)
       await refreshWorktreeLocks(existing)
       if (c.watcher.auto_start) start()
@@ -151,10 +155,12 @@ export async function register(ctx, number, opt = {}, prior) {
     if (work) {
       p.initiative = work.initiative || p.initiative
       p.author ??= work.author
+      checkReservation(work, opt)
       p.session = opt.session || work.session || p.session
       p.position = work.position
       if (work.root && work.root !== root) p.protectedRoots = [work.root]
     }
+    if (opt.worker !== undefined) bindOrigin(p, opt)
     p.branch = s.branch
     p.parent = opt.stack || list().find((x) => x.repo === repo && x.branch === s.baseBranch)?.key
     p.snapshot = s
@@ -822,6 +828,7 @@ export function checkpoint(busy = [], scope = {}) {
     capacity: slots,
     build: !priority.length && (!slots || slots.available > 0),
     origin: mine.map((p) => p.key),
+    claimed: mine.filter((p) => p.task.claimed).map((p) => p.key),
     priority,
     proposals,
     attention: active.filter((p) => p.block).map((p) => p.key),
