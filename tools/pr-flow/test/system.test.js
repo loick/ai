@@ -488,8 +488,8 @@ process.exit(result.status ?? 1)
   pr.commits.nodes[0].commit.statusCheckRollup.state = 'SUCCESS'
   save(temp + '/pr.json', pr)
   await cli('tick')
-  const reenter = async () => {
-    pr.mergeQueueEntry = entry
+  const reenter = async (enqueuedAt) => {
+    pr.mergeQueueEntry = { ...entry, enqueuedAt }
     save(temp + '/pr.json', pr)
     await cli('tick')
     const queued = read(jobFile(key))
@@ -516,22 +516,34 @@ process.exit(result.status ?? 1)
   assert.deepEqual((await json('next')).queueExit, exit.queueExit)
   // A second exit after delivery belongs to the next claim.
   const claim = read(jobFile(key)).task.claimed
-  assert.equal((await reenter()).task.claimed, claim)
+  const second = await reenter('2026-12-17T10:46:00Z')
+  assert.equal(second.task.claimed, claim)
+  const secondEntry = pr.mergeQueueEntry
   await leave()
   await cli('done', key, 'answer', 'Verified the original queue exit')
-  assert.deepEqual(read(jobFile(key)).queueExit, { head: current.headRefOid, base: current.baseRefOid, entry })
+  await cli('tick') // Verify the completed claim.
   await cli('tick')
-  await cli('tick') // The first poll verifies the completed claim.
-  assert.ok(read(jobFile(key)).task.queueExit)
-  assert.equal((await reenter()).task, undefined)
+  const revisions = { head: current.headRefOid, base: current.baseRefOid }
+  const diagnosis = { ...revisions, entry: secondEntry, currentCI: 'SUCCESS' }
+  assert.deepEqual((await json('next')).queueExit, diagnosis)
+  await cli('release', key)
+  await cli('tick')
+  assert.deepEqual(read(jobFile(key)).task.queueExit, { ...revisions, entry: secondEntry })
+  assert.equal((await reenter('2026-12-17T10:47:00Z')).task, undefined)
+  const thirdEntry = pr.mergeQueueEntry
   await leave()
-  assert.equal((await json('next')).queueExit.head, current.headRefOid)
+  assert.deepEqual((await json('next')).queueExit, { ...diagnosis, entry: thirdEntry })
   await cli('done', key, 'answer', 'Verified queue exit without a code change')
   assert.equal((await json('show', key)).queueExit, undefined)
-  await reenter()
+  await reenter('2026-12-17T10:48:00Z')
   delete pr.mergeQueueEntry
   pr.state = 'MERGED'
   const job = read(jobFile(key))
+  // Leave room for archival messages in the 50-entry activity log.
+  job.activity = job.activity.slice(-20)
+  const exitCount = (activity) => activity.filter((e) => e.text.includes('Left merge queue')).length
+  const exitsBeforeMerge = exitCount(job.activity)
+  assert.ok(exitsBeforeMerge > 0)
   const archived = async () => {
     save(jobFile(key), job)
     save(temp + '/pr.json', pr)
@@ -541,8 +553,7 @@ process.exit(result.status ?? 1)
     assert.equal(result.status, 'MERGED')
     assert.equal(result.queueExit, undefined)
     assert.equal(result.task, undefined)
-    const queuedAt = job.activity.at(-1).time
-    assert.equal(result.activity.some((e) => e.time > queuedAt && e.text.includes('Left merge queue')), false)
+    assert.equal(exitCount(result.activity), exitsBeforeMerge)
     return result.activity.map((entry) => entry.text).join('\n')
   }
   await archived() // GitHub omitted the merge commit.
