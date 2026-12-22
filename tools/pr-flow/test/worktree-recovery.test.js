@@ -89,8 +89,12 @@ test('persistent banner removal failures back off to the retry cap', async (t) =
   t.mock.timers.enable({ apis: ['setTimeout'] })
   save(banner, { source: 'worktree-locks', message: 'failed check' })
   const remove = fs.rmSync
+  let removalAttempts = 0
   t.mock.method(fs, 'rmSync', (file, options) => {
-    if (file === banner) throw Error('cannot remove banner')
+    if (file === banner) {
+      removalAttempts++
+      throw Error('cannot remove banner')
+    }
     return remove(file, options)
   })
   let calls = 0
@@ -106,9 +110,11 @@ test('persistent banner removal failures back off to the retry cap', async (t) =
     assert.equal(calls, index + 2)
   }
   await stop()
+  assert.equal(removalAttempts, 5)
+  assert.equal(occurrences(), 5)
 })
 
-test('a daemon stop request prevents a due retry', async (t) => {
+test('a daemon stop request ends retries even after the marker is removed', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let calls = 0
   const stop = startProtection(async () => {
@@ -119,6 +125,10 @@ test('a daemon stop request prevents a due retry', async (t) => {
   t.mock.timers.tick(4999)
   save(state + '/stopped.json', true)
   t.mock.timers.tick(1)
+  await new Promise(setImmediate)
+  fs.unlinkSync(state + '/stopped.json')
+  t.mock.timers.tick(60000)
   await stop()
   assert.equal(calls, 1)
+  assert.equal(occurrences(), 1)
 })
