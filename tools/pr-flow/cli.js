@@ -435,7 +435,7 @@ async function main() {
         'Finish existing origin task with pr-flow next before starting another batch',
       )
       const item = await begin(ctx, opt, arg, list)
-      if (list().length) await refreshWorktreeLocks()
+      if (list().length) await refreshWorktreeLocks(undefined, item)
       return item
     }
     case 'drop': {

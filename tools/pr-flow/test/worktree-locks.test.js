@@ -202,6 +202,11 @@ exec "${gitBin}" "$@"
   const bad = 'acme/demo#11'
   save(jobFile(bad), { key: bad, root: home + '/gone' })
   await cli(b, 'protect', '10')
+  const listing = await git(root, 'worktree', 'list', '--porcelain')
+  const record = (dir) =>
+    listing.split('\n\n').find((row) => row.startsWith('worktree ' + dir + '\n'))
+  assert.match(record(b), /locked PR Flow watch/)
+  assert.doesNotMatch(record(a), /locked/)
   assert.equal((await locks()).length, 1)
   fs.unlinkSync(jobFile(bad))
   await syncWorktreeLocks()
@@ -237,4 +242,153 @@ test('a running daemon preserves locks through shutdown and repairs them on rest
   await cycle()
   assert.deepEqual(await locks(), before)
   await cli(a, 'unwatch', '12')
+})
+
+test('two sessions using a symlink and the real checkout share one lock', async () => {
+  const alias = home + '/alias'
+  fs.symlinkSync(a, alias)
+  for (const [n, dir] of [
+    [13, a],
+    [14, alias],
+  ]) {
+    const key = 'acme/demo#' + n
+    save(jobFile(key), { key, root: dir, session: 'alias-' + n })
+  }
+  await syncWorktreeLocks()
+  const before = await locks()
+  assert.equal(before.length, 1)
+  await cli(root, 'unwatch', '13')
+  assert.deepEqual(await locks(), before)
+  await cli(root, 'unwatch', '14')
+  assert.deepEqual(await locks(), [])
+})
+
+test('sharing only the main checkout does not protect unrelated development', async () => {
+  snapshot('worker-a')
+  await cli(root, 'watch', '15')
+  const item = JSON.parse(
+    await cli(
+      root,
+      'begin',
+      '--title',
+      'Independent',
+      '--session',
+      'elsewhere',
+      '--branch',
+      'worker-b',
+    ),
+  )
+  await syncWorktreeLocks()
+  await syncWorktreeLocks()
+  assert.equal((await locks()).length, 1)
+  await cli(root, 'unwatch', '15')
+  assert.deepEqual(await locks(), [])
+  await cli(root, 'drop', item.id)
+})
+
+test('explicit protection can adopt a new registration after the old one is pruned', async () => {
+  const dir = home + '/replacement'
+  await git(root, 'worktree', 'add', '--detach', dir)
+  snapshot('worker-a')
+  await cli(a, 'watch', '16')
+  await cli(dir, 'protect', '16')
+  const before = await locks()
+  await git(root, 'worktree', 'remove', '--force', '--force', dir)
+  await git(root, 'worktree', 'add', '--detach', dir)
+  await assert.rejects(syncWorktreeLocks(), /identity changed/)
+  await cli(dir, 'protect', '16')
+  assert.equal((await locks()).length, 2)
+  assert.notDeepEqual(await locks(), before)
+  await cli(a, 'unwatch', '16')
+  assert.deepEqual(await locks(), [])
+})
+
+test('a failed inventory defers release until shared development can be identified', async () => {
+  snapshot('worker-a')
+  await cli(a, 'watch', '17')
+  const { begin } = await import('../work.js')
+  const item = await begin(
+    { root, repo: 'acme/demo' },
+    { title: 'Other', session: 'other', branch: 'worker-a' },
+    null,
+    () => [],
+  )
+  fs.unlinkSync(jobFile('acme/demo#17'))
+  const wrapper = home + '/git'
+  const gitBin = await run('which', ['git'])
+  fs.writeFileSync(
+    wrapper,
+    `#!/bin/sh
+if [ "$1 $2" = "worktree list" ]; then exit 1; fi
+exec "${gitBin}" "$@"
+`,
+    { mode: 0o755 },
+  )
+  try {
+    await assert.rejects(syncWorktreeLocks(), /git failed/)
+  } finally {
+    fs.unlinkSync(wrapper)
+  }
+  assert.equal((await locks()).length, 1)
+  await syncWorktreeLocks()
+  assert.equal((await locks()).length, 1)
+  await cli(root, 'drop', item.id)
+  assert.deepEqual(await locks(), [])
+})
+
+test('a stale branch listing cannot protect an unrelated checkout', async () => {
+  const unrelated = home + '/unrelated'
+  const other = home + '/other-repo'
+  await git(home, 'init', other)
+  await git(
+    other,
+    '-c',
+    'user.name=Test',
+    '-c',
+    'user.email=test@example.com',
+    '-c',
+    'commit.gpgsign=false',
+    'commit',
+    '--allow-empty',
+    '-m',
+    'base',
+  )
+  await git(other, 'worktree', 'add', '--detach', unrelated)
+  const wrapper = home + '/git'
+  const gitBin = await run('which', ['git'])
+  fs.writeFileSync(
+    wrapper,
+    `#!/bin/sh
+if [ "$1 $2" = "worktree list" ]; then
+  printf 'worktree %s\\000\\000worktree %s\\000branch refs/heads/stale\\000\\000' "${root}" "${unrelated}"
+  exit 0
+fi
+exec "${gitBin}" "$@"
+`,
+    { mode: 0o755 },
+  )
+  try {
+    await assert.rejects(
+      syncWorktreeLocks({ watch: { key: 'acme/demo#18', root, branch: 'stale' } }),
+      /another repository/,
+    )
+  } finally {
+    fs.unlinkSync(wrapper)
+  }
+  assert.doesNotMatch(await git(other, 'worktree', 'list', '--porcelain'), /locked/)
+})
+
+test('a completed lock still reports deferred discovery after a deadline', async (t) => {
+  const { identify } = await import('../git-worktree-lock.js')
+  const lock = path.join((await identify(a)).admin, 'locked')
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now + (fs.existsSync(lock) ? 6000 : 0))
+  await assert.rejects(
+    syncWorktreeLocks({ watch: { key: 'acme/demo#19', root: a, branch: 'worker-b' } }),
+    /deferred/,
+  )
+  assert.equal((await locks()).length, 1)
+  t.mock.restoreAll()
+  await syncWorktreeLocks()
+  assert.deepEqual(await locks(), [])
 })

@@ -157,6 +157,8 @@ export async function protect(root, reason, identity, cache) {
   if (status) return status
   await git(cache, current.common, 'worktree', 'lock', '--reason', reason, current.root)
   // Git selects a registration by path. A replacement can win the race with lock.
+  if (adminStamp(current.admin) === current.stamp && inspect(current, reason) === 'owned')
+    return 'owned'
   const fresh = new Map()
   fresh.deadline = cache?.deadline
   const actual = await identify(current.root, fresh)
