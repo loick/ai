@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { claim, read, run, state } from './store.js'
-import { limitPrompt, pendingLimit, takeLimits } from './progress.js'
+import { limitPrompt, pendingLimit, recordLimit } from './progress.js'
 import { ordered } from './origin.js'
 import { manualFeedback } from './github.js'
 
@@ -120,8 +120,8 @@ export function originDelay(p, now = Date.now()) {
 
 // Called only by the daemon under the PR lock. Never wait for nextTask's session lock.
 export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
-  if (pendingLimit(p)) return remindLimit(p, c, saveNow)
-  if (!p.task) return
+  if (pendingLimit(p)) return remindLimit(p, c, saveNow, now)
+  if (!p.task || dispatching.has(p.session)) return
   const task = p.task
   delete task.monitor
   const since = Math.max(task.created, task.claimed || 0, task.lastActivity || 0)
@@ -212,30 +212,51 @@ function remindersEnabled(c) {
   return c.watcher.auto_resume && c.providers.codex.enabled && c.routing.allowed_providers.includes('codex')
 }
 
+const nextProbe = new Map()
+const dispatching = new Set()
+
 // A decision belongs to the parent conversation even when the worker owns the checkout.
-async function remindLimit(p, c, saveNow) {
+async function remindLimit(p, c, saveNow, now) {
+  const id = p.session
   if ((p.author && p.author !== 'codex') || !remindersEnabled(c) || read(state + '/stopped.json')) return
-  if (!/^[\w.-]+\/[\w.-]+#\d+$/.test(p.key)) return
-  const release = claim('origin:' + p.session)
+  if (dispatching.has(id) || now < nextProbe.get(id)) return
+  const probe = claim('wait:' + id)
+  if (!probe) return
+  probe()
+  const session = sessionState(id)
+  if (!session?.idle) return
+  for (const [key, until] of nextProbe) if (until <= now) nextProbe.delete(key)
+  nextProbe.set(id, now + 30_000)
+  const binding = await t3Binding(id)
+  if (!(await idleThread(binding))) return
+
+  // Reserve only after the external lookup. Never hold session locks across T3 I/O.
+  const release = claim('origin:' + id)
   if (!release) return
   try {
-    const session = sessionState(p.session)
-    if (!session?.idle) return
-    const binding = await t3Binding(p.session)
-    if (!(await idleThread(binding))) return
-    const unlock = claim('wait:' + p.session)
+    const unlock = claim('wait:' + id)
     if (!unlock) return
     try {
-      const latest = sessionState(p.session)
-      if (!latest?.idle || latest.time !== session.time || read(state + '/stopped.json')) return
-      // Make the hold visible to show before waking T3. Never retry an uncertain send.
+      const latest = sessionState(id)
+      if (!latest?.idle || latest.time !== session.time || read(state + '/stopped.json') || !pendingLimit(p)) return
       saveNow()
-      if (!takeLimits(p.session, [p]).length) return
-      await run('t3', ['thread', 'send', binding.thread_id, limitPrompt + ' PR ' + p.key], { timeout: 15000 })
+      recordLimit(p, 'uncertain')
+      dispatching.add(id)
     } finally {
       unlock()
     }
   } finally {
     release()
   }
+
+  let outcome = 'sent'
+  try {
+    await run('t3', ['thread', 'send', binding.thread_id, limitPrompt + ' PR ' + p.key], { timeout: 15000 })
+  } catch (error) {
+    // Only a failed spawn proves T3 never received the request.
+    outcome = error.syscall?.startsWith('spawn ') ? 'not-started' : 'uncertain'
+  } finally {
+    dispatching.delete(id)
+  }
+  recordLimit(p, outcome)
 }

@@ -144,7 +144,7 @@ test('after a side conversation, resume one live session wait or prioritize a cl
 test('only the parent hook asks once for a held limit and respects stop and takeover', () => {
   const job = { key: 'demo/app#7', session: 'parent', status: 'needs-attention',
     block: 'private', budgetReached: true, limitNotice: 'window' }
-  const file = state + '/prs/limit.json'
+  const file = state + '/prs/' + hash(job.key) + '.json'
   save(file, { ...job, paused: true })
   assert.equal(hook('parent', 'Stop'), '')
   save(file, job)
@@ -159,4 +159,50 @@ test('only the parent hook asks once for a held limit and respects stop and take
   assert.match(result.reason, /demo\/app#7/)
   assert.doesNotMatch(result.reason, /private/)
   assert.equal(hook('parent', 'UserPromptSubmit'), '')
+})
+
+test('limit notices keep sibling continuation instructions and exclude invalid identifiers', () => {
+  const session = 'siblings'
+  const held = { session, key: 'demo/app#19', status: 'needs-attention', block: 'limit',
+    budgetReached: true, limitNotice: 'first' }
+  const store = (job) => save(state + '/prs/' + hash(job.key) + '.json', job)
+  store({ ...held, key: 'invalid' })
+  assert.equal(hook(session, 'Stop'), '')
+  store(held)
+  store({ session, key: 'demo/app#20', status: 'waiting-for-origin', task: { created: 1 } })
+  const { reason } = JSON.parse(hook(session, 'Stop'))
+  assert.match(reason, /demo\/app#19.*pr-flow next/)
+  assert.doesNotMatch(reason, /invalid/)
+  store({ session, key: 'demo/app#20', status: 'waiting-for-ci' })
+  store({ ...held, limitNotice: 'second' })
+  save(state + '/daemon.json', { pid: process.pid })
+  try {
+    assert.match(JSON.parse(hook(session, 'Stop')).reason, /demo\/app#19.*pr-flow wait/)
+  } finally {
+    fs.unlinkSync(state + '/daemon.json')
+  }
+})
+
+test('old snapshots cannot overwrite newer receipts or bypass control writes', async () => {
+  const { takeLimits } = await import('../progress.js')
+  const { claim, jobFile } = await import('../store.js')
+  const session = 'race'
+  const a = { session, key: 'demo/app#33', status: 'needs-attention', block: 'limit',
+    budgetReached: true, limitNotice: 'a' }
+  const b = { ...a, limitNotice: 'b' }
+  const take = (job) => takeLimits(session, [job]).length
+  for (const change of [{ paused: true }, { session: 'other' }, { block: null }]) {
+    save(jobFile(a.key), { ...a, ...change })
+    assert.equal(take(a), 0)
+  }
+  save(jobFile(b.key), b)
+  const release = claim(b.key)
+  try {
+    assert.equal(take(b), 0)
+  } finally {
+    release()
+  }
+  assert.equal(take(b), 1)
+  assert.equal(take(a), 0)
+  assert.equal(take(b), 0)
 })

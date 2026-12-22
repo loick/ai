@@ -22,6 +22,7 @@ import {
   current,
   alive,
   trackedPRs,
+  jobFile,
 } from './store.js'
 import { capacity, localWork, published } from './work.js'
 import { deltaDecisions, review, reviewInputs, validationJob } from './review.js'
@@ -30,7 +31,7 @@ import { budgetReached, enqueue, ordered, resetBudget } from './origin.js'
 import { stop, finishResponses } from './corrections.js'
 import { archive, remember, recall, flushHistory } from './history.js'
 import { record, initiative } from './publish.js'
-export const jobFile = (key) => state + '/prs/' + hash(key) + '.json'
+export { jobFile }
 const detached = (key) => state + '/detached/' + hash(key) + '.json'
 export function unregister(key) {
   fs.rmSync(state + '/requests/' + hash(key), { recursive: true, force: true })

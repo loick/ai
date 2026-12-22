@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { state, hash, read, save, files, claim } from './store.js'
+import { state, hash, read, save, files, claim, jobFile } from './store.js'
 
 const folder = (id) => state + '/progress/' + hash(id)
 export function originSession() {
@@ -34,22 +34,31 @@ export function progress(p, c, message, { alert = false } = {}) {
 
 // The foreground wait, hook and idle monitor compete for one notice per limit window.
 const noticeFile = (p) => state + '/limit-notices/' + hash(p.session + ':' + p.key) + '.json'
-export function pendingLimit(p) {
-  return p.session && p.limitNotice && p.budgetReached && p.block && !p.paused &&
-    !p.missingSince && p.status === 'needs-attention' &&
-    read(noticeFile(p))?.id !== p.limitNotice
+export function pendingLimit(p, foreground = false) {
+  if (!p?.session || !p.limitNotice || !p.budgetReached || !p.block || p.paused ||
+      p.missingSince || p.status !== 'needs-attention' ||
+      !/^[\w-][\w.-]*\/[\w-][\w.-]*#[1-9]\d*$/.test(p.key)) return false
+  const receipt = read(noticeFile(p))
+  return receipt?.id !== p.limitNotice || (foreground && receipt.outcome === 'not-started')
+}
+
+// Caller holds the PR lock. Reserve before dispatch so a crash cannot cause a second send.
+export function recordLimit(p, outcome) {
+  save(noticeFile(p), { id: p.limitNotice, outcome })
 }
 
 export function takeLimits(session, jobs) {
   const decisions = []
   for (const p of jobs) {
-    if (p.session !== session || !pendingLimit(p)) continue
-    const release = claim(noticeFile(p))
+    if (p.session !== session || !pendingLimit(p, true)) continue
+    const release = claim(p.key)
     if (!release) continue
     try {
-      if (!pendingLimit(p)) continue
-      save(noticeFile(p), { id: p.limitNotice })
-      decisions.push({ key: p.key, reason: p.block })
+      const current = read(jobFile(p.key))
+      if (current?.session !== session || current.key !== p.key ||
+          current.limitNotice !== p.limitNotice || !pendingLimit(current, true)) continue
+      recordLimit(current, 'foreground')
+      decisions.push({ key: current.key, reason: current.block })
     } finally {
       release()
     }

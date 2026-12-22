@@ -376,6 +376,7 @@ test('wait surfaces each limit once ahead of sibling CI without consuming other 
     resetBudget(job)
     job.originRounds = 10
     assert.ok(budgetReached(job, c))
+    save(jobFile(job.key), job)
   }
   assert.deepEqual((await wait('owner')).limitDecisions, [{ key: p.key, reason: p.block }])
   assert.match(p.block, /10 corrections/)
@@ -384,6 +385,7 @@ test('wait surfaces each limit once ahead of sibling CI without consuming other 
   resetBudget(p)
   p.budget.started -= 180 * 60000
   assert.ok(budgetReached(p, c))
+  save(jobFile(p.key), p)
   assert.match((await wait('owner')).limitDecisions[0].reason, /180 minutes/)
   sibling.status = 'waiting-for-origin'
   assert.equal((await wait('owner')).key, sibling.key)
