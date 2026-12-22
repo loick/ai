@@ -19,6 +19,8 @@ export function worktreeLookup(list = listWorktrees, now = Date.now, inspect = s
   const cache = new Map()
   const aliases = new Map()
   let requested = []
+  const inFlight = new Set()
+  let nextRoot
   let busy = 0
   function cached(root, branch) {
     const entry = cache.get(aliases.get(root) || root)
@@ -66,13 +68,22 @@ export function worktreeLookup(list = listWorktrees, now = Date.now, inspect = s
     for (const [path, entry] of cache) if (now() >= entry.expires) cache.delete(path)
     for (const path of aliases.keys()) if (!roots.has(path)) aliases.delete(path)
     if (!roots.size) return false
-    const pending = roots.values()
+    // Resume after the last attempted root when a deadline cuts the queue short.
+    const ordered = [...roots]
+    let cursor = Math.max(0, ordered.indexOf(nextRoot))
+    let remaining = ordered.length
     const covered = new Set()
     const deadline = AbortSignal.timeout(5000)
     const signal = parent ? AbortSignal.any([parent, deadline]) : deadline
     async function worker() {
-      for (const path of pending) {
-        if (signal.aborted) return
+      while (!signal.aborted && remaining > 0) {
+        remaining--
+        const path = ordered[cursor]
+        cursor = (cursor + 1) % ordered.length
+        nextRoot = ordered[cursor]
+        if (inFlight.has(path)) continue
+        inFlight.add(path)
+        let reserved
         try {
           const canonical = await realpath(path).catch(() => null)
           signal.throwIfAborted()
@@ -84,11 +95,16 @@ export function worktreeLookup(list = listWorktrees, now = Date.now, inspect = s
           if (path !== canonical) aliases.set(path, canonical)
           else aliases.delete(path)
           const root = cache.get(canonical)?.paths[0] || canonical
-          if (covered.has(root)) continue
+          if (covered.has(root) || (path !== root && inFlight.has(root))) continue
+          inFlight.add(root)
+          reserved = root
           covered.add(root)
           await load(root, signal, covered)
         } catch {
           // Keep the last successful result until expiry on transient Git failures.
+        } finally {
+          inFlight.delete(path)
+          if (reserved) inFlight.delete(reserved)
         }
       }
     }

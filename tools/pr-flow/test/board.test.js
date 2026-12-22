@@ -457,8 +457,11 @@ test('cancelled directory checks cannot continue or overwrite a later refresh', 
   paths = [main, updated]
   lookup(main, 'b1')
   await lookup.refresh()
+  assert.deepEqual(checks, [main])
   slow.resolve(directory)
   await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(lookup(main, 'b1'), undefined)
+  await lookup.refresh()
   assert.deepEqual(checks, [main, main, updated])
   assert.equal(lookup(main, 'b1'), updated)
 })
@@ -522,7 +525,7 @@ test('live refresh redraws changed frames once and stops on close', async (t) =>
 })
 
 test('expired refreshes keep outstanding directory checks bounded', async (t) => {
-  const paths = checkouts(t, 4)
+  const paths = checkouts(t, 12)
   const slow = Promise.withResolvers()
   let started
   let calls = 0
@@ -544,4 +547,65 @@ test('expired refreshes keep outstanding directory checks bounded', async (t) =>
   }
   slow.resolve({ isDirectory: () => true })
   assert.equal(calls, 8)
+})
+
+test('a stalled checkout and its alias leave healthy siblings free across deadlines', async (t) => {
+  const [stalled, healthy, linked] = checkouts(t, 3)
+  const alias = join(healthy, 'alias')
+  symlinkSync(stalled, alias)
+  const slow = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  let attempts = 0
+  let successes = 0
+  const lookup = worktreeLookup(async (root) => {
+    if (root === stalled) {
+      if (++attempts > 1) return ''
+      started.resolve()
+      return slow.promise
+    }
+    successes++
+    return listing([healthy, linked])
+  })
+  const controller = new AbortController()
+  lookup(stalled, 'b1')
+  const refresh = lookup.refresh(controller.signal)
+  await started.promise
+  controller.abort()
+  await refresh
+  for (let i = 0; i < 10; i++) {
+    lookup(stalled, 'b1')
+    lookup(alias, 'b1')
+    lookup(healthy, 'b1')
+    await lookup.refresh()
+    assert.equal(lookup(healthy, 'b1'), linked)
+  }
+  slow.resolve('')
+  assert.equal(attempts, 1)
+  assert.equal(successes, 10)
+})
+
+test('short deadlines resume at the next unstarted root', async (t) => {
+  const roots = checkouts(t, 12)
+  const visited = new Set()
+  let deadline
+  let batch
+  let calls = 0
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal)
+  const lookup = worktreeLookup(async (root) => {
+    visited.add(root)
+    if (++calls % 4 === 0) {
+      deadline.abort()
+      batch.resolve()
+    }
+    await batch.promise
+    return listing([root])
+  })
+  for (let i = 0; i < 3; i++) {
+    deadline = new AbortController()
+    batch = Promise.withResolvers()
+    for (const root of roots) lookup(root, 'b1')
+    await lookup.refresh()
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  assert.equal(visited.size, roots.length)
 })
