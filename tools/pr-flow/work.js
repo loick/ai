@@ -159,6 +159,7 @@ export async function begin(ctx, opt, id, tracked) {
         'Already tracked by the watcher',
       )
       const active = data.items.find((i) => i.key === key)
+      checkReservation(active, opt)
       const item = id
         ? check(
             data.items.find((i) => i.id === id),

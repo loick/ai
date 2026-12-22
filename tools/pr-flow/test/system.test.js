@@ -312,6 +312,7 @@ test('real local Git with fake GitHub and agents, from review through archival',
   const body = '[Ticket](https://linear.app/acme/issue/DEV-12)'
   const create = ['create', '--title', 'Example', '--body', body, '--worker']
   await assert.rejects(cli(...create, 'bad handle'), /printable worker/)
+  await assert.rejects(foreign('begin', batch[0].id, '--branch', 'topic'), /another session/)
   await assert.rejects(foreign(...create, 'worker-a'), /another session/)
   await assert.rejects(foreign('watch', '42', '--worker', 'worker-a'), /another session/)
   await assert.rejects(foreign(...create.slice(0, -1), '--session', 'other-session'), /another session/)
