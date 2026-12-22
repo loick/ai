@@ -11,7 +11,14 @@ function budget(cache) {
 function git(cache, cwd, ...args) {
   const env = { ...process.env }
   for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
-  return run('git', args, { cwd, env, raw: true, timeout: budget(cache) })
+  const timeout = budget(cache)
+  const operation = args[0] === 'rev-parse' ? 'rev-parse' : 'worktree ' + args[1]
+  return run('git', args, { cwd, env, raw: true, timeout }).catch((error) => {
+    // Git stderr and spawn errors can include the private lock reason or other arguments.
+    const status = error.signal || error.code || 'exit ' + error.exitCode
+    const limit = error.timedOut ? 'timeout after ' + timeout + 'ms, ' : ''
+    throw Error('git failed (' + operation + ', ' + limit + status + ')')
+  })
 }
 
 function stamp(stat) {

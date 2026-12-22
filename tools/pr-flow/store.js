@@ -137,11 +137,14 @@ export function run(
     child.on('close', (code, signal) => {
       if (code === 0) return resolve(raw ? out : out.trim())
       const error = Error(bin + ' failed (' + code + '): ' + (classifyFailure ? 'provider failure' : err.slice(-600)))
+      error.exitCode = code
+      error.signal = signal
+      error.timedOut = signal === 'SIGTERM' && timeout > 0 && performance.now() - started >= timeout - 1
       if (classifyFailure) {
         error.category =
           out.length > 16000000
             ? 'output-limit'
-            : signal === 'SIGTERM' && timeout && performance.now() - started >= timeout - 1
+            : error.timedOut
               ? 'timeout'
               : classifyFailure(err + '\n' + out.slice(-2000))
       }
