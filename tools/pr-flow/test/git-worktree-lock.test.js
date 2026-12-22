@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import fs, { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { protect, release } from '../git-worktree-lock.js'
+import { identify, linkedBranch, protect, release } from '../git-worktree-lock.js'
 
 const reason = 'PR Flow token'
 
@@ -81,4 +81,82 @@ test('rejects missing roots, non-repositories and descendants of a linked checko
     await assert.rejects(release(root, reason))
   }
   assert.deepEqual(locks(), ['locked ' + reason])
+})
+
+test('release uses the saved registration after deletion and tolerates pruning', async (t) => {
+  const { linked, worktree, locks } = fixture(t)
+  const identity = JSON.parse(JSON.stringify(await identify(linked)))
+  await protect(linked, reason, identity)
+  rmSync(linked, { recursive: true })
+  await release(linked, reason, identity)
+  assert.deepEqual(locks(), [])
+  worktree('prune', '--expire=now')
+  assert.equal(fs.existsSync(identity.admin), false)
+  await release(linked, reason, identity)
+})
+
+test('reusing a checkout path and admin name cannot transfer ownership', async (t) => {
+  const { linked, worktree, locks } = fixture(t)
+  const cache = new Map()
+  const original = await identify(linked, cache)
+  worktree('remove', linked)
+  worktree('add', '-q', '-b', 'replacement', linked)
+  const replacement = await identify(linked, cache)
+  assert.equal(original.admin, replacement.admin)
+  assert.notEqual(original.stamp, replacement.stamp)
+  await assert.rejects(protect(linked, reason, original, cache), /identity changed/)
+  await assert.rejects(linkedBranch(linked, 'replacement', cache, original), /identity changed/)
+  assert.deepEqual(locks(), [])
+  worktree('lock', '--reason', reason, linked)
+  await release(linked, reason, original)
+  assert.deepEqual(locks(), ['locked ' + reason])
+})
+
+test('branch inventory is shared per repository while lock checks stay fresh', async (t) => {
+  const { base, main, linked, worktree } = fixture(t)
+  const other = join(base, 'other')
+  worktree('add', '-q', '-b', 'other', other)
+  const cache = new Map()
+  assert.equal(await linkedBranch(main, 'other', cache), fs.realpathSync(other))
+  worktree('remove', other)
+  assert.equal(await linkedBranch(linked, 'other', cache), fs.realpathSync(base) + '/other')
+  assert.equal(await linkedBranch(main, 'other'), undefined)
+  const identity = await identify(linked, cache)
+  assert.equal(await protect(linked, reason, identity, cache), 'owned')
+  worktree('unlock', linked)
+  worktree('lock', linked)
+  assert.equal(await protect(linked, reason, identity, cache), 'manual')
+})
+
+test('release preserves a manual replacement made after reading the owned lock', async (t) => {
+  const { linked, worktree, locks } = fixture(t)
+  const identity = await identify(linked)
+  await protect(linked, reason, identity)
+  const read = fs.readFileSync
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    const result = read(file, ...args)
+    if (typeof file === 'number') {
+      worktree('unlock', linked)
+      worktree('lock', '--reason', 'human', linked)
+    }
+    return result
+  })
+  await release(linked, reason, identity)
+  assert.deepEqual(locks(), ['locked human'])
+})
+
+test('rejects copied checkout pointers and leaves symlink locks untouched', async (t) => {
+  const { base, linked } = fixture(t)
+  const copy = join(base, 'copy')
+  mkdirSync(copy)
+  fs.copyFileSync(join(linked, '.git'), join(copy, '.git'))
+  await assert.rejects(identify(copy))
+  const identity = await identify(linked)
+  const target = join(base, 'target')
+  const lock = join(identity.admin, 'locked')
+  fs.writeFileSync(target, reason)
+  symlinkSync(target, lock)
+  assert.equal(await protect(linked, reason, identity), 'manual')
+  await release(linked, reason, identity)
+  assert.equal(fs.readlinkSync(lock), target)
 })
