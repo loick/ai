@@ -1,4 +1,7 @@
 import { test } from 'node:test'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { renderBoard, worktreeLookup } from '../board.js'
 
@@ -266,9 +269,6 @@ test('one shared GitHub cooldown for multiple waiting PRs', () => {
 })
 
 test('PR and development cards show only the linked worktree holding their branch', async (t) => {
-  const { mkdtempSync, rmSync, realpathSync } = await import('node:fs')
-  const { tmpdir } = await import('node:os')
-  const { join } = await import('node:path')
   const { git } = await import('../store.js')
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'board-')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -336,10 +336,7 @@ test('paused and taken over loops suppress the continue prompt', () => {
 })
 
 test('aliases share a refresh, missing locked paths stay hidden and failures expire', async (t) => {
-  const { mkdtempSync, rmSync, mkdirSync } = await import('node:fs')
-  const { tmpdir } = await import('node:os')
-  const { join } = await import('node:path')
-  const root = mkdtempSync(join(tmpdir(), 'aliases-'))
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aliases-')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const detached = join(root, 'detached')
   const linked = join(root, 'linked')
@@ -371,19 +368,180 @@ test('aliases share a refresh, missing locked paths stay hidden and failures exp
   assert.equal(lookup(linked, 'topic'), undefined)
 })
 
-test('worktree discovery bounds asynchronous Git calls', async () => {
+function checkouts(t, count) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'board-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  return Array.from({ length: count }, (_, index) => {
+    const path = join(root, String(index))
+    mkdirSync(path)
+    return path
+  })
+}
+
+test('worktree discovery bounds asynchronous Git calls', async (t) => {
+  const roots = checkouts(t, 12)
+  const started = Promise.withResolvers()
   let active = 0
   let peak = 0
   let calls = 0
   const lookup = worktreeLookup(async () => {
     calls++
     peak = Math.max(peak, ++active)
-    await new Promise((resolve) => setImmediate(resolve))
+    if (active === 4) started.resolve()
+    if (calls <= 4) await started.promise
     active--
     return ''
   })
-  for (let i = 0; i < 12; i++) lookup('repo-' + i, 'topic')
+  for (const root of roots) lookup(root, 'topic')
   await lookup.refresh()
   assert.equal(calls, 12)
   assert.equal(peak, 4)
+})
+
+function listing(paths) {
+  return paths.map((path, i) => 'worktree ' + path + '\0branch refs/heads/b' + i).join('\0\0')
+}
+
+test('a successful cold load covers queued aliases', async (t) => {
+  const paths = checkouts(t, 12)
+  let calls = 0
+  const lookup = worktreeLookup(async () => {
+    calls++
+    return listing(paths)
+  })
+  for (const path of paths) lookup(path, 'b1')
+  await lookup.refresh()
+  assert.ok(calls <= 4)
+  for (const path of paths) assert.equal(lookup(path, 'b1'), paths[1])
+})
+
+test('symlink roots survive repeated refreshes and reject ancestor discovery', async (t) => {
+  const [main, linked, other] = checkouts(t, 3)
+  const alias = join(other, 'alias')
+  symlinkSync(main, alias)
+  let paths = [main, linked]
+  const lookup = worktreeLookup(async () => listing(paths))
+  lookup(alias, 'b1')
+  for (let i = 0; i < 3; i++) {
+    assert.equal(await lookup.refresh(), i === 0)
+    assert.equal(lookup(alias, 'b1'), linked)
+  }
+  paths = [other, linked]
+  assert.equal(await lookup.refresh(), true)
+  assert.equal(lookup(alias, 'b1'), undefined)
+  assert.equal(lookup(main, 'b1'), undefined)
+  assert.equal(lookup(linked, 'b1'), undefined)
+})
+
+test('cancelled directory checks cannot continue or overwrite a later refresh', async (t) => {
+  const [main, old, updated] = checkouts(t, 3)
+  const started = Promise.withResolvers()
+  const slow = Promise.withResolvers()
+  const directory = { isDirectory: () => true }
+  const checks = []
+  let paths = [main, old]
+  const lookup = worktreeLookup(async () => listing(paths), Date.now, async (path) => {
+    checks.push(path)
+    if (checks.length === 1) {
+      started.resolve()
+      return slow.promise
+    }
+    return directory
+  })
+  lookup(main, 'b1')
+  const controller = new AbortController()
+  const first = lookup.refresh(controller.signal)
+  await started.promise
+  controller.abort()
+  await first
+  paths = [main, updated]
+  lookup(main, 'b1')
+  await lookup.refresh()
+  slow.resolve(directory)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(checks, [main, main, updated])
+  assert.equal(lookup(main, 'b1'), updated)
+})
+
+test('live refresh redraws changed frames once and stops on close', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
+  const input = new PassThrough()
+  input.isTTY = true
+  input.setRawMode = (value) => { input.isRaw = value }
+  const output = new PassThrough()
+  output.columns = 120
+  output.rows = 40
+  const frames = []
+  output.on('data', (chunk) => frames.push(chunk.toString()))
+  let path
+  let pending
+  let refreshes = 0
+  let signal
+  const lookup = () => path
+  lookup.refresh = (cancel) => {
+    refreshes++
+    signal = cancel
+    pending = Promise.withResolvers()
+    return pending.promise
+  }
+  let reads = 0
+  const read = (resolve) => {
+    reads++
+    return { ...data, prs: [{ ...data.prs[0], worktree: resolve() }] }
+  }
+  const running = liveBoard(read, {}, input, output, lookup)
+  try {
+    assert.equal(frames.length, 2)
+    t.mock.timers.tick(3000)
+    assert.equal(refreshes, 1)
+    assert.equal(reads, 2)
+    path = '/new-path'
+    pending.resolve(true)
+    await Promise.resolve()
+    assert.equal(reads, 3)
+    assert.match(frames.at(-1), /new-path/)
+    t.mock.timers.tick(3000)
+    pending.resolve(false)
+    await Promise.resolve()
+    assert.equal(refreshes, 2)
+    assert.equal(reads, 4)
+    t.mock.timers.tick(3000)
+  } finally {
+    input.write('q')
+    await running
+  }
+  assert.equal(signal.aborted, true)
+  const closed = frames.length
+  path = '/late'
+  pending.resolve(true)
+  await Promise.resolve()
+  t.mock.timers.tick(3000)
+  assert.equal(refreshes, 3)
+  assert.equal(frames.length, closed)
+  assert.match(frames.at(-1), /1049l/)
+})
+
+test('expired refreshes keep outstanding directory checks bounded', async (t) => {
+  const paths = checkouts(t, 4)
+  const slow = Promise.withResolvers()
+  let started
+  let calls = 0
+  let deadline
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal)
+  const lookup = worktreeLookup(async (root) => listing([root]), Date.now, async () => {
+    if (++calls % 4 === 0) started.resolve()
+    return slow.promise
+  })
+  for (let i = 0; i < 3; i++) {
+    started = Promise.withResolvers()
+    deadline = new AbortController()
+    for (const root of paths) lookup(root, 'b1')
+    const refresh = lookup.refresh()
+    if (i < 2) await started.promise
+    else await refresh
+    deadline.abort()
+    await refresh
+  }
+  slow.resolve({ isDirectory: () => true })
+  assert.equal(calls, 8)
 })

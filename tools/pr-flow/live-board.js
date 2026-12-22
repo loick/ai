@@ -29,12 +29,18 @@ export function frame(data, view, output) {
   return '\x1b[H' + [...page, footer].map((line) => '\x1b[2K' + line).join('\r\n')
 }
 
-export function liveBoard(read, opt, input = process.stdin, output = process.stdout) {
+export function liveBoard(
+  read,
+  opt,
+  input = process.stdin,
+  output = process.stdout,
+  lookup = worktreeLookup(),
+) {
   const view = { offset: 0, showPlan: !!opt.planned, details: !!opt.details }
   return new Promise((resolve, reject) => {
     const raw = input.isRaw
     const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
-    const lookup = worktreeLookup()
+    let previous
     let refreshing = false
     const controller = new AbortController()
     let timer
@@ -59,13 +65,15 @@ export function liveBoard(read, opt, input = process.stdin, output = process.std
       draw()
       if (controller.signal.aborted || refreshing) return
       refreshing = true
-      await lookup.refresh(controller.signal)
+      const changed = await lookup.refresh(controller.signal)
       refreshing = false
-      if (!controller.signal.aborted) draw()
+      if (changed && !controller.signal.aborted) draw()
     }
     function draw() {
       try {
-        output.write(frame(read(lookup), view, output))
+        const next = frame(read(lookup), view, output)
+        if (next !== previous) output.write(next)
+        previous = next
       } catch (error) {
         close(error)
       }

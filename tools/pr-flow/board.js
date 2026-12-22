@@ -1,4 +1,4 @@
-import { stat } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { sep } from 'node:path'
 import { run } from './store.js'
@@ -15,54 +15,92 @@ async function listWorktrees(root) {
 }
 
 // Drawing only reads the cache. Refresh aliases together, even for detached checkouts.
-export function worktreeLookup(list = listWorktrees, now = Date.now) {
+export function worktreeLookup(list = listWorktrees, now = Date.now, inspect = stat) {
   const cache = new Map()
-  const requested = new Set()
-  function lookup(root, branch) {
-    if (!root || !branch) return
-    requested.add(root)
-    const entry = cache.get(root)
+  const aliases = new Map()
+  let requested = []
+  let busy = 0
+  function cached(root, branch) {
+    const entry = cache.get(aliases.get(root) || root)
     if (entry && now() < entry.expires) return entry.byBranch.get(branch)
   }
-  async function load(root) {
+  function lookup(root, branch) {
+    if (!root || !branch) return
+    const path = cached(root, branch)
+    requested.push([root, branch, path])
+    return path
+  }
+  async function load(root, signal, covered) {
     const output = await list(root)
     const byBranch = new Map()
     const paths = []
     for (const [index, record] of output.split('\0\0').entries()) {
       if (!record || record.includes('\0prunable')) continue
+      signal.throwIfAborted()
       const [location, ...fields] = record.split('\0')
       const path = location.slice('worktree '.length)
-      if (!(await stat(path).catch(() => null))?.isDirectory()) continue
+      if (!(await inspect(path).catch(() => null))?.isDirectory()) continue
       paths.push(path)
       // Git lists the main checkout first. Only display linked branches.
       const ref = fields.find((field) => field.startsWith('branch refs/heads/'))
       if (index && ref) byBranch.set(ref.slice('branch refs/heads/'.length), path)
     }
+    signal.throwIfAborted()
     const previous = cache.get(root)
     for (const path of previous?.paths || []) {
       if (cache.get(path) === previous) cache.delete(path)
     }
-    if (!paths.includes(root)) paths.push(root)
+    // Git can walk up from a former checkout into an unrelated repository.
+    if (!paths.includes(root)) return
     const entry = { paths, byBranch, expires: now() + 15000 }
-    for (const path of paths) cache.set(path, entry)
+    for (const path of paths) {
+      cache.set(path, entry)
+      covered.add(path)
+    }
   }
-  lookup.refresh = async (signal) => {
+  lookup.refresh = async (parent) => {
+    if (parent?.aborted) return false
+    const visible = requested
+    requested = []
+    const roots = new Set(visible.map(([root]) => root))
     for (const [path, entry] of cache) if (now() >= entry.expires) cache.delete(path)
-    const roots = new Set()
-    for (const root of requested) roots.add(cache.get(root)?.paths[0] || root)
-    requested.clear()
+    for (const path of aliases.keys()) if (!roots.has(path)) aliases.delete(path)
+    if (!roots.size) return false
     const pending = roots.values()
+    const covered = new Set()
+    const deadline = AbortSignal.timeout(5000)
+    const signal = parent ? AbortSignal.any([parent, deadline]) : deadline
     async function worker() {
-      for (const root of pending) {
-        if (signal?.aborted) return
+      for (const path of pending) {
+        if (signal.aborted) return
         try {
-          await load(root)
+          const canonical = await realpath(path).catch(() => null)
+          signal.throwIfAborted()
+          if (!canonical) {
+            aliases.delete(path)
+            cache.delete(path)
+            continue
+          }
+          if (path !== canonical) aliases.set(path, canonical)
+          else aliases.delete(path)
+          const root = cache.get(canonical)?.paths[0] || canonical
+          if (covered.has(root)) continue
+          covered.add(root)
+          await load(root, signal, covered)
         } catch {
           // Keep the last successful result until expiry on transient Git failures.
         }
       }
     }
-    await Promise.all(Array.from({ length: Math.min(4, roots.size) }, worker))
+    // Filesystem calls can outlive a deadline. Count their workers until they settle.
+    const count = Math.min(4, roots.size, 8 - busy)
+    busy += count
+    const workers = Array.from({ length: count }, () => worker().finally(() => busy--))
+    await Promise.race([
+      Promise.all(workers),
+      new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true })),
+    ])
+    return visible.some(([root, branch, path]) => cached(root, branch) !== path)
   }
   return lookup
 }
