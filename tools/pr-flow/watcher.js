@@ -82,7 +82,7 @@ export async function register(ctx, number, opt = {}, prior) {
     const existing = read(jobFile(key))
     if (existing) {
       await published(existing)
-      await refreshWorktreeLocks()
+      await refreshWorktreeLocks(existing)
       if (c.watcher.auto_start) start()
       return existing
     }
@@ -163,7 +163,7 @@ export async function register(ctx, number, opt = {}, prior) {
     progress(p, c, 'Tracking started')
     persist(p)
     fs.rmSync(detached(key), { force: true })
-    await refreshWorktreeLocks()
+    await refreshWorktreeLocks(p)
     await published(p)
     if (c.watcher.auto_start) start()
     return p

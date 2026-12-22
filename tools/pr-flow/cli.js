@@ -202,7 +202,7 @@ async function control(key) {
         check(repo === p.repo, 'Use a checkout of the watched repository')
         p.protectedRoots = [...new Set([...(p.protectedRoots || []), root])]
         persist(p)
-        await syncWorktreeLocks()
+        await syncWorktreeLocks({ watch: p, checkout: root })
         return 'Checkout registered for worktree protection'
       }
       if (cmd === 'bind') {
@@ -435,7 +435,7 @@ async function main() {
         'Finish existing origin task with pr-flow next before starting another batch',
       )
       const item = await begin(ctx, opt, arg, list)
-      if (item.session && list().some((p) => p.session === item.session)) await refreshWorktreeLocks()
+      if (list().length) await refreshWorktreeLocks()
       return item
     }
     case 'drop': {

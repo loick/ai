@@ -72,6 +72,7 @@ test('a session keeps parent and sibling checkouts through pause, stop and parti
   assert.equal(before.length, 4)
   await cli(b, 'pause', '2')
   await cli(root, 'stop')
+  assert.deepEqual(await locks(), before)
   await syncWorktreeLocks()
   assert.deepEqual(await locks(), before)
   snapshot('worker-a', 'MERGED')
@@ -122,4 +123,118 @@ test('startup releases orphaned locks and leaves a replacement lock intact', asy
   fs.rmSync(state + '/stopped.json', { force: true })
   await serve()
   assert.deepEqual(await locks(), ['locked human'])
+  await git(b, 'worktree', 'unlock', '.')
+})
+
+test('binding an unbound watch retains a checkout that detached after discovery', async () => {
+  const { register } = await import('../watcher.js')
+  const { config } = await import('../store.js')
+  snapshot('worker-a')
+  await register({ repo: 'acme/demo', root, c: config() }, 7, { discovered: true })
+  const before = await locks()
+  assert.equal(before.length, 1)
+  await git(a, 'switch', '--detach')
+  try {
+    await cli(root, 'bind', '7')
+    assert.deepEqual(await locks(), before)
+    await cli(root, 'unwatch', '7')
+    assert.deepEqual(await locks(), [])
+  } finally {
+    await git(a, 'switch', 'worker-a')
+  }
+})
+
+test('discover an unpublished worker after begin and retain it across the last merge', async () => {
+  snapshot('worker-a')
+  await cli(a, 'watch', '8')
+  const item = JSON.parse(
+    await cli(parent, 'begin', '--title', 'In progress', '--branch', 'new-worker'),
+  )
+  await git(root, 'worktree', 'add', '-b', 'new-worker', home + '/new-worker')
+  await syncWorktreeLocks()
+  assert.equal((await locks()).length, 3)
+  snapshot('worker-a', 'MERGED')
+  const { tickOne } = await import('../watcher.js')
+  await tickOne('acme/demo#8', true)
+  assert.equal((await locks()).length, 3)
+  await cli(parent, 'drop', item.id)
+  assert.deepEqual(await locks(), [])
+})
+
+test('an active item in another session retains a shared checkout', async () => {
+  snapshot('worker-a')
+  await cli(a, 'watch', '9')
+  const item = JSON.parse(
+    await cli(a, 'begin', '--title', 'Independent', '--session', 'other', '--branch', 'other'),
+  )
+  await cli(a, 'unwatch', '9')
+  assert.equal((await locks()).length, 1)
+  await cli(a, 'drop', item.id)
+  assert.deepEqual(await locks(), [])
+})
+
+test('registration warns on protection failure, other roots still work and the watcher repairs it', async () => {
+  const { register } = await import('../watcher.js')
+  const { config } = await import('../store.js')
+  snapshot('worker-a')
+  const warnings = []
+  const original = console.error
+  const wrapper = home + '/git'
+  const gitBin = await run('which', ['git'])
+  fs.writeFileSync(
+    wrapper,
+    `#!/bin/sh
+if [ "$1 $2" = "worktree lock" ]; then exit 1; fi
+exec "${gitBin}" "$@"
+`,
+    { mode: 0o755 },
+  )
+  try {
+    console.error = (message) => warnings.push(message)
+    await register({ repo: 'acme/demo', root: a, c: config() }, 10)
+  } finally {
+    console.error = original
+    fs.unlinkSync(wrapper)
+  }
+  assert.ok(fs.existsSync(jobFile('acme/demo#10')))
+  assert.match(warnings.join(' '), /worktree protection incomplete/)
+  assert.deepEqual(await locks(), [])
+  const bad = 'acme/demo#11'
+  save(jobFile(bad), { key: bad, root: home + '/gone' })
+  await cli(b, 'protect', '10')
+  assert.equal((await locks()).length, 1)
+  fs.unlinkSync(jobFile(bad))
+  await syncWorktreeLocks()
+  assert.equal((await locks()).length, 2)
+  await cli(a, 'unwatch', '10')
+  assert.deepEqual(await locks(), [])
+})
+
+test('a running daemon preserves locks through shutdown and repairs them on restart', async () => {
+  const { serve, halt } = await import('../watcher.js')
+  const key = 'acme/demo#12'
+  const stopped = state + '/stopped.json'
+  save(jobFile(key), {
+    key,
+    repo: 'acme/demo',
+    root: a,
+    paused: true,
+    status: 'pause',
+    last: Date.now(),
+  })
+  const cycle = async () => {
+    fs.rmSync(stopped, { force: true })
+    const running = serve()
+    assert.ok(fs.existsSync(state + '/daemon.json'))
+    halt()
+    await running
+  }
+  await syncWorktreeLocks()
+  const before = await locks()
+  await cycle()
+  assert.deepEqual(await locks(), before)
+  await git(a, 'worktree', 'unlock', '.')
+  await cycle()
+  assert.deepEqual(await locks(), before)
+  await cli(a, 'unwatch', '12')
 })
