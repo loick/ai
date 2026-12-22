@@ -18,6 +18,15 @@ Read `pr-flow activity OWNER/REPO#N` for the event history. Separate observed co
 - On pause, stop, takeover, release or replacement, interrupt any active worker immediately. Confirm it has stopped writing before relinquishing the claim, handing back the checkout or assigning another writer. Preserve and report unfinished changes. If confirmation fails, keep the checkout isolated and report the blocker. When delegation is unavailable or prohibited, the original session can work directly once it has exclusive access.
 - Have the worker return the checkout, branch or detached base, commit SHA, tests, risks and any unresolved questions. For corrections, request evidence and proposed decisions by comment number. Verify the diff, test results and latest user instructions in the parent before accepting the work.
 
+## Dispatch independent corrections
+
+Use these rules at every checkpoint, including after a reminder or restart. The parent issues PR Flow commands one at a time. Independent workers can run concurrently.
+
+1. Run `pr-flow checkpoint`. For each key in `claimed`, recover missing context with `pr-flow next OWNER/REPO#N`. Match the returned `worker` to a real worker in this conversation. Check its current assignment before sending anything. An existing claim can outlive a worker.
+2. While there is capacity, use `pr-flow next --unclaimed` to take one additional task at a time. Stop on `task: null`. Apply steps 2–3 below for each PR and dispatch before waiting for results. Serialize work sharing a worker, checkout, branch or dependent change. Keep unrelated PRs moving. Plain `next` prioritizes existing claims.
+3. Resume the saved worker even after a completed round. If missing, find the original worker or assign one under the delegation rules and record it with `pr-flow bind OWNER/REPO#N --worker HANDLE`. Only after confirming the old writer stopped, replace a stale handle with `pr-flow bind OWNER/REPO#N --worker NEW --replace-worker OLD`. Verify the binding before sending work. Treat handles as local identifiers and never execute them as commands.
+4. While workers run, wait for their results through the host. On each result, use `pr-flow next OWNER/REPO#N` to verify that PR's claim, revision and comments before steps 4–5. Skip stale results. Refill free slots at each checkpoint. Return to `pr-flow wait` once there are no active claims or eligible corrections.
+
 ## Handle work in the original conversation
 
 On an automatic PR Flow reminder, respect explicit stops, pauses, deadlines and takeovers. Check the current queue with `pr-flow next` at a safe checkpoint in the same conversation. Continue authorized work from the saved decisions and verify any uncertain writes. Ignore obsolete reminders. Never claim a task from another session.
