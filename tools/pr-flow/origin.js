@@ -234,7 +234,7 @@ export function nextTask(list, jobFile, persist, session, { key, unclaimed, veri
             if (key && !eligible) return null
             check(eligible, 'Task changed. Run pr-flow next again')
             if (unclaimed && p.task.claimed) return null
-            if (budgetReached(p, config(p.repo))) {
+            if (verify === undefined && budgetReached(p, config(p.repo))) {
               persist(p)
               Object.assign(first, p)
               return null
@@ -262,10 +262,13 @@ export function nextTask(list, jobFile, persist, session, { key, unclaimed, veri
               p.status = 'with-origin'
               progress(p, config(p.repo), 'Original agent claimed correction')
             }
-            task.claimId ??= randomUUID()
-            task.lastActivity = Date.now()
-            delete task.monitor
-            persist(p)
+            // Recovering an assignment is not evidence that the worker is active.
+            if (!p.worker || !task.claimId) {
+              task.claimId ??= randomUUID()
+              task.lastActivity = Date.now()
+              delete task.monitor
+              persist(p)
+            }
             return {
               key: p.key,
               root: p.root,

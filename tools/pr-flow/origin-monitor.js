@@ -136,7 +136,7 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
       since: Math.max(since, workerEdit || 0),
       reason: workerEdit === undefined ? 'Worktree branch changed' : 'Worker activity unconfirmed',
     }
-    if (workerEdit === undefined) return
+    if (workerEdit === undefined || now - task.monitor.since < 15 * minute) return
   }
   const release = claim('origin:' + p.session)
   if (!release) return

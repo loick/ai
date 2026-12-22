@@ -55,7 +55,11 @@ mock(
 fs.appendFileSync(dir+'/calls',args.slice(0,2).join(' ')+'\\n')
 if(args[0]==='api'){
  if(args[3].startsWith('query=mutation')){log({data:{}})}
- else log({data:{viewer:{login:'me'},repository:{mergeQueue:null,pullRequest:read('pr')}}})
+ else {
+   const number=args.find(arg=>arg.startsWith('number='))?.slice(7)
+   const pr=fs.existsSync(dir+'/pr-'+number+'.json')?read('pr-'+number):read('pr')
+   log({data:{viewer:{login:'me'},repository:{mergeQueue:null,pullRequest:pr}}})
+ }
 }else if(args[0]==='run'&&args[1]==='list')log(read('pr').greenBase===args[3]?[]:[{databaseId:42,workflowName:'CI',conclusion:'failure'}])
 else if(args[0]==='run'&&args[1]==='view')console.log('unrelated')
 else if(args[1]==='view')log(read('pr'))
@@ -167,38 +171,57 @@ function queueCorrection(job, created) {
 async function parallelCorrections() {
   const keys = [91, 92, 93].map((n) => 'acme/demo#' + n)
   const workers = ['child/a', 'child/b', 'child/c']
+  const assignments = []
   for (const [i, id] of keys.entries()) {
-    await cli('watch', String(91 + i), '--worker', workers[i])
+    const number = 91 + i
+    const branch = 'topic-' + number
+    const cwd = temp + '/' + branch
+    await git(root, 'worktree', 'add', '-b', branch, cwd)
+    save(temp + '/pr-' + number + '.json', { ...read(temp + '/pr.json'), headRefName: branch })
+    await run(process.execPath, [bin, 'watch', String(number), '--worker', workers[i]], { cwd })
+    assignments.push({ key: id, worker: workers[i], root: fs.realpathSync(cwd), branch })
     queueCorrection(read(jobFile(id)), i)
   }
   const tasks = await Promise.all(keys.map(() => json('next', '--unclaimed')))
   assert.deepEqual(tasks.map((t) => t.key).sort(), keys)
-  for (const task of tasks) assert.equal(task.worker, workers[keys.indexOf(task.key)])
+  for (const { key, worker, root, branch } of tasks)
+    assert.deepEqual({ key, worker, root, branch }, assignments[keys.indexOf(key)])
   assert.equal((await json('next', '--unclaimed')).task, null)
   assert.deepEqual((await json('checkpoint')).claimed, keys)
-  assert.equal((await json('next')).key, keys[0])
+  const stalled = read(jobFile(keys[0]))
+  stalled.task.lastActivity = Date.now() - 3600000
+  stalled.task.monitor = { since: stalled.task.lastActivity, reason: 'Worker activity unconfirmed' }
+  save(jobFile(stalled.key), stalled)
+  assert.equal((await json('next')).key, stalled.key)
+  assert.equal((await json('next', stalled.key)).key, stalled.key)
+  assert.deepEqual(read(jobFile(stalled.key)), stalled)
   for (const k of keys) await cli('decide', k, '1', 'answer', 'Handled ' + k)
   const siblings = keys.slice(1).map((k) => read(jobFile(k)))
+  for (const sibling of siblings)
+    assert.deepEqual(sibling.task.answers, [{ decision: 'answer', body: 'Handled ' + sibling.key }])
   await cli('done', keys[0], 'answer', 'No changes needed')
   assert.deepEqual(keys.slice(1).map((k) => read(jobFile(k))), siblings)
   assert.deepEqual((await json('checkpoint')).claimed, keys.slice(1))
-  const pr = read(temp + '/pr.json')
+  const pr = read(temp + '/pr-91.json')
   const later = read(jobFile(keys[0]))
-  save(temp + '/pr.json', { ...pr, headRefOid: 'a'.repeat(40) })
+  save(temp + '/pr-91.json', { ...pr, headRefOid: 'a'.repeat(40) })
   later.snapshot = await readSnapshot(later)
   queueCorrection(later, 4)
   const next = await json('next', '--unclaimed')
   assert.equal(next.worker, workers[0])
   assert.notEqual(next.head, pr.headRefOid)
-  save(temp + '/pr.json', pr)
+  save(temp + '/pr-91.json', pr)
 
   const id = keys[2]
+  assert.ok(read(jobFile(id)).task.claimId)
   const hidden = JSON.parse(await foreign('show', id))
+  assert.equal(hidden.task.claimId, undefined)
   assert.equal(hidden.worker, undefined)
   assert.equal(hidden.session, undefined)
   const explicit = JSON.parse(await run(process.execPath, [bin, 'show', id, '--session', 'origin-session'], {
     cwd: root, env: { ...process.env, CODEX_THREAD_ID: '' },
   }))
+  assert.equal(explicit.task.claimId, undefined)
   assert.equal(explicit.worker, undefined)
   assert.equal(explicit.session, undefined)
   assert.equal(JSON.parse(await foreign('next', id)).task, null)
@@ -208,9 +231,23 @@ async function parallelCorrections() {
   await assert.rejects(cli(...replace, workers[0]), /Worker changed/)
   const verify = ['next', id, '--verify', tasks.find((t) => t.key === id).claimToken]
   const before = read(jobFile(id))
+  before.budget.started = Date.now() - (config().review.max_minutes + 1) * 60000
+  save(jobFile(id), before)
   assert.deepEqual(await json(...verify), { verified: true, key: id })
   await assert.rejects(foreign(...verify), /Claim changed/)
   assert.deepEqual(read(jobFile(id)), before)
+  for (const [delta, error] of [
+    [{ requests: ['new instruction'] }, /New owner request/],
+    [{ pendingPush: 'a'.repeat(40) }, /uncertain remote write/],
+    [{ replyInProgress: 'report' }, /uncertain remote write/],
+  ]) {
+    const updated = { ...before, ...delta }
+    save(jobFile(id), updated)
+    await assert.rejects(cli(...verify), error)
+    assert.deepEqual(read(jobFile(id)), updated)
+  }
+  before.budget.started = Date.now()
+  save(jobFile(id), before)
   await cli(...replace, workers[2])
   await assert.rejects(cli(...verify), /Claim changed/)
   const replacement = await json('next', id)
@@ -239,7 +276,10 @@ async function parallelCorrections() {
   save(jobFile(id), changed)
   await assert.rejects(cli('next', id, '--verify', reclaimed.claimToken), /Revision changed/)
   assert.deepEqual(read(jobFile(id)), changed)
-  for (const k of keys) await cli('unwatch', k)
+  for (const assignment of assignments) {
+    await cli('unwatch', assignment.key)
+    await git(root, 'worktree', 'remove', assignment.root)
+  }
 }
 
 test('real local Git with fake GitHub and agents, from review through archival', async () => {

@@ -141,6 +141,19 @@ test('only the highest priority job can wake a session, and failure never loops'
   assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 1)
 })
 
+test('a recent worker edit skips the session queue scan', async () => {
+  const p = { ...job(), worker: 'one' }
+  const edit = root + '/in-progress'
+  fs.writeFileSync(edit, 'editing')
+  try {
+    fs.utimesSync(edit, at(55) / 1000, at(55) / 1000)
+    await monitorOrigin(p, config(), () => assert.fail('scanned queue'), () => {}, at(61))
+    assert.equal(originDelay(p, at(61)), undefined)
+  } finally {
+    fs.unlinkSync(edit)
+  }
+})
+
 test('a stalled second worker stays visible while the parent and first worker are busy', async () => {
   const first = { ...job(), worker: 'one' }
   const second = { ...job(), key: 'owner/repo#2', worker: 'two' }
