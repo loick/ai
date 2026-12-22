@@ -3,10 +3,15 @@ import { realpath } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { check, run } from './store.js'
 
-function git(cwd, ...args) {
+function budget(cache) {
+  const timeout = Math.min(5000, (cache?.deadline ?? Infinity) - Date.now())
+  return check(timeout > 0 && timeout, 'Protection deferred to watcher')
+}
+
+function git(cache, cwd, ...args) {
   const env = { ...process.env }
   for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
-  return run('git', args, { cwd, env, raw: true, timeout: 5000 })
+  return run('git', args, { cwd, env, raw: true, timeout: budget(cache) })
 }
 
 function stamp(stat) {
@@ -17,10 +22,31 @@ function adminStamp(admin) {
   const stat = fs.lstatSync(admin, { bigint: true, throwIfNoEntry: false })
   if (!stat) return
   check(stat.isDirectory(), 'Invalid worktree administration directory')
-  return stamp(stat)
+  // Device numbers can change across remounts. Keep them only for live file comparisons.
+  return [stat.ino, stat.birthtimeNs].join(':')
+}
+
+// Journals written before remount support also include the device number.
+const registration = (identity) => identity.stamp.split(':').slice(-2).join(':')
+
+function backlink(admin) {
+  const fd = fs.openSync(
+    join(admin, 'gitdir'),
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+  )
+  try {
+    const stat = fs.fstatSync(fd)
+    check(stat.isFile() && stat.size > 0 && stat.size <= 16384, 'Invalid Git backlink')
+    const data = Buffer.alloc(stat.size + 1)
+    check(fs.readSync(fd, data) === stat.size, 'Git backlink changed')
+    return resolve(admin, data.toString('utf8', 0, stat.size).replace(/\r?\n$/, ''))
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 
 export async function identify(root, cache = new Map()) {
+  budget(cache)
   check(typeof root === 'string' && root, 'Missing checkout root')
   const cwd = await realpath(root)
   const key = 'checkout:' + cwd
@@ -29,6 +55,7 @@ export async function identify(root, cache = new Map()) {
   const marker = stamp(stat) + ':' + stat.ctimeNs
   if (cache.get(key)?.marker !== marker) {
     const paths = await git(
+      cache,
       cwd,
       'rev-parse',
       '--path-format=absolute',
@@ -45,11 +72,10 @@ export async function identify(root, cache = new Map()) {
       'Unexpected Git directory',
     )
     if (admin !== common) {
-      const backlink = fs.readFileSync(join(admin, 'gitdir'), 'utf8').replace(/\r?\n$/, '')
-      check((await realpath(resolve(admin, backlink))) === dotgit, 'Unregistered checkout: ' + cwd)
+      check((await realpath(backlink(admin))) === dotgit, 'Unregistered checkout: ' + cwd)
     }
-    const registration = check(adminStamp(admin), 'Missing Git directory')
-    cache.set(key, { marker, identity: { root: cwd, common, admin, stamp: registration } })
+    const id = check(adminStamp(admin), 'Missing Git directory')
+    cache.set(key, { marker, identity: { root: cwd, common, admin, stamp: id } })
   }
   return cache.get(key).identity
 }
@@ -57,7 +83,11 @@ export async function identify(root, cache = new Map()) {
 async function verified(root, cache, expected) {
   const current = await identify(root, cache)
   check(
-    (!expected || Object.keys(current).every((key) => expected[key] === current[key])) &&
+    (!expected ||
+      (expected.root === current.root &&
+        expected.common === current.common &&
+        expected.admin === current.admin &&
+        registration(expected) === current.stamp)) &&
       adminStamp(current.admin) === current.stamp,
     'Checkout identity changed: ' + root,
   )
@@ -67,19 +97,21 @@ async function verified(root, cache, expected) {
 export async function linkedBranch(root, branch, cache = new Map(), identity) {
   const { common, root: cwd } = await verified(root, cache, identity)
   const key = 'branches:' + common
-  if (!cache.has(key)) {
-    const branches = new Map()
-    const list = await git(cwd, 'worktree', 'list', '--porcelain', '-z')
-    // Git lists the primary checkout first.
-    for (const record of list.split('\0\0').slice(1)) {
-      const [location, ...fields] = record.split('\0')
-      const ref = fields.find((field) => field.startsWith('branch refs/heads/'))
-      if (ref && !fields.some((field) => field.startsWith('prunable')))
-        branches.set(ref.slice('branch refs/heads/'.length), location.slice('worktree '.length))
-    }
-    cache.set(key, branches)
+  if (!cache.has(key)) cache.set(key, inventory(cache, cwd))
+  return (await cache.get(key)).get(branch)
+}
+
+async function inventory(cache, cwd) {
+  const branches = new Map()
+  const list = await git(cache, cwd, 'worktree', 'list', '--porcelain', '-z')
+  // Git lists the primary checkout first.
+  for (const record of list.split('\0\0').slice(1)) {
+    const [location, ...fields] = record.split('\0')
+    const ref = fields.find((field) => field.startsWith('branch refs/heads/'))
+    if (ref && !fields.some((field) => field.startsWith('prunable')))
+      branches.set(ref.slice('branch refs/heads/'.length), location.slice('worktree '.length))
   }
-  return cache.get(key).get(branch)
+  return branches
 }
 
 function validate(reason) {
@@ -91,7 +123,8 @@ function validate(reason) {
 
 // Git has no conditional unlock. Keep the final comparison and unlink synchronous.
 // A separate process could still replace the file between the last two syscalls.
-function inspect({ admin, common, stamp: expected }, reason, remove = false) {
+function inspect(identity, reason, remove = false) {
+  const { admin, common } = identity
   if (admin === common) return 'main'
   const file = join(admin, 'locked')
   const initial = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
@@ -106,7 +139,7 @@ function inspect({ admin, common, stamp: expected }, reason, remove = false) {
     if (!opened.isFile() || opened.size > Buffer.byteLength(reason) + 1) return 'manual'
     const value = fs.readFileSync(fd, 'utf8')
     if (value !== reason && value !== reason + '\n') return 'manual'
-    check(adminStamp(admin) === expected, 'Worktree registration changed')
+    check(adminStamp(admin) === registration(identity), 'Worktree registration changed')
     const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
     if (!current || stamp(current) !== stamp(opened) || current.ctimeNs !== opened.ctimeNs)
       return 'manual'
@@ -122,19 +155,42 @@ export async function protect(root, reason, identity, cache) {
   const current = await verified(root, cache, identity)
   const status = inspect(current, reason)
   if (status) return status
-  await git(current.common, 'worktree', 'lock', '--reason', reason, current.root)
+  await git(cache, current.common, 'worktree', 'lock', '--reason', reason, current.root)
+  // Git selects a registration by path. A replacement can win the race with lock.
+  const fresh = new Map()
+  fresh.deadline = cache?.deadline
+  const actual = await identify(current.root, fresh)
+  if (
+    actual.admin !== current.admin ||
+    actual.stamp !== current.stamp ||
+    actual.common !== current.common
+  ) {
+    if (actual.common === current.common) await release(actual.root, reason, actual)
+    throw Error('Checkout identity changed: ' + root)
+  }
+  check(inspect(actual, reason) === 'owned', 'Worktree lock changed during acquisition')
   return 'owned'
+}
+
+export async function retired(identity) {
+  const { common, admin } = identity
+  // A missing mount must not cause us to forget the token.
+  check(
+    (await realpath(common)) === common && fs.statSync(join(common, 'objects')).isDirectory(),
+    'Unavailable Git directory',
+  )
+  if (admin !== common)
+    check(dirname(admin) === join(common, 'worktrees'), 'Invalid worktree registration')
+  const current = adminStamp(admin)
+  if (!current) return true
+  check((await realpath(admin)) === admin, 'Invalid worktree registration')
+  return current !== registration(identity)
 }
 
 export async function release(root, reason, identity) {
   validate(reason)
   // The checkout may be gone. Only its original registration can own this lock.
   const current = identity ?? (await identify(root))
-  if (current.admin === current.common || adminStamp(current.admin) !== current.stamp) return
-  check(
-    dirname(current.admin) === join(current.common, 'worktrees') &&
-      (await realpath(current.admin)) === current.admin,
-    'Invalid worktree registration',
-  )
+  if (current.admin === current.common || (await retired(current))) return
   inspect(current, reason, true)
 }

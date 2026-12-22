@@ -4,7 +4,7 @@ import fs, { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { identify, linkedBranch, protect, release } from '../git-worktree-lock.js'
+import { identify, linkedBranch, protect, release, retired } from '../git-worktree-lock.js'
 
 const reason = 'PR Flow token'
 
@@ -159,4 +159,85 @@ test('rejects copied checkout pointers and leaves symlink locks untouched', asyn
   assert.equal(await protect(linked, reason, identity), 'manual')
   await release(linked, reason, identity)
   assert.equal(fs.readlinkSync(lock), target)
+})
+
+function wrapGit(t, base, script) {
+  const previous = process.env
+  process.env = { ...previous, PATH: base + ':' + previous.PATH }
+  t.after(() => {
+    process.env = previous
+  })
+  const executable = join(base, 'git')
+  fs.writeFileSync(
+    executable,
+    '#!/bin/sh\nset -e\nexport PATH="${PATH#*:}"\n' + script + '\nexec git "$@"\n',
+    { mode: 0o755 },
+  )
+  return executable
+}
+
+test('remounts retain ownership and inaccessible common directories defer release', async (t) => {
+  const { main, linked, locks } = fixture(t)
+  const identity = await identify(linked)
+  assert.equal(identity.stamp.split(':').length, 2)
+  const legacy = { ...identity, stamp: '98765:' + identity.stamp }
+  await protect(linked, reason, legacy)
+  fs.renameSync(main, main + '.offline')
+  await assert.rejects(retired(legacy))
+  await assert.rejects(release(linked, reason, legacy))
+  fs.renameSync(main + '.offline', main)
+  assert.equal(await retired(legacy), false)
+  assert.deepEqual(locks(), ['locked ' + reason])
+  await release(linked, reason, legacy)
+  assert.deepEqual(locks(), [])
+})
+
+test('inventory failures are shared until the next pass', async (t) => {
+  const { base, main, linked } = fixture(t)
+  const cache = new Map()
+  const wrapper = wrapGit(t, base, 'if [ "$2" = list ]; then echo offline >&2; exit 1; fi')
+  await assert.rejects(linkedBranch(main, 'other', cache), /offline/)
+  fs.unlinkSync(wrapper)
+  await assert.rejects(linkedBranch(linked, 'another', cache), /offline/)
+  assert.equal(await linkedBranch(linked, 'other'), undefined)
+})
+
+test('an expired deadline blocks cached operations and limits slow Git calls', async (t) => {
+  const { base, main } = fixture(t)
+  const cache = new Map()
+  await identify(main, cache)
+  cache.deadline = Date.now()
+  await assert.rejects(identify(main, cache), /deferred/)
+  wrapGit(t, base, 'exec sleep 3')
+  cache.deadline = Date.now() + 120
+  await assert.rejects(linkedBranch(main, 'other', cache))
+  assert.ok(Date.now() < cache.deadline + 1500)
+})
+
+test('refuses oversized, symbolic and FIFO administration backlinks', async (t) => {
+  const { base, linked } = fixture(t)
+  const path = join((await identify(linked)).admin, 'gitdir')
+  const target = join(base, 'backlink')
+  fs.renameSync(path, target)
+  symlinkSync(target, path)
+  await assert.rejects(identify(linked))
+  fs.unlinkSync(path)
+  fs.writeFileSync(path, 'x'.repeat(65536))
+  await assert.rejects(identify(linked), /backlink/)
+  fs.unlinkSync(path)
+  execFileSync('mkfifo', [path])
+  await assert.rejects(identify(linked), /backlink/)
+})
+
+test('a checkout replaced during git lock loses only the misplaced token', async (t) => {
+  const { base, linked, locks } = fixture(t)
+  const original = await identify(linked)
+  wrapGit(
+    t,
+    base,
+    'if [ "$2" = lock ]; then git worktree remove "$5"; git worktree add -q --detach "$5"; fi',
+  )
+  await assert.rejects(protect(linked, reason, original), /identity changed/)
+  assert.equal(await retired(original), true)
+  assert.deepEqual(locks(), [])
 })
