@@ -5,6 +5,7 @@ import { recovering, withRecovery } from './recovery.js'
 import { originSession } from './progress.js'
 import { bindOrigin, handleTask, nextTask, resetBudget, sessionFor, waitForWork } from './origin.js'
 import { githubWriteStatus, resetBackoff } from './github-writes.js'
+import { refreshWorktreeLocks, syncWorktreeLocks } from './worktree-locks.js'
 import { originDelay } from './origin-monitor.js'
 import { renderBoard, worktreeLookup } from './board.js'
 import { setLimit, planWork, begin, dropWork, workRows, stage } from './work.js'
@@ -63,7 +64,7 @@ const help = `pr-flow
   next [OWNER/REPO#N] [--unclaimed] | next OWNER/REPO#N --verify TOKEN
   wait [--initiative NAME] [--timeout SECONDS]    One queue per original session
   bind OWNER/REPO#N [--worker HANDLE [--replace-worker OLD] | --remove-worker OLD]
-  release OWNER/REPO#N
+  release OWNER/REPO#N | protect OWNER/REPO#N
   decide OWNER/REPO#N NUMBER apply|answer|reject "Reply or internal note" [--reproduced "Test or trace"]
     [--rejection false-positive|duplicate|out-of-scope|preference|other] [--miss TOPIC]
   done OWNER/REPO#N SHA|answer|retry "Reason" [--lesson TEXT]
@@ -198,14 +199,25 @@ async function control(key) {
       const p = check(read(jobFile(key)), 'Unknown PR ' + key)
       if (['decide', 'done', 'release'].includes(cmd))
         return handleTask(p, sessionFor(opt.session), cmd, args, persist, opt)
+      if (cmd === 'protect') {
+        check(p.session && p.session === sessionFor(opt.session), 'Use the original session')
+        const { root, repo } = await current()
+        check(repo === p.repo, 'Use a checkout of the watched repository')
+        p.protectedRoots = [...new Set([...(p.protectedRoots || []), root])]
+        persist(p)
+        await syncWorktreeLocks({ watch: p, checkout: root })
+        return 'Checkout registered for worktree protection'
+      }
       if (cmd === 'bind') {
         bindOrigin(p, opt)
         persist(p)
+        await refreshWorktreeLocks()
         return 'Linked to current session'
       }
       switch (cmd) {
         case 'unwatch':
           unregister(key)
+          await refreshWorktreeLocks()
           return 'unregistered'
 
         case 'pause':
@@ -388,6 +400,7 @@ async function main() {
       'done',
       'release',
       'bind',
+      'protect',
       'pause',
       'takeover',
       'resume',
@@ -444,14 +457,20 @@ async function main() {
       return setLimit(ctx.repo, opt.initiative, arg)
     case 'plan':
       return planWork(ctx, opt, arg ? [arg, ...args] : [])
-    case 'begin':
+    case 'begin': {
       check(
         !checkpoint([], { session: opt.session }).origin.length,
         'Finish existing origin task with pr-flow next before starting another batch',
       )
-      return begin(ctx, opt, arg, list)
-    case 'drop':
-      return dropWork(ctx.repo, arg)
+      const item = await begin(ctx, opt, arg, list)
+      if (list().length) await refreshWorktreeLocks(undefined, item)
+      return item
+    }
+    case 'drop': {
+      const id = await dropWork(ctx.repo, arg)
+      await refreshWorktreeLocks()
+      return id
+    }
     case 'review':
       if (opt.pr !== undefined) return publishedReview(ctx, opt, jobFile)
       return localReview(ctx, opt)

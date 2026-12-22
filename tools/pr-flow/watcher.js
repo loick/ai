@@ -1,3 +1,4 @@
+import { refreshWorktreeLocks, syncWorktreeLocks } from './worktree-locks.js'
 import { alignMergedBranch } from './align.js'
 import { githubWriteStatus, rateRejected, WriteDeferred } from './github-writes.js'
 import { monitorOrigin } from './origin-monitor.js'
@@ -85,6 +86,7 @@ export async function register(ctx, number, opt = {}, prior) {
         persist(existing)
       }
       await published(existing)
+      await refreshWorktreeLocks(existing)
       if (c.watcher.auto_start) start()
       return existing
     }
@@ -156,6 +158,7 @@ export async function register(ctx, number, opt = {}, prior) {
       checkReservation(work, opt)
       p.session = opt.session || work.session || p.session
       p.position = work.position
+      if (work.root && work.root !== root) p.protectedRoots = [work.root]
     }
     if (opt.worker !== undefined) bindOrigin(p, opt)
     p.branch = s.branch
@@ -166,6 +169,7 @@ export async function register(ctx, number, opt = {}, prior) {
     progress(p, c, 'Tracking started')
     persist(p)
     fs.rmSync(detached(key), { force: true })
+    await refreshWorktreeLocks(p)
     await published(p)
     if (c.watcher.auto_start) start()
     return p
@@ -769,6 +773,8 @@ async function pollPR(key, manual) {
     saveNow()
   } finally {
     release()
+    // Archival and missing-checkout cleanup both remove the local watch.
+    if (!fs.existsSync(jobFile(key))) await refreshWorktreeLocks()
   }
 }
 export async function tick(manual = false) {
@@ -846,6 +852,8 @@ export async function serve() {
   const release = claim('daemon')
   if (!release) return
   save(daemon, { pid: process.pid })
+  let protection
+  let lastProtection = 0
   let lastDiscovery = 0
   let lastSync = 0
   let flushing
@@ -864,6 +872,10 @@ export async function serve() {
         ) {
           lastDiscovery = Date.now()
           await discover(c)
+        }
+        if (!protection && Date.now() - lastProtection >= 60000) {
+          lastProtection = Date.now()
+          protection = syncWorktreeLocks().catch(report).finally(() => { protection = null })
         }
         const idle = !list().length && !pending.size
         if (!flushing && Date.now() - lastSync >= 15000) {
@@ -892,6 +904,7 @@ export async function serve() {
     }
   } finally {
     await Promise.allSettled(pending.values())
+    await protection
     await flushing
     await flushHistory().catch(report)
     fs.rmSync(daemon, { force: true })

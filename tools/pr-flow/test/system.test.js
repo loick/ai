@@ -276,10 +276,11 @@ async function parallelCorrections() {
   save(jobFile(id), changed)
   await assert.rejects(cli('next', id, '--verify', reclaimed.claimToken), /Revision changed/)
   assert.deepEqual(read(jobFile(id)), changed)
-  for (const assignment of assignments) {
-    await cli('unwatch', assignment.key)
-    await git(root, 'worktree', 'remove', assignment.root)
-  }
+  for (const assignment of assignments) await cli('unwatch', assignment.key)
+  // The parent watch keeps all sibling worktrees protected until archival.
+  for (const assignment of assignments)
+    await assert.rejects(git(root, 'worktree', 'remove', assignment.root), /PR Flow watch/)
+  return assignments
 }
 
 test('real local Git with fake GitHub and agents, from review through archival', async () => {
@@ -366,7 +367,7 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await assert.rejects(cli('watch', '42', '--worker', 'other'), /already linked/)
   assert.equal((await json('review', '--pr', '42')).source, 'watcher')
   await cli('config', 'set', 'history.enabled', 'false')
-  await parallelCorrections()
+  const siblings = await parallelCorrections()
   await cli('config', 'set', 'history.enabled', 'true')
   const afterPublish = await json('status', '--json')
   assert.equal(afterPublish.prs.length, 1)
@@ -630,6 +631,7 @@ process.exit(result.status ?? 1)
     return result.activity.map((entry) => entry.text).join('\n')
   }
   await archived() // GitHub omitted the merge commit.
+  for (const sibling of siblings) await git(root, 'worktree', 'remove', sibling.root)
   pr.headRefOid = await git(root, 'rev-parse', 'HEAD')
   const tree = await git(root, 'rev-parse', 'HEAD^{tree}')
   const merged = await git(root, 'commit-tree', tree, '-p', base, '-m', 'squash')
