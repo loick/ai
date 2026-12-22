@@ -1,3 +1,4 @@
+import { refreshWorktreeLocks, syncWorktreeLocks } from './worktree-locks.js'
 import { alignMergedBranch } from './align.js'
 import { githubWriteStatus, rateRejected, WriteDeferred } from './github-writes.js'
 import { monitorOrigin } from './origin-monitor.js'
@@ -24,10 +25,10 @@ import {
   trackedPRs,
   jobFile,
 } from './store.js'
-import { capacity, localWork, published } from './work.js'
+import { capacity, checkReservation, localWork, published } from './work.js'
 import { deltaDecisions, review, reviewInputs, validationJob } from './review.js'
 import { snapshot, fetchRefs, advance, manualFeedback, humanReview, replyPublished } from './github.js'
-import { budgetReached, enqueue, ordered, resetBudget } from './origin.js'
+import { bindOrigin, budgetReached, enqueue, ordered, resetBudget } from './origin.js'
 import { stop, finishResponses } from './corrections.js'
 import { archive, remember, recall, flushHistory } from './history.js'
 import { record, initiative } from './publish.js'
@@ -80,7 +81,12 @@ export async function register(ctx, number, opt = {}, prior) {
   return locked(key, async () => {
     const existing = read(jobFile(key))
     if (existing) {
+      if (opt.worker !== undefined) {
+        bindOrigin(existing, opt)
+        persist(existing)
+      }
       await published(existing)
+      await refreshWorktreeLocks(existing)
       if (c.watcher.auto_start) start()
       return existing
     }
@@ -149,9 +155,12 @@ export async function register(ctx, number, opt = {}, prior) {
     if (work) {
       p.initiative = work.initiative || p.initiative
       p.author ??= work.author
+      checkReservation(work, opt)
       p.session = opt.session || work.session || p.session
       p.position = work.position
+      if (work.root && work.root !== root) p.protectedRoots = [work.root]
     }
+    if (opt.worker !== undefined) bindOrigin(p, opt)
     p.branch = s.branch
     p.parent = opt.stack || list().find((x) => x.repo === repo && x.branch === s.baseBranch)?.key
     p.snapshot = s
@@ -160,6 +169,7 @@ export async function register(ctx, number, opt = {}, prior) {
     progress(p, c, 'Tracking started')
     persist(p)
     fs.rmSync(detached(key), { force: true })
+    await refreshWorktreeLocks(p)
     await published(p)
     if (c.watcher.auto_start) start()
     return p
@@ -781,6 +791,8 @@ async function pollPR(key, manual) {
     saveNow()
   } finally {
     release()
+    // Archival and missing-checkout cleanup both remove the local watch.
+    if (!fs.existsSync(jobFile(key))) await refreshWorktreeLocks()
   }
 }
 export async function tick(manual = false) {
@@ -834,6 +846,7 @@ export function checkpoint(busy = [], scope = {}) {
     capacity: slots,
     build: !priority.length && (!slots || slots.available > 0),
     origin: mine.map((p) => p.key),
+    claimed: mine.filter((p) => p.task.claimed).map((p) => p.key),
     priority,
     proposals,
     attention: active.filter((p) => p.block).map((p) => p.key),
@@ -857,6 +870,8 @@ export async function serve() {
   const release = claim('daemon')
   if (!release) return
   save(daemon, { pid: process.pid })
+  let protection
+  let lastProtection = 0
   let lastDiscovery = 0
   let lastSync = 0
   let flushing
@@ -875,6 +890,10 @@ export async function serve() {
         ) {
           lastDiscovery = Date.now()
           await discover(c)
+        }
+        if (!protection && Date.now() - lastProtection >= 60000) {
+          lastProtection = Date.now()
+          protection = syncWorktreeLocks().catch(report).finally(() => { protection = null })
         }
         const idle = !list().length && !pending.size
         if (!flushing && Date.now() - lastSync >= 15000) {
@@ -903,6 +922,7 @@ export async function serve() {
     }
   } finally {
     await Promise.allSettled(pending.values())
+    await protection
     await flushing
     await flushHistory().catch(report)
     fs.rmSync(daemon, { force: true })

@@ -141,6 +141,29 @@ test('only the highest priority job can wake a session, and failure never loops'
   assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 1)
 })
 
+test('a recent worker edit skips the session queue scan', async () => {
+  const p = { ...job(), worker: 'one' }
+  const edit = root + '/in-progress'
+  fs.writeFileSync(edit, 'editing')
+  try {
+    fs.utimesSync(edit, at(55) / 1000, at(55) / 1000)
+    await monitorOrigin(p, config(), () => assert.fail('scanned queue'), () => {}, at(61))
+    assert.equal(originDelay(p, at(61)), undefined)
+  } finally {
+    fs.unlinkSync(edit)
+  }
+})
+
+test('a stalled second worker stays visible while the parent and first worker are busy', async () => {
+  const first = { ...job(), worker: 'one' }
+  const second = { ...job(), key: 'owner/repo#2', worker: 'two' }
+  first.task.lastActivity = at(60)
+  transcript('task_started', 60)
+  await poll(second, 61, [first])
+  assert.equal(originDelay(second, at(61)).alert, true)
+  assert.equal(fs.readFileSync(log, 'utf8'), '')
+})
+
 test('a session that wakes during the checkout inspection gets no reminder', async () => {
   const p = job()
   const realGit = process.env.PATH.split(path.delimiter).slice(1).join(path.delimiter)
@@ -233,6 +256,19 @@ if [ "$2" = show ]; then cat "$CODEX_HOME/thread.json"; else echo "$@" >> "$CODE
     assert.match(calls, new RegExp('^thread send ' + threadId + ' .*limit reached.*owner/repo#1\\n$'))
     assert.doesNotMatch(calls, /private/)
     assert.equal(held.status, 'needs-attention')
+  })
+
+  await t.test('a new worker task wakes the idle parent despite another worker claim', async () => {
+    const active = { ...job(), worker: 'one' }
+    const queued = { ...job(), key: 'owner/repo#2', worker: 'two', status: 'waiting-for-origin' }
+    delete queued.task.claimed
+    save(home + '/thread.json', { thread: { ...thread, branch: 'parent', worktreePath: home } })
+    await poll(active, 61, [queued])
+    assert.equal(originDelay(active, at(61)).alert, true)
+    await poll(queued, 1, [active])
+    await poll(queued, 2, [active])
+    assert.match(fs.readFileSync(log, 'utf8'), new RegExp('^thread send ' + threadId + ' .*pr-flow next.*\n$'))
+    save(home + '/thread.json', { thread })
   })
 
   await t.test('uncertain send is attempted once and only failed spawn allows foreground fallback', async () => {

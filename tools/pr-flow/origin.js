@@ -17,6 +17,25 @@ export function sessionFor(explicit) {
   )
 }
 
+export function bindOrigin(p, opt) {
+  const session = sessionFor(opt.session)
+  check(!p.session || p.session === session, 'PR already belongs to another session')
+  const previous = p.worker
+  if (opt['remove-worker'] !== undefined) {
+    check(previous === opt['remove-worker'], 'Worker changed. Inspect the current binding.')
+    delete p.worker
+  } else if (opt.worker !== undefined) {
+    if (opt['replace-worker'] !== undefined)
+      check(p.worker === opt['replace-worker'], 'Worker changed. Inspect the current binding.')
+    else
+      check(!p.worker || p.worker === opt.worker,
+        'Worker already linked. Stop it before using bind --worker NEW --replace-worker OLD.')
+    p.worker = opt.worker
+  }
+  if (previous !== p.worker && p.task) delete p.task.claimId
+  p.session = session
+}
+
 export function ordered(prs, session) {
   if (!session) return []
   return prs
@@ -184,18 +203,41 @@ async function waitForSession(list, running, session, seconds, scope) {
   }
 }
 
-export function nextTask(list, jobFile, persist, session) {
+function claimToken(p) {
+  return hash(JSON.stringify([p.key, p.session, p.worker, p.task.revision, p.task.claimId]))
+}
+
+function checkRequests(p) {
+  check(
+    !files(state + '/requests/' + hash(p.key)).length &&
+      JSON.stringify(p.task.requests) === JSON.stringify(p.requests),
+    'New owner request. Release and refresh',
+  )
+}
+
+export function nextTask(list, jobFile, persist, session, { key, unclaimed, verify } = {}) {
   return locked(
     'origin:' + session,
     async () => {
-      const active = list()
-      for (const first of ordered(active, session)) {
+      const active = key ? [] : list()
+      for (const first of key ? [{ key }] : ordered(active, session)) {
+        if (unclaimed && first.task?.claimed) continue
         const result = await locked(
           first.key,
           async () => {
-            const p = check(read(jobFile(first.key)), 'PR closed')
-            check(ordered([p], session).length, 'Task changed. Run pr-flow next again')
-            if (budgetReached(p, config(p.repo))) {
+            const p = read(jobFile(first.key))
+            const eligible = p && ordered([p], session).length
+            if (verify !== undefined) {
+              check(eligible && p.task.claimed && p.task.claimId && claimToken(p) === verify,
+                'Claim changed. Discard stale result.')
+              checkRequests(p)
+              check(!p.pendingPush && !p.replyInProgress, 'Inspect uncertain remote write')
+            }
+            if (key && p) active.push(p)
+            if (key && !eligible) return null
+            check(eligible, 'Task changed. Run pr-flow next again')
+            if (unclaimed && p.task.claimed) return null
+            if (verify === undefined && budgetReached(p, config(p.repo))) {
               persist(p)
               Object.assign(first, p)
               return null
@@ -209,6 +251,7 @@ export function nextTask(list, jobFile, persist, session) {
               task.revision === fingerprint(p.snapshot),
               'Revision changed. Release and refresh',
             )
+            if (verify !== undefined) return { verified: true, key }
             if (task.integration && !task.claimed) await fetchRefs(p, p.snapshot)
             const evidence = task.failed
               ? await ciEvidence(p, p.snapshot).catch((error) => {
@@ -222,13 +265,19 @@ export function nextTask(list, jobFile, persist, session) {
               p.status = 'with-origin'
               progress(p, config(p.repo), 'Original agent claimed correction')
             }
-            task.lastActivity = Date.now()
-            delete task.monitor
-            persist(p)
+            // Recovering an assignment is not evidence that the worker is active.
+            if (!p.worker || !task.claimId) {
+              task.claimId ??= randomUUID()
+              task.lastActivity = Date.now()
+              delete task.monitor
+              persist(p)
+            }
             return {
               key: p.key,
               root: p.root,
               branch: p.branch,
+              worker: p.worker,
+              claimToken: claimToken(p),
               head: task.head,
               base: task.base,
               baseBranch: p.snapshot.baseBranch,
@@ -355,11 +404,7 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
   const c = config(p.repo)
   check(t.revision === fingerprint(p.snapshot), 'Revision changed. Release and refresh')
   check(!p.pendingPush && !p.replyInProgress, 'Inspect uncertain remote write')
-  check(
-    !files(state + '/requests/' + hash(p.key)).length &&
-      JSON.stringify(t.requests) === JSON.stringify(p.requests),
-    'New owner request. Release and refresh',
-  )
+  checkRequests(p)
   const s = await fresh(p, p.snapshot)
   check(
     !t.integration || !['answer', 'retry'].includes(result),
