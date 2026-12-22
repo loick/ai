@@ -71,6 +71,8 @@ export function reservePublication(local, opt, tracked) {
   return update(local.repo, (data) => {
     const item = data.items.find((i) => i.branch === local.branch)
     check(item?.id === local.work?.id, 'Work changed. Refresh before publishing.')
+    if (opt.worker && item?.session)
+      check(item.session === opt.session, 'Branch already belongs to another session')
     const name = item?.initiative || opt.initiative
     check(!opt.initiative || name === opt.initiative, 'Branch belongs to another initiative')
     const prs = tracked()

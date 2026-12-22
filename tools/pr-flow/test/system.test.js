@@ -150,6 +150,39 @@ test('merge gate pins base and head and blocks dissent', () => {
 })
 const empty = { nodes: [], totalCount: 0 }
 const key = 'acme/demo#42'
+const foreign = (...args) => run(process.execPath, [bin, ...args], {
+  cwd: root,
+  env: { ...process.env, CODEX_THREAD_ID: 'other-session' },
+})
+async function parallelCorrections() {
+  const keys = [91, 92, 93].map((n) => 'acme/demo#' + n)
+  const workers = ['child/a', 'child/b', 'child/c']
+  for (const [i, id] of keys.entries()) {
+    await cli('watch', String(91 + i), '--worker', workers[i])
+    const job = read(jobFile(id))
+    job.task = { created: i, events: [], revision: fingerprint(job.snapshot) }
+    job.status = 'waiting-for-origin'
+    save(jobFile(id), job)
+  }
+  const tasks = await Promise.all(keys.map(() => json('next', '--unclaimed')))
+  assert.deepEqual(tasks.map((t) => t.key).sort(), keys)
+  for (const task of tasks) assert.equal(task.worker, workers[keys.indexOf(task.key)])
+  assert.equal((await json('next', '--unclaimed')).task, null)
+  assert.deepEqual((await json('checkpoint')).claimed, keys)
+  assert.equal((await json('next')).key, keys[0])
+  const id = keys[2]
+  assert.equal(JSON.parse(await foreign('show', id)).worker, undefined)
+  assert.equal(JSON.parse(await foreign('next', id)).task, null)
+  await assert.rejects(foreign('bind', id, '--worker', 'new'), /another session/)
+  await assert.rejects(cli('bind', id, '--worker', 'new'), /already linked/)
+  const replace = ['bind', id, '--worker', 'new', '--replace-worker']
+  await assert.rejects(cli(...replace, workers[0]), /Worker changed/)
+  assert.equal((await json('next', id)).worker, workers[2])
+  await cli(...replace, workers[2])
+  assert.equal((await json('next', id)).worker, 'new')
+  for (const k of keys) await cli('unwatch', k)
+}
+
 test('real local Git with fake GitHub and agents, from review through archival', async () => {
   await git(root, 'init', '-b', 'main')
   await git(root, 'config', 'user.email', 'fixture@example.test')
@@ -218,9 +251,18 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await assert.rejects(cli('create', '--title', 'Example'), /Linear MCP/)
   assert.equal(await git(remote, 'branch', '--list', 'topic'), '')
   const body = '[Ticket](https://linear.app/acme/issue/DEV-12)'
-  assert.match(await cli('create', '--title', 'Example', '--body', body), /pull\/42/)
+  const create = ['create', '--title', 'Example', '--body', body, '--worker']
+  await assert.rejects(cli(...create, 'bad handle'), /printable worker/)
+  await assert.rejects(foreign(...create, 'worker-a'), /another session/)
+  await assert.rejects(foreign('watch', '42', '--worker', 'worker-a'), /another session/)
+  assert.match(await cli(...create, 'worker-a'), /pull\/42/)
+  assert.equal((await json('show', key)).worker, 'worker-a')
   await cli('watch', '42')
+  await assert.rejects(cli('watch', '42', '--worker', 'other'), /already linked/)
   assert.equal((await json('review', '--pr', '42')).source, 'watcher')
+  await cli('config', 'set', 'history.enabled', 'false')
+  await parallelCorrections()
+  await cli('config', 'set', 'history.enabled', 'true')
   const afterPublish = await json('status', '--json')
   assert.equal(afterPublish.prs.length, 1)
   assert.equal(afterPublish.prs[0].initiative, 'endpoints')
@@ -251,6 +293,7 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.deepEqual((await json('checkpoint')).origin, [key])
   await assert.rejects(cli('next', '--session', 'wrong'), /differs/)
   const conflictTask = await json('next')
+  assert.equal(conflictTask.worker, 'worker-a')
   assert.equal(conflictTask.head, head)
   assert.equal(conflictTask.integration, 'conflict')
   assert.equal(conflictTask.base, base)
@@ -506,7 +549,7 @@ else process.exit(require('node:child_process').spawnSync(${JSON.stringify(realG
   assert.equal(insights({ org: 'other' }).prs, 0)
   assert.doesNotMatch(
     fs.readFileSync(files(state + '/history')[0], 'utf8'),
-    /please inspect|Not appropriate|Value is required/,
+    /worker-a|please inspect|Not appropriate|Value is required/,
   )
 })
 test('repeatable installation provides the local pr workflow in both hosts', async () => {

@@ -17,6 +17,20 @@ export function sessionFor(explicit) {
   )
 }
 
+export function bindOrigin(p, opt) {
+  const session = sessionFor(opt.session)
+  check(!p.session || p.session === session, 'PR already belongs to another session')
+  if (opt.worker !== undefined) {
+    if (opt['replace-worker'] !== undefined)
+      check(p.worker === opt['replace-worker'], 'Worker changed. Inspect the current binding.')
+    else
+      check(!p.worker || p.worker === opt.worker,
+        'Worker already linked. Stop it before using bind --worker NEW --replace-worker OLD.')
+    p.worker = opt.worker
+  }
+  p.session = session
+}
+
 export function ordered(prs, session) {
   if (!session) return []
   return prs
@@ -181,17 +195,19 @@ async function waitForSession(list, running, session, seconds, scope) {
   }
 }
 
-export function nextTask(list, jobFile, persist, session) {
+export function nextTask(list, jobFile, persist, session, { key, unclaimed } = {}) {
   return locked(
     'origin:' + session,
     async () => {
-      const active = list()
+      const active = list().filter((p) => !key || p.key === key)
       for (const first of ordered(active, session)) {
+        if (unclaimed && first.task.claimed) continue
         const result = await locked(
           first.key,
           async () => {
             const p = check(read(jobFile(first.key)), 'PR closed')
             check(ordered([p], session).length, 'Task changed. Run pr-flow next again')
+            if (unclaimed && p.task.claimed) return null
             if (budgetReached(p, config(p.repo))) {
               persist(p)
               Object.assign(first, p)
@@ -226,6 +242,7 @@ export function nextTask(list, jobFile, persist, session) {
               key: p.key,
               root: p.root,
               branch: p.branch,
+              worker: p.worker,
               head: task.head,
               base: task.base,
               baseBranch: p.snapshot.baseBranch,

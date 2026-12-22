@@ -132,7 +132,10 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
   if (!release) return
   try {
     const jobs = [...list().filter((job) => job.key !== p.key), p]
-    if (ordered(jobs, p.session)[0] !== p) return
+    // A dispatched worker can keep editing while the parent routes another PR.
+    const queue = ordered(jobs, p.session)
+    const next = queue.find((job) => job.task.claimed ? !job.worker : eligible(job))
+    if ((next || queue[0]) !== p) return
     const monitor = (task.monitor = { since, reason: 'Activity unconfirmed' })
     if (p.author && p.author !== 'codex') return
     const session = sessionState(p.session)
@@ -172,7 +175,7 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     if (binding !== undefined) {
       monitor.reason = 'Waiting for idle T3 thread'
       if ((!queued || edited > session.time) && elapsed < 30 * minute) return
-      if (!(await idleThread(binding, p))) return
+      if (!(await idleThread(binding, p.worker ? undefined : p))) return
     } else {
       monitor.reason = 'Automatic reminder after 30m idle'
       if (elapsed < 30 * minute) return

@@ -202,6 +202,19 @@ if [ "$2" = show ]; then cat "$CODEX_HOME/thread.json"; else echo "$@" >> "$CODE
   await poll(p, 2)
   assert.match(fs.readFileSync(log, 'utf8'), new RegExp('^thread send ' + threadId + ' .*pr-flow next.*\\n$'))
 
+  await t.test('a new worker task wakes the idle parent despite another worker claim', async () => {
+    const active = { ...job(), worker: 'one' }
+    const queued = { ...job(), key: 'owner/repo#2', worker: 'two', status: 'waiting-for-origin' }
+    delete queued.task.claimed
+    save(home + '/thread.json', { thread: { ...thread, branch: 'parent', worktreePath: home } })
+    await poll(active, 61, [queued])
+    assert.equal(active.task.monitor, undefined)
+    await poll(queued, 1, [active])
+    await poll(queued, 2, [active])
+    assert.match(fs.readFileSync(log, 'utf8'), new RegExp('^thread send ' + threadId + ' .*pr-flow next.*\n$'))
+    save(home + '/thread.json', { thread })
+  })
+
   await t.test('a worker limit wakes the idle parent across checkouts once', async () => {
     const held = { ...job(), task: undefined, branch: 'worker', root: home + '/worker',
       budgetReached: true, limitNotice: 'rounds', status: 'needs-attention', block: 'private' }
