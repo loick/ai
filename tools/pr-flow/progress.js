@@ -37,7 +37,7 @@ const noticeFile = (p) => state + '/limit-notices/' + hash(p.session + ':' + p.k
 export function pendingLimit(p, foreground = false) {
   if (!p?.session || !p.limitNotice || !p.budgetReached || !p.block || p.paused ||
       p.missingSince || p.status !== 'needs-attention' ||
-      !/^[\w-][\w.-]*\/[\w-][\w.-]*#[1-9]\d*$/.test(p.key)) return false
+      typeof p.key !== 'string' || !/^[\w-][\w.-]*\/(?!\.{1,2}#)[\w.-]+#[1-9]\d*$/.test(p.key)) return false
   const receipt = read(noticeFile(p))
   return receipt?.id !== p.limitNotice || (foreground && receipt.outcome === 'not-started')
 }

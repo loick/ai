@@ -121,7 +121,7 @@ export function originDelay(p, now = Date.now()) {
 // Called only by the daemon under the PR lock. Never wait for nextTask's session lock.
 export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
   if (pendingLimit(p)) return remindLimit(p, c, saveNow, now)
-  if (!p.task || dispatching.has(p.session)) return
+  if (!p.task) return
   const task = p.task
   delete task.monitor
   const since = Math.max(task.created, task.claimed || 0, task.lastActivity || 0)
@@ -139,6 +139,7 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     if (!session) return
     monitor.since = Math.max(since, session.time)
     if (!queued && now - monitor.since < 15 * minute) return
+    const sendingLimit = dispatching.has(p.session)
     const edited = await checkoutState(p)
     if (edited === undefined) {
       monitor.reason = 'Worktree branch changed'
@@ -160,6 +161,10 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     }
     if (task.events.some((event) => manualFeedback(p.snapshot, event))) {
       monitor.reason = 'Human feedback requires inspection'
+      return
+    }
+    if (sendingLimit || dispatching.has(p.session)) {
+      monitor.reason = 'Limit reminder in progress'
       return
     }
     if (read(state + '/stopped.json')) return
@@ -213,6 +218,7 @@ function remindersEnabled(c) {
 }
 
 const nextProbe = new Map()
+let nextCleanup = 0
 const dispatching = new Set()
 
 // A decision belongs to the parent conversation even when the worker owns the checkout.
@@ -225,7 +231,10 @@ async function remindLimit(p, c, saveNow, now) {
   probe()
   const session = sessionState(id)
   if (!session?.idle) return
-  for (const [key, until] of nextProbe) if (until <= now) nextProbe.delete(key)
+  if (now >= nextCleanup) {
+    for (const [key, until] of nextProbe) if (until <= now) nextProbe.delete(key)
+    nextCleanup = now + 30_000
+  }
   nextProbe.set(id, now + 30_000)
   const binding = await t3Binding(id)
   if (!(await idleThread(binding))) return

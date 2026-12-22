@@ -202,7 +202,21 @@ test('old snapshots cannot overwrite newer receipts or bypass control writes', a
   } finally {
     release()
   }
+  assert.equal(take(a), 0)
   assert.equal(take(b), 1)
   assert.equal(take(a), 0)
   assert.equal(take(b), 0)
+})
+
+test('malformed identifiers cannot interfere with a dot-prefixed repository notice', async () => {
+  const { takeLimits } = await import('../progress.js')
+  const { jobFile } = await import('../store.js')
+  const session = 'dot-repo'
+  const job = { session, key: 'owner/.github#12', status: 'needs-attention', block: 'limit',
+    budgetReached: true, limitNotice: 'window' }
+  save(jobFile(job.key), job)
+  const invalid = [[job.key], { toString: false }, 'owner/.#12', 'owner/..#12']
+  const jobs = invalid.map((key) => ({ ...job, key }))
+  for (const p of jobs) if (typeof p.key === 'string') save(jobFile(p.key), p)
+  assert.deepEqual(takeLimits(session, [...jobs, job]), [{ key: job.key, reason: job.block }])
 })

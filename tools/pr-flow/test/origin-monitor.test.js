@@ -9,7 +9,7 @@ after(() => fs.rmSync(home, { recursive: true, force: true }))
 process.env.T3CODE_HOME = process.env.PR_FLOW_HOME = process.env.CODEX_HOME = home
 process.env.PATH = home + path.delimiter + process.env.PATH
 const { takeLimits } = await import('../progress.js')
-const { claim, config, git, state, save, jobFile } = await import('../store.js')
+const { claim, config, git, state, save, jobFile, read, hash } = await import('../store.js')
 const { monitorOrigin, originDelay } = await import('../origin-monitor.js')
 const session = '019abcde-1234-7890-aaaa-123456789abc'
 const root = home + '/checkout'
@@ -218,7 +218,14 @@ if [ "$2" = show ]; then cat "$CODEX_HOME/thread.json"; else echo "$@" >> "$CODE
     await poll({ ...held, paused: true }, 1)
     await poll(held, 1, [], { ...config(), watcher: { auto_resume: false } })
     assert.equal(fs.readFileSync(log, 'utf8'), '')
-    await poll(held, 2)
+    const sibling = { ...p, key: 'owner/repo#2', task: { created: start, events: [] } }
+    let monitoring
+    await poll(held, 2, [], config(), () => {
+      queueMicrotask(() => { monitoring = poll(sibling, 2) })
+    })
+    await monitoring
+    assert.equal(sibling.task.monitor.reason, 'Limit reminder in progress')
+    assert.equal(sibling.task.reminder, undefined)
     await poll(structuredClone(held), 3)
     const calls = fs.readFileSync(log, 'utf8')
     assert.match(calls, new RegExp('^thread send ' + threadId + ' .*limit reached.*owner/repo#1\\n$'))
@@ -251,7 +258,14 @@ fi
     process.env.PATH = home
     try {
       await poll(held, 6, [], config(), persist)
+      assert.deepEqual(read(state + '/limit-notices/' + hash(session + ':' + held.key) + '.json'),
+        { id: 'spawn-failed', outcome: 'not-started' })
+      fs.writeFileSync(home + '/t3', `#!/bin/sh
+echo unexpected >> "$CODEX_HOME/calls"
+/bin/cat "$CODEX_HOME/thread.json"
+`, { mode: 0o755 })
       await poll(held, 7)
+      assert.equal(fs.readFileSync(log, 'utf8'), 'attempted\n')
     } finally {
       process.env.PATH = previousPath
     }
