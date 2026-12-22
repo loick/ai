@@ -866,20 +866,77 @@ async function discover(c) {
       await register({ ...ctx, c: config(ctx.repo) }, number, { discovered: true })
   }
 }
+const banner = state + '/watcher-error.json'
+const protectionSource = 'worktree-locks'
+
+function protectionError(error) {
+  if (error?.source) return error.source === protectionSource
+  // Older watchers wrote untagged, newline-separated failures keyed by PR,
+  // development branch or absolute checkout path. Leave ambiguous errors alone.
+  if (typeof error?.message !== 'string') return false
+  return error.message.trimEnd().split('\n').every((line) => {
+    if (line === 'Busy: worktree-locks') return true
+    const [key, detail] = line.split(' · ', 2)
+    const checkout = key.startsWith('/') || /^[\w.-]+\/[\w.-]+(?:#\d+|:\S+)$/.test(key)
+    if (!checkout || !detail) return false
+    return (
+      /^git failed \((?:null|\d+)\):/.test(detail) ||
+      /^(?:Checkout identity changed|Expected checkout root|Unregistered checkout|Conflicting checkout registrations):/.test(detail) ||
+      /^(?:Worktree registration changed|Unavailable Git directory|Missing Git directory)$/.test(detail) ||
+      /^ENOENT: .* (?:realpath|lstat) '/.test(detail)
+    )
+  })
+}
+
+async function report(error, source = 'daemon') {
+  await incident(error, source)
+  if (source === protectionSource) {
+    const current = read(banner)
+    if (current && !protectionError(current)) return
+  }
+  save(banner, { time: Date.now(), message: error.message, source })
+}
+
+export function startProtection(sync = syncWorktreeLocks) {
+  const retries = [5000, 15000, 60000]
+  let failures = 0
+  let timer
+  let stopped = false
+  async function checkLocks() {
+    let delay = 60000
+    try {
+      await sync()
+      failures = 0
+      if (protectionError(read(banner))) fs.rmSync(banner, { force: true })
+    } catch (error) {
+      delay = retries[Math.min(failures++, retries.length - 1)]
+      await report(error, protectionSource).catch(() => {
+        console.error('PR Flow could not update the worktree protection banner')
+      })
+    }
+    if (!stopped) {
+      timer = setTimeout(() => {
+        pending = checkLocks()
+      }, delay)
+    }
+  }
+  let pending = checkLocks()
+  return () => {
+    stopped = true
+    clearTimeout(timer)
+    return pending
+  }
+}
+
 export async function serve() {
   const release = claim('daemon')
   if (!release) return
   save(daemon, { pid: process.pid })
-  let protection
-  let lastProtection = 0
+  let stopProtection
   let lastDiscovery = 0
   let lastSync = 0
   let flushing
   const pending = new Map()
-  const report = async (e) => {
-    await incident(e, 'daemon')
-    save(state + '/watcher-error.json', { time: Date.now(), message: e.message })
-  }
   try {
     while (!read(stopped)) {
       try {
@@ -891,10 +948,7 @@ export async function serve() {
           lastDiscovery = Date.now()
           await discover(c)
         }
-        if (!protection && Date.now() - lastProtection >= 60000) {
-          lastProtection = Date.now()
-          protection = syncWorktreeLocks().catch(report).finally(() => { protection = null })
-        }
+        stopProtection ??= startProtection()
         const idle = !list().length && !pending.size
         if (!flushing && Date.now() - lastSync >= 15000) {
           lastSync = Date.now()
@@ -921,8 +975,7 @@ export async function serve() {
       await sleep(2000)
     }
   } finally {
-    await Promise.allSettled(pending.values())
-    await protection
+    await Promise.allSettled([...pending.values(), stopProtection?.()])
     await flushing
     await flushHistory().catch(report)
     fs.rmSync(daemon, { force: true })

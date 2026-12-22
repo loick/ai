@@ -208,9 +208,9 @@ test('inventory failures are shared until the next pass', async (t) => {
   const { base, main, linked } = fixture(t)
   const cache = new Map()
   const wrapper = wrapGit(t, base, 'if [ "$2" = list ]; then echo offline >&2; exit 1; fi')
-  await assert.rejects(linkedBranch(main, 'other', cache), /offline/)
+  await assert.rejects(linkedBranch(main, 'other', cache), /worktree list, exit 1/)
   fs.unlinkSync(wrapper)
-  await assert.rejects(linkedBranch(linked, 'another', cache), /offline/)
+  await assert.rejects(linkedBranch(linked, 'another', cache), /worktree list, exit 1/)
   assert.equal(await linkedBranch(linked, 'other'), undefined)
 })
 
@@ -336,4 +336,25 @@ test('pending recovery aborts on timeout and shares one inventory on retry', asy
   for (const identity of originals) await release(identity.root, reason, identity, retry, true)
   assert.equal(scans, 2)
   assert.deepEqual(locks(), [])
+})
+
+test('worktree Git failures report only operation and termination details', async (t) => {
+  const { base, linked } = fixture(t)
+  const cache = new Map()
+  const identity = await identify(linked, cache)
+  const stub = (script) => wrapGit(t, base, 'echo "private $@" >&2\n' + script)
+  stub('exit 42')
+  await assert.rejects(protect(linked, reason, identity, cache), {
+    message: 'git failed (worktree lock, exit 42)',
+  })
+  stub('kill -TERM $$')
+  await assert.rejects(linkedBranch(linked, 'branch', cache), {
+    message: 'git failed (worktree list, SIGTERM)',
+  })
+  stub('exec sleep 10')
+  const short = new Map()
+  short.deadline = Date.now() + 300
+  await assert.rejects(identify(linked, short), {
+    message: /^git failed \(rev-parse, timeout after \d+ms, SIGTERM\)$/,
+  })
 })
