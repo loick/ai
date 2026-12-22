@@ -874,7 +874,9 @@ function protectionError(error) {
   // Older watchers wrote untagged, newline-separated failures keyed by PR,
   // development branch or absolute checkout path. Leave ambiguous errors alone.
   if (typeof error?.message !== 'string') return false
-  return error.message.trimEnd().split('\n').every((line) => {
+  const lines = error.message.trimEnd().split('\n').filter((line) => line.trim())
+  if (!lines.length) return false
+  return lines.every((line) => {
     if (line === 'Busy: worktree-locks') return true
     const [key, detail] = line.split(' · ', 2)
     const checkout = key.startsWith('/') || /^[\w.-]+\/[\w.-]+(?:#\d+|:\S+)$/.test(key)
@@ -901,20 +903,21 @@ export function startProtection(sync = syncWorktreeLocks) {
   const retries = [5000, 15000, 60000]
   let failures = 0
   let timer
-  let stopped = false
+  let cancelled = false
   async function checkLocks() {
     let delay = 60000
     try {
+      if (read(stopped)) return
       await sync()
-      failures = 0
       if (protectionError(read(banner))) fs.rmSync(banner, { force: true })
+      failures = 0
     } catch (error) {
       delay = retries[Math.min(failures++, retries.length - 1)]
       await report(error, protectionSource).catch(() => {
         console.error('PR Flow could not update the worktree protection banner')
       })
     }
-    if (!stopped) {
+    if (!cancelled) {
       timer = setTimeout(() => {
         pending = checkLocks()
       }, delay)
@@ -922,7 +925,7 @@ export function startProtection(sync = syncWorktreeLocks) {
   }
   let pending = checkLocks()
   return () => {
-    stopped = true
+    cancelled = true
     clearTimeout(timer)
     return pending
   }

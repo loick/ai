@@ -12,6 +12,10 @@ const { startProtection } = await import('../watcher.js')
 const banner = state + '/watcher-error.json'
 beforeEach(() => fs.rmSync(state, { force: true, recursive: true }))
 
+function occurrences() {
+  return files(state + '/diagnostics').reduce((n, file) => n + read(file).occurrences, 0)
+}
+
 test('retry from completion, cap, reset and keep the original incidents', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let calls = 0
@@ -36,17 +40,17 @@ test('retry from completion, cap, reset and keep the original incidents', async 
   await stop()
   t.mock.timers.tick(100000)
   assert.equal(calls, 7)
-  const incidents = files(state + '/diagnostics').map((file) => read(file))
-  assert.equal(
-    incidents.reduce((n, entry) => n + entry.occurrences, 0),
-    6,
-  )
+  assert.equal(occurrences(), 6)
 })
 
 test('first successful pass clears persisted worktree banners only', async () => {
   for (const error of [
     { source: 'worktree-locks', message: 'failed check' },
     { message: 'acme/demo#42 · git failed (null): \n/tmp/checkout · git failed (null): ' },
+    {
+      message:
+        'acme/demo#42 · git failed (128): fatal: one\n\n/tmp/checkout · git failed (128): fatal: two\n',
+    },
     { message: 'Busy: worktree-locks' },
     { message: 'acme/demo:feature · git failed (128): fatal: bad repository\n' },
   ]) {
@@ -56,17 +60,21 @@ test('first successful pass clears persisted worktree banners only', async () =>
   }
   for (const error of [
     { message: 'git failed (null): ' },
+    { message: ' \n\t' },
     { message: 'history worktree unavailable' },
     { message: 'acme/demo#42 · git failed (null): \nhistory failure' },
     { source: 'daemon', message: 'acme/demo#42 · git failed (null): ' },
   ]) {
     save(banner, error)
+    const before = occurrences()
     await startProtection(async () => {
       throw Error('failed check')
     })()
     assert.deepEqual(read(banner), error)
+    assert.equal(occurrences(), before + 1)
     await startProtection(async () => {})()
     assert.deepEqual(read(banner), error)
+    assert.equal(occurrences(), before + 1)
   }
 })
 
@@ -75,4 +83,42 @@ test('a concurrent daemon error survives successful recovery', async () => {
   const other = { source: 'daemon', message: 'history failure' }
   await startProtection(async () => save(banner, other))()
   assert.deepEqual(read(banner), other)
+})
+
+test('persistent banner removal failures back off to the retry cap', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  save(banner, { source: 'worktree-locks', message: 'failed check' })
+  const remove = fs.rmSync
+  t.mock.method(fs, 'rmSync', (file, options) => {
+    if (file === banner) throw Error('cannot remove banner')
+    return remove(file, options)
+  })
+  let calls = 0
+  const stop = startProtection(async () => {
+    calls++
+  })
+  t.after(stop)
+  for (const [index, delay] of [5, 15, 60, 60].entries()) {
+    await new Promise(setImmediate)
+    t.mock.timers.tick(delay * 1000 - 1)
+    assert.equal(calls, index + 1)
+    t.mock.timers.tick(1)
+    assert.equal(calls, index + 2)
+  }
+  await stop()
+})
+
+test('a daemon stop request prevents a due retry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let calls = 0
+  const stop = startProtection(async () => {
+    calls++
+    throw Error('failed check')
+  })
+  await new Promise(setImmediate)
+  t.mock.timers.tick(4999)
+  save(state + '/stopped.json', true)
+  t.mock.timers.tick(1)
+  await stop()
+  assert.equal(calls, 1)
 })
