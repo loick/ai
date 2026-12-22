@@ -1,16 +1,12 @@
 import { realpath } from 'node:fs/promises'
 import { check, run } from './store.js'
 
-async function inspect(root, reason) {
+async function checkout(root) {
   check(typeof root === 'string' && root, 'Missing checkout root')
-  check(
-    typeof reason === 'string' && reason.trim() && reason === reason.trim(),
-    'Invalid lock reason',
-  )
   const cwd = await realpath(root)
   const env = { ...process.env }
   for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
-  const git = (...args) => run('git', args, { cwd, env, raw: true })
+  const git = (...args) => run('git', args, { cwd, env, raw: true, timeout: 5000 })
   check(
     (await git('rev-parse', '--show-toplevel')) === cwd + '\n',
     'Expected checkout root: ' + cwd,
@@ -18,7 +14,28 @@ async function inspect(root, reason) {
 
   // Git lists the primary checkout first, including when HEAD is detached.
   const list = await git('worktree', 'list', '--porcelain', '-z')
-  for (const [index, record] of list.split('\0\0').entries()) {
+  return { cwd, git, records: list.split('\0\0') }
+}
+
+export async function linkedBranch(root, branch) {
+  const { records } = await checkout(root)
+  for (const record of records.slice(1)) {
+    const [location, ...fields] = record.split('\0')
+    if (
+      fields.includes('branch refs/heads/' + branch) &&
+      !fields.some((field) => field.startsWith('prunable'))
+    )
+      return location.slice('worktree '.length)
+  }
+}
+
+async function inspect(root, reason) {
+  check(
+    typeof reason === 'string' && reason.trim() && reason === reason.trim(),
+    'Invalid lock reason',
+  )
+  const { cwd, git, records } = await checkout(root)
+  for (const [index, record] of records.entries()) {
     const [location, ...fields] = record.split('\0')
     if (location !== 'worktree ' + cwd) continue
     if (!index) return { status: 'main' }

@@ -122,6 +122,14 @@ Requests, existing work, local reviews and opt-in comparisons are prioritized in
 
 ### Decisions and recovery
 
+### Worktree protection
+
+PR Flow locks linked Git worktrees while a session watches any PR. Run `begin` from the parent checkout and `create` from the worker checkout in the same session. Tracking also finds the linked checkout holding the PR branch. For another checkout, including a detached correction worktree, run `pr-flow protect OWNER/REPO#N` there from the original session. A client without a session environment can pass the same `--session` ID. Unbound PRs have individual protection until bound.
+
+Pause, takeover, pending decisions and stopping the daemon retain protection. Merge, closure or explicit unwatch ends one watch. PR Flow releases its own locks after the last watch and active development item finish for all owners. Use `pr-flow drop ID` for abandoned development. Planned work alone does not count. The local journal survives restarts. Restart the watcher after upgrading to reconcile existing watches.
+
+Inspect `git worktree list --porcelain` for the lock reason. PR Flow leaves manual locks and the main checkout alone. Git locks guard against ordinary worktree removal and pruning. They cannot prevent forced removal, thread deletion or unrelated tools writing files. Stop workers before unwatching. Missing paths or Git failures can delay protection or cleanup until the next successful reconciliation.
+
 PR and development cards show the linked Git worktree currently holding the branch when available. The main checkout is omitted.
 
 For new time or correction limits, the original session receives a decision through an active wait, a session hook or an automatic reminder to an idle, verified T3 Codex thread. These paths share one notice per limit window. The parent checks the PR and asks whether to resume with fresh limits, stay paused, take over manually or stop tracking. If T3 fails to start, the hook or foreground wait can still deliver the question. An uncertain reminder delivery is never retried automatically. The hold remains visible on the board.
