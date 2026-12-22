@@ -202,6 +202,8 @@ if [ "$2" = show ]; then cat "$CODEX_HOME/thread.json"; else echo "$@" >> "$CODE
   await poll(p, 2)
   assert.match(fs.readFileSync(log, 'utf8'), new RegExp('^thread send ' + threadId + ' .*pr-flow next.*\\n$'))
 
+  assert.match(fs.readFileSync(log, 'utf8'), /Delegate authorized diagnosis and fixes/)
+
   await t.test('a worker limit wakes the idle parent across checkouts once', async () => {
     const held = { ...job(), task: undefined, branch: 'worker', root: home + '/worker',
       budgetReached: true, limitNotice: 'rounds', status: 'needs-attention', block: 'private' }

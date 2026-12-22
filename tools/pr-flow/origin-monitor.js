@@ -2,15 +2,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { claim, read, run, state } from './store.js'
-import { limitPrompt, pendingLimit, recordLimit } from './progress.js'
+import { delegationPrompt, limitPrompt, pendingLimit, recordLimit } from './progress.js'
 import { ordered } from './origin.js'
 import { manualFeedback } from './github.js'
 
 const minute = 60_000
 const reminder =
   'PR Flow automatic reminder. Respect any stop, pause, time limit, approval or manual takeover. ' +
-  'At a safe checkpoint use pr-watch and pr-flow next in this original session. Continue only previously authorized corrections. ' +
-  'Preserve local work and staged decisions. Verify prior writes before retrying. Ignore if already handled or no task remains.'
+  'At a safe checkpoint use pr-watch and pr-flow next in this original session. ' +
+  delegationPrompt +
+  ' Preserve local work and staged decisions. Verify prior writes before retrying. Ignore if already handled or no task remains.'
 
 // Read only the bounded tail. Never persist transcript contents or infer idle from silence alone.
 function sessionState(session) {

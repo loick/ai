@@ -453,6 +453,7 @@ export async function processSnapshot(p, s, c, saveNow) {
     Object.assign(s, latest)
     reportComments(p, c, s)
     if (s.mergeQueue) {
+      delete p.queueExit
       p.status = 'in-merge-queue'
       return
     }
@@ -487,7 +488,7 @@ export async function processSnapshot(p, s, c, saveNow) {
     p.status = 'waiting'
     return
   }
-  if (events.length || p.requests.length || failed || p.findings.length) {
+  if (p.queueExit || events.length || p.requests.length || failed || p.findings.length) {
     await enqueue(p, s, c, events, failed)
     return
   }
@@ -698,6 +699,16 @@ async function pollPR(key, manual) {
         ])
           fs.rmSync(file, { force: true })
         return
+      }
+      // Preserve an observed exit across CI waits, pauses and claim refreshes.
+      // Only an open PR can reach here. A new queue entry supersedes the old exit.
+      if (s.mergeQueue) {
+        delete p.queueExit
+      } else if (p.snapshot?.mergeQueue && !p.queueExit) {
+        const { head, base, mergeQueue } = p.snapshot
+        p.queueExit = { head, base, entry: mergeQueue }
+        if (p.task?.claimed) p.task.queueExit = p.queueExit
+        progress(p, c, 'Left merge queue · diagnosis required')
       }
       reportComments(p, c, s)
       if (!cooling && (await recoverPublication(p, s))) {

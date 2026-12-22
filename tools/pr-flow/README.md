@@ -112,7 +112,9 @@ Cross-session requests are queued on disk. A successful takeover suspends automa
 
 After GitHub confirms a merge into `main`, the watcher aligns the checked-out PR branch with `origin/main` when the worktree is clean, the local tip still matches the PR head, and the fetched main tip is the merge commit with exactly the same files. This clears the branch diff after a squash merge. The watcher skips stacked PRs and active Git operations. It never pushes this update or rewrites files. A failed alignment does not block archival. The previous branch tip remains in the local reflog.
 
-While GitHub reports a merge queue entry, the board shows its position and queue checks separately from PR checks. The watcher continues polling and defers corrections and merge requests until the PR leaves the queue.
+While GitHub reports a merge queue entry, the board shows its position and queue checks separately from PR checks. The watcher continues polling and defers corrections and merge requests until the PR leaves the queue. If an observed queue entry disappears while the PR remains open, `pr-flow next` includes `queueExit` with the previous head, base and queue entry and the current CI state. An exit needs diagnosis even without a failed check or comment. A closure or merge creates no new task.
+
+At the next safe checkpoint the original session claims authorized work and sends the diagnosis to the PR’s implementation worker, including CI failures, eligible feedback and conflicts. The parent keeps the claim and verifies the result before publishing. The watcher cannot start a client subagent on its own. A claim alone does not confirm that a worker is running.
 
 When the registered worktree directory disappears, the watcher suspends polling for that PR. After 60 seconds of observed absence it stops tracking locally and skips automatic rediscovery. Explicitly watch from a fresh checkout to register again. Claimed corrections, queued requests, outstanding replies and uncertain writes require inspection first. Closing an agent window alone does not stop tracking.
 

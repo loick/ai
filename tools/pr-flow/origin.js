@@ -5,7 +5,7 @@ import { gh, readWithRetry, verifiedWrite } from './recovery.js'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { check, config, files, git, hash, locked, read, state } from './store.js'
 import { manualFeedback, ciEvidence, fingerprint, fresh, fetchRefs, needsDecision, needsReply } from './github.js'
-import { originSession, progress, summarize, takeLimits } from './progress.js'
+import { delegationPrompt, originSession, progress, summarize, takeLimits } from './progress.js'
 import { stop, learn } from './corrections.js'
 
 export function sessionFor(explicit) {
@@ -67,7 +67,7 @@ export function budgetReached(p, c) {
 
 export async function enqueue(p, s, c, events, failed) {
   if (budgetReached(p, c)) return
-  const signature = hash(JSON.stringify([fingerprint(s), p.requests, p.findings]))
+  const signature = hash(JSON.stringify([fingerprint(s), p.requests, p.findings, p.queueExit]))
   if (p.task?.signature === signature) {
     p.status = 'waiting-for-origin'
     return
@@ -93,6 +93,7 @@ export async function enqueue(p, s, c, events, failed) {
     signals: current,
     rootCause: hint,
     signature,
+    queueExit: p.queueExit,
     integration,
     created: Date.now(),
     failed,
@@ -230,6 +231,8 @@ export function nextTask(list, jobFile, persist, session) {
               base: task.base,
               baseBranch: p.snapshot.baseBranch,
               integration: task.integration,
+              delegation: delegationPrompt,
+              queueExit: task.queueExit && { ...task.queueExit, currentCI: p.snapshot.ci },
               previousReplies: p.pending?.messages
                 .filter((m) => !manualFeedback(p.snapshot, m.event))
                 .map((m) => ({
@@ -515,6 +518,7 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
     p.originRounds = (p.originRounds || 0) + 1
     p.rounds++
   }
+  if (t.queueExit) delete p.queueExit
   delete p.task
   p.status = 'verifying'
   p.last = 0

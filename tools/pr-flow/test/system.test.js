@@ -344,6 +344,7 @@ process.exit(result.status ?? 1)
   save(temp + '/pr.json', pr)
   await cli('tick')
   const task = await json('next')
+  assert.match(task.delegation, /Delegate authorized diagnosis and fixes/)
   const prompt = JSON.stringify(task)
   await assert.rejects(cli('done', key, updated, 'missing'), /Missing decision/)
   await cli('decide', key, '1', 'apply', 'Fallback updated')
@@ -470,6 +471,27 @@ process.exit(result.status ?? 1)
   assert.match(board, /Waiting for queue checks/)
   assert.doesNotMatch(board, /Auto-merge|Waiting for CI|BLOCKED/)
   assert.equal(calls().match(/pr merge/g).length, merges)
+  // Leaving the queue alone is actionable, even when the head is still green.
+  const entry = pr.mergeQueueEntry
+  delete pr.mergeQueueEntry
+  delete pr.autoMergeRequest
+  save(temp + '/pr.json', pr)
+  await cli('tick')
+  assert.equal((await json('show', key)).status, 'waiting-for-ci')
+  pr.commits.nodes[0].commit.statusCheckRollup.state = 'SUCCESS'
+  save(temp + '/pr.json', pr)
+  await cli('tick')
+  const exit = await json('next')
+  assert.deepEqual(exit.queueExit, { head: pr.headRefOid, base: pr.baseRefOid, entry, currentCI: 'SUCCESS' })
+  assert.match(exit.delegation, /Delegate authorized diagnosis and fixes/)
+  assert.equal(exit.comments.length, 0)
+  assert.equal(exit.ci, null)
+  assert.equal(calls().match(/pr merge/g).length, merges)
+  await cli('release', key)
+  await cli('tick')
+  assert.deepEqual((await json('next')).queueExit, exit.queueExit)
+  await cli('done', key, 'answer', 'Verified queue exit without a code change')
+  assert.equal((await json('show', key)).queueExit, undefined)
   pr.state = 'MERGED'
   const job = read(jobFile(key))
   const archived = async () => {
