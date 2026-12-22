@@ -145,6 +145,27 @@ test('binding an unbound watch retains a checkout that detached after discovery'
   }
 })
 
+test('binding transfers ownership even when a historical checkout is temporarily missing', async () => {
+  const { register } = await import('../watcher.js')
+  const { config } = await import('../store.js')
+  snapshot('worker-a')
+  await register({ repo: 'acme/demo', root, c: config() }, 71, { discovered: true })
+  snapshot('worker-b')
+  await cli(b, 'watch', '72')
+  const before = await locks()
+  assert.equal(before.length, 2)
+  fs.renameSync(a, a + '.offline')
+  try {
+    await cli(root, 'bind', '71')
+  } finally {
+    fs.renameSync(a + '.offline', a)
+  }
+  await cli(root, 'unwatch', '71')
+  assert.deepEqual(await locks(), before)
+  await cli(root, 'unwatch', '72')
+  assert.deepEqual(await locks(), [])
+})
+
 test('discover an unpublished worker after begin and retain it across the last merge', async () => {
   snapshot('worker-a')
   await cli(a, 'watch', '8')

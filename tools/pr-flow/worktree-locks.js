@@ -31,7 +31,6 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
       const cache = new Map()
       cache.deadline = deadline
       const active = new Set()
-      const bound = new Map()
       const roots = new Map()
       const expected = new Map()
       const conflicts = new Set()
@@ -164,10 +163,19 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
       const watches = watch ? [watch] : trackedPRs()
       const watching = new Set(watches.map(owner))
       if (!development) {
+        // Binding transfers historical locks even when a checkout is offline.
+        const bound = new Map(watches.filter((p) => p.session).map((p) => [unbound(p), owner(p)]))
+        let transferred = false
+        for (const entry of entries.values()) {
+          if (!entry.owners.some((id) => bound.has(id))) continue
+          entry.owners = [...new Set(entry.owners.map((id) => bound.get(id) || id))]
+          transferred = true
+        }
+        if (transferred) persist()
+
         for (const p of watches) {
           const id = owner(p)
           active.add(id)
-          if (p.session) bound.set(unbound(p), id)
           const root = await sourceRoot(p, checkout || p.root, !!checkout)
           add(root, id)
           if (focused) await acquire(root)
@@ -201,10 +209,7 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
       }
       if (!focused) {
         for (const entry of entries.values()) {
-          for (const previous of entry.owners) {
-            const id = bound.get(previous) || previous
-            if (active.has(id)) add(entry.root, id)
-          }
+          for (const id of entry.owners) if (active.has(id)) add(entry.root, id)
         }
       }
       await acquire()
