@@ -1,6 +1,6 @@
 ---
 name: pr-watch
-description: Check whether PR Flow is watching a PR, diagnose missed reviews or comments, register a PR, process pending PR Flow work in its original conversation, request a correction or explicitly take over.
+description: Check whether PR Flow is watching a PR, diagnose missed reviews or comments, register a PR, process pending PR Flow work in its original conversation, handle a PR limit decision, request a correction or explicitly take over.
 ---
 
 # Coordinate through the watcher
@@ -14,6 +14,7 @@ Read `pr-flow activity OWNER/REPO#N` for the event history. Separate observed co
 - The original session owns the claim, user decisions, PR Flow commands, publication and monitoring. Keep one writer per PR branch. Workers only inspect, edit, test and commit locally. They must not delegate, run PR Flow, push, post replies or resolve threads, even when they inherit the parent’s instructions.
 - Reuse the implementation agent for each correction round. For a new worker, inherit the parent conversation where supported (native Codex `fork_turns="all"`) only if the entire history is safe to share. If it contains session IDs, credentials or unrelated private information, or sharing is uncertain or unavailable, start with an isolated context and a sanitized brief covering the PR scope, user instructions, constraints, rejected approaches and previous decisions.
 - Context is a snapshot. Forward relevant decisions as they arrive. Keep handling user questions while the worker runs. Escalate ambiguous choices to the parent and continue independent authorized work. On a repeated reminder, check the existing assignment before dispatching anything.
+- A blocked worker reports the technical blocker, evidence and attempted fixes to the parent. The parent tries safe recovery within the existing authorization before asking the user for any decision still needed.
 - On pause, stop, takeover, release or replacement, interrupt any active worker immediately. Confirm it has stopped writing before relinquishing the claim, handing back the checkout or assigning another writer. Preserve and report unfinished changes. If confirmation fails, keep the checkout isolated and report the blocker. When delegation is unavailable or prohibited, the original session can work directly once it has exclusive access.
 - Have the worker return the checkout, branch or detached base, commit SHA, tests, risks and any unresolved questions. For corrections, request evidence and proposed decisions by comment number. Verify the diff, test results and latest user instructions in the parent before accepting the work.
 
@@ -42,6 +43,15 @@ Reuse the user's existing authorization for automated follow-up on the designate
 6. After answering a status or side question, check this session's authorized PRs even if no hook ran. If a correction is queued or already claimed, run `pr-flow next` and process the returned task now. Do not end the turn with a promise to pick it up later. If verification is ongoing, reconnect to the existing wait command or start a single foreground wait. Never duplicate an assignment or repeat a completed push. Honor explicit stop, pause, timeout and takeover requests even when a hook suggests continuing.
 7. Show the user the actual outcome. Service the next queued task in this session before another batch. When waiting for verification run one foreground `pr-flow wait` without --timeout for the whole session. Keep the same command running across tool yields. Reattach using the handle returned by this session’s wait. If you have no handle, run `pr-flow wait` directly. A process search can match another session or the search itself. Run `pr-flow next` directly when actionable. If the host ends the command during active CI or review, check the session and resume waiting. Stop waiting on an explicit timeout, a user request, or when all remaining work is blocked or complete. Do not run a model loop.
 
+## PR limit decisions
+
+When an active `pr-flow wait` returns `limitDecisions`, a T3 reminder reports a limit or you encounter a PR time or correction limit during follow-up, the parent handles each affected PR in its original conversation.
+
+1. Check `pr-flow show OWNER/REPO#N` for current ownership, head, limit reason, CI and open feedback. Skip stale reminders and honor prior stops, pauses and takeovers.
+2. Ask once per PR and limit window using an interactive question when available, otherwise ask in chat. Link the PR, state the elapsed time or completed corrections that triggered the limit, summarize CI and outstanding feedback, and recommend one choice with a reason. Offer **resume with fresh limits**, **leave paused**, **take over manually** or **unwatch**.
+3. Keep the PR on hold until the user explicitly chooses. Reuse a pending question across reminders and waits. Continue servicing other authorized PRs with `pr-flow next` and the session wait while the decision is pending.
+4. Before acting, run `pr-flow show OWNER/REPO#N` again. If ownership, head or the limit has changed, reassess instead of applying a stale choice. Run only the chosen command for that PR, using `pr-flow resume OWNER/REPO#N`, `pr-flow pause OWNER/REPO#N`, `pr-flow takeover OWNER/REPO#N` or `pr-flow unwatch OWNER/REPO#N` respectively. Verify the result and continue monitoring resumed work.
+
 ## Monitoring
 
 Distinguish polling from processing. A blocked or paused PR may keep refreshing GitHub while skipping reviews and corrections. A running PID alone does not prove a recent read. Zero correction rounds or an empty agent queue does not prove review was skipped. For a specific reviewer, check unseen snapshot events against seen IDs. Report any blocker and the appropriate next step. Never run tick, watch, resume or another writer to obtain status.
@@ -52,6 +62,6 @@ Use `pr-flow show OWNER/REPO#N` before intervening. Send user instructions throu
 
 By default the watcher publishes one PR Flow review during CI. Report the recap and open threads. Ignore the recap as a task. Never duplicate the review or fix its candidates locally before the watcher hands them back through next. With review.publish disabled, findings stay internal. By default it defers new correction tasks until checks settle. Let it consolidate findings, comments and failures. Do not start a parallel fix while waiting-for-ci or ci-delayed. A conflict on an independent PR goes to the originating agent. Stacked PRs require explicit restack approval. A delayed CI notification does not require resume.
 
-For a blocked PR explain the blocker. At a PR limit, leave that PR on hold and keep servicing other independent PRs. Offer `pr-flow resume OWNER/REPO#N` for a fresh window only with explicit user approval. Defaults are 10 completed corrections or 180 elapsed minutes per PR, whichever comes first. Offer pause or takeover when requested. After takeover, update from the exact remote head in an isolated worktree. Respect existing user edits. Return ownership with resume. Never approve a human disagreement or reconcile an ambiguous write without explicit user validation.
+For a blocked PR explain the blocker. After takeover, update from the exact remote head in an isolated worktree. Respect existing user edits. Return ownership with resume. Never approve a human disagreement or reconcile an ambiguous write without explicit user validation.
 
 For unrelated findings check GitHub and Linear for existing work. Suggest a separate correction and wait for approval unless repository policy explicitly authorizes it. Start from the trunk in a separate worktree, use /pr and link the original issue. Never recursively create follow-ups. Never remove assertions or weaken CI to get a green result.
