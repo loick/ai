@@ -1,5 +1,5 @@
 import { emitKeypressEvents } from 'node:readline'
-import { renderBoard } from './board.js'
+import { renderBoard, worktreeLookup } from './board.js'
 
 // Only write visible rows. A trailing newline on the last row scrolls the terminal.
 export function frame(data, view, output) {
@@ -34,8 +34,12 @@ export function liveBoard(read, opt, input = process.stdin, output = process.std
   return new Promise((resolve, reject) => {
     const raw = input.isRaw
     const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
+    const lookup = worktreeLookup()
+    let refreshing = false
+    const controller = new AbortController()
     let timer
     function close(error) {
+      controller.abort()
       clearInterval(timer)
       output.off('resize', draw)
       for (const signal of signals) process.off(signal, quit)
@@ -51,9 +55,17 @@ export function liveBoard(read, opt, input = process.stdin, output = process.std
     function quit() {
       close()
     }
+    async function refresh() {
+      draw()
+      if (controller.signal.aborted || refreshing) return
+      refreshing = true
+      await lookup.refresh(controller.signal)
+      refreshing = false
+      if (!controller.signal.aborted) draw()
+    }
     function draw() {
       try {
-        output.write(frame(read(), view, output))
+        output.write(frame(read(lookup), view, output))
       } catch (error) {
         close(error)
       }
@@ -85,7 +97,7 @@ export function liveBoard(read, opt, input = process.stdin, output = process.std
     for (const signal of signals) process.on(signal, quit)
     output.on('resize', draw)
     output.write('\x1b[?1049h\x1b[?25l\x1b[2J')
-    timer = setInterval(draw, 3000)
-    draw()
+    timer = setInterval(refresh, 3000)
+    refresh()
   })
 }

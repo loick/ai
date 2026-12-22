@@ -182,11 +182,11 @@ function rows(resolveWorktree) {
     queue,
   }
 }
-function boardRows() {
-  return rows(worktreeLookup())
-}
-function display() {
-  console.log(renderBoard(boardRows(), { showPlan: opt.planned, details: opt.details }))
+async function display() {
+  const lookup = worktreeLookup()
+  rows(lookup)
+  await lookup.refresh()
+  console.log(renderBoard(rows(lookup), { showPlan: opt.planned, details: opt.details }))
 }
 async function control(key) {
   return locked(
@@ -331,7 +331,7 @@ async function main() {
       return opt.json ? rows() : display()
     case 'board':
       if (opt.once || !process.stdout.isTTY || process.env.TERM === 'dumb') return display()
-      return liveBoard(boardRows, opt)
+      return liveBoard(rows, opt)
     case 'daemon':
       return serve()
     case 'reset-backoff':

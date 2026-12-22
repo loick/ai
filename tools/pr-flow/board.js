@@ -1,37 +1,70 @@
-import { execFileSync } from 'node:child_process'
+import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { sep } from 'node:path'
+import { run } from './store.js'
 
-// A branch may move to another worktree after begin. Refresh once per checkout per frame.
-export function worktreeLookup() {
+async function listWorktrees(root) {
+  const env = { ...process.env }
+  for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
+  return run('git', ['worktree', 'list', '--porcelain', '-z'], {
+    cwd: root,
+    env,
+    raw: true,
+    timeout: 1000,
+  })
+}
+
+// Drawing only reads the cache. Refresh aliases together, even for detached checkouts.
+export function worktreeLookup(list = listWorktrees, now = Date.now) {
   const cache = new Map()
-  return (root, branch) => {
+  const requested = new Set()
+  function lookup(root, branch) {
     if (!root || !branch) return
-    if (!cache.has(root)) {
-      const byBranch = new Map()
-      cache.set(root, byBranch)
-      try {
-        const output = execFileSync('git', ['worktree', 'list', '--porcelain', '-z'], {
-          cwd: root,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-          timeout: 1000,
-        })
-        // Git lists the main checkout first. Only show linked, live branch checkouts.
-        for (const record of output.split('\0\0').slice(1)) {
-          const [location, ...fields] = record.split('\0')
-          const ref = fields.find((field) => field.startsWith('branch refs/heads/'))
-          if (!ref || fields.some((field) => field.startsWith('prunable'))) continue
-          const path = location.slice('worktree '.length)
-          byBranch.set(ref.slice('branch refs/heads/'.length), path)
-          cache.set(path, byBranch)
+    requested.add(root)
+    const entry = cache.get(root)
+    if (entry && now() < entry.expires) return entry.byBranch.get(branch)
+  }
+  async function load(root) {
+    const output = await list(root)
+    const byBranch = new Map()
+    const paths = []
+    for (const [index, record] of output.split('\0\0').entries()) {
+      if (!record || record.includes('\0prunable')) continue
+      const [location, ...fields] = record.split('\0')
+      const path = location.slice('worktree '.length)
+      if (!(await stat(path).catch(() => null))?.isDirectory()) continue
+      paths.push(path)
+      // Git lists the main checkout first. Only display linked branches.
+      const ref = fields.find((field) => field.startsWith('branch refs/heads/'))
+      if (index && ref) byBranch.set(ref.slice('branch refs/heads/'.length), path)
+    }
+    const previous = cache.get(root)
+    for (const path of previous?.paths || []) {
+      if (cache.get(path) === previous) cache.delete(path)
+    }
+    if (!paths.includes(root)) paths.push(root)
+    const entry = { paths, byBranch, expires: now() + 15000 }
+    for (const path of paths) cache.set(path, entry)
+  }
+  lookup.refresh = async (signal) => {
+    for (const [path, entry] of cache) if (now() >= entry.expires) cache.delete(path)
+    const roots = new Set()
+    for (const root of requested) roots.add(cache.get(root)?.paths[0] || root)
+    requested.clear()
+    const pending = roots.values()
+    async function worker() {
+      for (const root of pending) {
+        if (signal?.aborted) return
+        try {
+          await load(root)
+        } catch {
+          // Keep the last successful result until expiry on transient Git failures.
         }
-      } catch {
-        // A checkout can disappear while the board is open.
       }
     }
-    return cache.get(root).get(branch)
+    await Promise.all(Array.from({ length: Math.min(4, roots.size) }, worker))
   }
+  return lookup
 }
 
 function showWorktree(row, path) {
@@ -325,7 +358,7 @@ export function renderBoard(
           row('Reason · ' + p.block, accent)
           row('Inspect · pr-flow show ' + p.key, amber)
           if (p.budgetReached && !p.paused) row('Restart limits · pr-flow resume ' + p.key, amber)
-          if (p.loopReason)
+          if (p.loopReason && !p.paused)
             row('Continue once · pr-flow resume ' + p.key + ' · or take over manually', amber)
           if (
             /failed to delete .*worktrees.*Directory not empty|Review rebase or restack/.test(p.block) &&

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { renderBoard } from '../board.js'
+import { renderBoard, worktreeLookup } from '../board.js'
 
 const url = 'https://github.com/stocklineapp/website/pull/9415'
 const data = {
@@ -270,7 +270,6 @@ test('PR and development cards show only the linked worktree holding their branc
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
   const { git } = await import('../store.js')
-  const { worktreeLookup } = await import('../board.js')
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'board-')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   await git(root, 'init', '-b', 'main')
@@ -278,7 +277,26 @@ test('PR and development cards show only the linked worktree holding their branc
     '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'base')
   const path = join(root, 'linked checkout')
   await git(root, 'worktree', 'add', '-b', 'topic', path)
+  const other = join(root, 'other')
+  await git(root, 'clone', '--quiet', root, other)
+  await git(other, 'worktree', 'add', '-b', 'topic', join(other, 'wrong'))
   const lookup = worktreeLookup()
+  assert.equal(lookup(path, 'topic'), undefined)
+  const overrides = {
+    GIT_DIR: join(other, '.git'),
+    GIT_WORK_TREE: other,
+    GIT_COMMON_DIR: join(other, '.git'),
+  }
+  const saved = { ...process.env }
+  try {
+    Object.assign(process.env, overrides)
+    await lookup.refresh()
+  } finally {
+    for (const key of Object.keys(overrides)) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+  }
   assert.equal(lookup(root, 'main'), undefined)
   assert.equal(lookup(root, 'topic'), path)
   assert.equal(lookup(path, 'topic'), path)
@@ -292,7 +310,10 @@ test('PR and development cards show only the linked worktree holding their branc
   assert.equal(text.match(/Worktree · /g)?.length, 2)
   assert.match(text, /linked checkout/)
   await git(root, 'worktree', 'remove', path)
-  assert.equal(worktreeLookup()(root, 'topic'), undefined)
+  lookup(root, 'topic')
+  await lookup.refresh()
+  assert.equal(lookup(root, 'topic'), undefined)
+  assert.equal(lookup(path, 'topic'), undefined)
 })
 
 test('choosing pause or manual takeover clears the decision prompt on the board', () => {
@@ -303,4 +324,66 @@ test('choosing pause or manual takeover clears the decision prompt on the board'
     assert.match(text, status === 'pause' ? /Paused/ : /Manual takeover/)
     assert.doesNotMatch(text, /DECISION NEEDED|Restart limits|BLOCKED/)
   }
+})
+
+test('paused and taken over loops suppress the continue prompt', () => {
+  const loop = { ...data.prs[0], block: 'Repeated correction', loopReason: 'Repeated correction' }
+  const draw = (pr) => renderBoard({ ...data, prs: [pr] }, { columns: 120 })
+  assert.match(draw(loop), /Continue once/)
+  for (const status of ['pause', 'takeover']) {
+    assert.doesNotMatch(draw({ ...loop, status, paused: true }), /Continue once/)
+  }
+})
+
+test('aliases share a refresh, missing locked paths stay hidden and failures expire', async (t) => {
+  const { mkdtempSync, rmSync, mkdirSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const root = mkdtempSync(join(tmpdir(), 'aliases-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const detached = join(root, 'detached')
+  const linked = join(root, 'linked')
+  mkdirSync(detached)
+  mkdirSync(linked)
+  let calls = 0
+  let time = 0
+  const lookup = worktreeLookup(async () => {
+    if (++calls > 1) throw Error('timeout')
+    return [
+      'worktree ' + root + '\0branch refs/heads/main',
+      'worktree ' + detached + '\0detached',
+      'worktree ' + linked + '\0branch refs/heads/topic',
+      'worktree ' + join(root, 'missing') + '\0branch refs/heads/gone\0locked',
+    ].join('\0\0')
+  }, () => time)
+  lookup(linked, 'topic')
+  await lookup.refresh()
+  for (const path of [linked, root, detached]) {
+    assert.equal(lookup(path, 'topic'), linked)
+    assert.equal(lookup(path, 'main'), undefined)
+    assert.equal(lookup(path, 'gone'), undefined)
+  }
+  await lookup.refresh()
+  assert.equal(calls, 2)
+  assert.equal(lookup(root, 'topic'), linked)
+  time += 60000
+  assert.equal(lookup(root, 'topic'), undefined)
+  assert.equal(lookup(linked, 'topic'), undefined)
+})
+
+test('worktree discovery bounds asynchronous Git calls', async () => {
+  let active = 0
+  let peak = 0
+  let calls = 0
+  const lookup = worktreeLookup(async () => {
+    calls++
+    peak = Math.max(peak, ++active)
+    await new Promise((resolve) => setImmediate(resolve))
+    active--
+    return ''
+  })
+  for (let i = 0; i < 12; i++) lookup('repo-' + i, 'topic')
+  await lookup.refresh()
+  assert.equal(calls, 12)
+  assert.equal(peak, 4)
 })
