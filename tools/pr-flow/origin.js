@@ -67,7 +67,9 @@ export function budgetReached(p, c) {
 
 export async function enqueue(p, s, c, events, failed) {
   if (budgetReached(p, c)) return
-  const signature = hash(JSON.stringify([fingerprint(s), p.requests, p.findings, p.queueExit]))
+  const parts = [fingerprint(s), p.requests, p.findings]
+  if (p.queueExit) parts.push(p.queueExit)
+  const signature = hash(JSON.stringify(parts))
   if (p.task?.signature === signature) {
     p.status = 'waiting-for-origin'
     return

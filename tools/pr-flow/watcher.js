@@ -239,6 +239,13 @@ async function queueIntegration(p, s, c) {
   await enqueue(p, s, c, unseen(p, s), ['FAILURE', 'ERROR'].includes(s.ci))
 }
 
+function clearQueueExit(p) {
+  delete p.queueExit
+  if (!p.task?.queueExit) return
+  if (p.task.claimed) delete p.task.queueExit
+  else delete p.task // Rebuild unclaimed work from current signals after the queue.
+}
+
 export async function processSnapshot(p, s, c, saveNow) {
   if (s.closed) return
   check(
@@ -453,7 +460,7 @@ export async function processSnapshot(p, s, c, saveNow) {
     Object.assign(s, latest)
     reportComments(p, c, s)
     if (s.mergeQueue) {
-      delete p.queueExit
+      clearQueueExit(p)
       p.status = 'in-merge-queue'
       return
     }
@@ -703,11 +710,11 @@ async function pollPR(key, manual) {
       // Preserve an observed exit across CI waits, pauses and claim refreshes.
       // Only an open PR can reach here. A new queue entry supersedes the old exit.
       if (s.mergeQueue) {
-        delete p.queueExit
+        clearQueueExit(p)
       } else if (p.snapshot?.mergeQueue && !p.queueExit) {
         const { head, base, mergeQueue } = p.snapshot
         p.queueExit = { head, base, entry: mergeQueue }
-        if (p.task?.claimed) p.task.queueExit = p.queueExit
+        // An issued claim can only consume the exit it received from next.
         progress(p, c, 'Left merge queue · diagnosis required')
       }
       reportComments(p, c, s)
