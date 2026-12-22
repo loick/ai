@@ -4,7 +4,14 @@ import fs, { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { identify, linkedBranch, protect, release, retired } from '../git-worktree-lock.js'
+import {
+  identify,
+  linkedBranch,
+  protect,
+  release,
+  retired,
+  sameRegistration,
+} from '../git-worktree-lock.js'
 
 const reason = 'PR Flow token'
 
@@ -107,9 +114,10 @@ test('reusing a checkout path and admin name cannot transfer ownership', async (
   await assert.rejects(protect(linked, reason, original, cache), /identity changed/)
   await assert.rejects(linkedBranch(linked, 'replacement', cache, original), /identity changed/)
   assert.deepEqual(locks(), [])
-  worktree('lock', '--reason', reason, linked)
+  assert.equal(sameRegistration(original, replacement), false)
+  worktree('lock', '--reason', reason + ' manual', linked)
   await release(linked, reason, original)
-  assert.deepEqual(locks(), ['locked ' + reason])
+  assert.deepEqual(locks(), ['locked ' + reason + ' manual'])
 })
 
 test('branch inventory is shared per repository while lock checks stay fresh', async (t) => {
@@ -181,6 +189,10 @@ test('remounts retain ownership and inaccessible common directories defer releas
   const identity = await identify(linked)
   assert.equal(identity.stamp.split(':').length, 2)
   const legacy = { ...identity, stamp: '98765:' + identity.stamp }
+  assert.equal(sameRegistration(identity, legacy), true)
+  for (const key of ['root', 'common', 'admin']) {
+    assert.equal(sameRegistration(identity, { ...legacy, [key]: 'other' }), false)
+  }
   await protect(linked, reason, legacy)
   fs.renameSync(main, main + '.offline')
   await assert.rejects(retired(legacy))
@@ -229,7 +241,7 @@ test('refuses oversized, symbolic and FIFO administration backlinks', async (t) 
   await assert.rejects(identify(linked), /backlink/)
 })
 
-test('a checkout replaced during git lock loses only the misplaced token', async (t) => {
+test('a checkout replaced during git lock loses the misplaced token even after deadline expiry', async (t) => {
   const { base, linked, locks } = fixture(t)
   const original = await identify(linked)
   wrapGit(
@@ -237,7 +249,30 @@ test('a checkout replaced during git lock loses only the misplaced token', async
     base,
     'if [ "$2" = lock ]; then git worktree remove "$5"; git worktree add -q --detach "$5"; fi',
   )
-  await assert.rejects(protect(linked, reason, original), /identity changed/)
+  const cache = new Map()
+  Object.defineProperty(cache, 'deadline', {
+    get: () => (fs.existsSync(join(original.admin, 'locked')) ? 0 : Date.now() + 5000),
+  })
+  await assert.rejects(protect(linked, reason, original, cache), /identity changed/)
   assert.equal(await retired(original), true)
+  assert.deepEqual(locks(), [])
+})
+
+test('release recovers a misplaced token after a crash only at the original checkout path', async (t) => {
+  const { base, main, linked, worktree, locks } = fixture(t)
+  const original = await identify(linked)
+  worktree('remove', linked)
+  const other = join(base, 'other', 'linked checkout')
+  worktree('add', '-q', '--detach', other)
+  worktree('add', '-q', '--detach', linked)
+  assert.notEqual((await identify(linked)).admin, original.admin)
+  for (const path of [linked, other]) worktree('lock', '--reason', reason, path)
+  rmSync(linked, { recursive: true })
+  fs.renameSync(main, main + '.offline')
+  await assert.rejects(release(linked, reason, original))
+  fs.renameSync(main + '.offline', main)
+  await release(linked, reason, original)
+  assert.deepEqual(locks(), ['locked ' + reason])
+  worktree('unlock', other)
   assert.deepEqual(locks(), [])
 })

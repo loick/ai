@@ -29,6 +29,20 @@ function adminStamp(admin) {
 // Journals written before remount support also include the device number.
 const registration = (identity) => identity.stamp.split(':').slice(-2).join(':')
 
+export function sameRegistration(a, b) {
+  return (
+    !!a?.root &&
+    !!a.common &&
+    !!a.admin &&
+    !!a.stamp &&
+    !!b?.stamp &&
+    a.root === b.root &&
+    a.common === b.common &&
+    a.admin === b.admin &&
+    registration(a) === registration(b)
+  )
+}
+
 function backlink(admin) {
   const fd = fs.openSync(
     join(admin, 'gitdir'),
@@ -83,11 +97,7 @@ export async function identify(root, cache = new Map()) {
 async function verified(root, cache, expected) {
   const current = await identify(root, cache)
   check(
-    (!expected ||
-      (expected.root === current.root &&
-        expected.common === current.common &&
-        expected.admin === current.admin &&
-        registration(expected) === current.stamp)) &&
+    (!expected || sameRegistration(expected, current)) &&
       adminStamp(current.admin) === current.stamp,
     'Checkout identity changed: ' + root,
   )
@@ -160,13 +170,10 @@ export async function protect(root, reason, identity, cache) {
   if (adminStamp(current.admin) === current.stamp && inspect(current, reason) === 'owned')
     return 'owned'
   const fresh = new Map()
-  fresh.deadline = cache?.deadline
+  // A successful write needs its own recovery budget even if the pass just expired.
+  fresh.deadline = Date.now() + 2000
   const actual = await identify(current.root, fresh)
-  if (
-    actual.admin !== current.admin ||
-    actual.stamp !== current.stamp ||
-    actual.common !== current.common
-  ) {
+  if (!sameRegistration(actual, current)) {
     if (actual.common === current.common) await release(actual.root, reason, actual)
     throw Error('Checkout identity changed: ' + root)
   }
@@ -191,8 +198,24 @@ export async function retired(identity) {
 
 export async function release(root, reason, identity) {
   validate(reason)
-  // The checkout may be gone. Only its original registration can own this lock.
   const current = identity ?? (await identify(root))
-  if (current.admin === current.common || (await retired(current))) return
-  inspect(current, reason, true)
+  if (current.admin === current.common) return
+  if (!(await retired(current))) {
+    inspect(current, reason, true)
+    return
+  }
+
+  // A crash between Git locking a replacement and verification leaves the old
+  // identity in the journal. Recover by token and backlink, even after deletion.
+  const { common } = current
+  const dir = join(common, 'worktrees')
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return
+  check((await realpath(dir)) === dir, 'Invalid worktree directory')
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const admin = join(dir, entry.name)
+    const candidate = { common, admin, stamp: adminStamp(admin) }
+    if (!candidate.stamp || inspect(candidate, reason) !== 'owned') continue
+    if (backlink(admin) === join(current.root, '.git')) inspect(candidate, reason, true)
+  }
 }
