@@ -65,14 +65,20 @@ function requireSpace(repo, name, tracked, data, reserved) {
   )
 }
 
+export function checkReservation(work, opt) {
+  if (!work?.session || opt.discovered) return
+  const session = originSession() || opt.session
+  check(work.session === session && (!opt.session || opt.session === session),
+    'Branch already belongs to another session')
+}
+
 // Direct create calls reserve a branch too, before pushing. If publication is
 // interrupted the reservation survives until registration, retry or explicit drop.
 export function reservePublication(local, opt, tracked) {
   return update(local.repo, (data) => {
     const item = data.items.find((i) => i.branch === local.branch)
     check(item?.id === local.work?.id, 'Work changed. Refresh before publishing.')
-    if (opt.worker && item?.session)
-      check(item.session === opt.session, 'Branch already belongs to another session')
+    checkReservation(item, opt)
     const name = item?.initiative || opt.initiative
     check(!opt.initiative || name === opt.initiative, 'Branch belongs to another initiative')
     const prs = tracked()

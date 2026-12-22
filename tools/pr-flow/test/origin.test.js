@@ -6,7 +6,7 @@ import os from 'node:os'
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-flow-origin-'))
 process.env.PR_FLOW_HOME = home
 after(() => fs.rmSync(home, { recursive: true, force: true }))
-const { ordered, enqueue, waitForWork, handleTask } = await import('../origin.js')
+const { ordered, nextTask, enqueue, waitForWork, handleTask } = await import('../origin.js')
 const { checkpoint, persist, list, jobFile } = await import('../watcher.js')
 const { config, save, state, hash } = await import('../store.js')
 const c = config()
@@ -44,6 +44,18 @@ test('same-session priorities preserve claimed work, then requests, failures and
   assert.equal(checkpoint([], { session: 'free' }).build, true)
   for (const p of rows) fs.unlinkSync(jobFile(p.key))
 })
+test('keyed next reads only its own job and respects eligibility', async () => {
+  const p = make(41)
+  p.paused = true
+  persist(p)
+  const result = await nextTask(() => assert.fail('scanned queue'), jobFile, persist, p.session, {
+    key: p.key,
+  })
+  assert.equal(result.task, null)
+  assert.equal(result.attention[0].key, p.key)
+  fs.unlinkSync(jobFile(p.key))
+})
+
 test('a session waits once locally and another session cannot take its work', async () => {
   const p = make(1)
   const waiter = waitForWork(

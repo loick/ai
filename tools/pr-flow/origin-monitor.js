@@ -128,6 +128,16 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
   if (!eligible(p) || !p.session) return
   const queued = p.status === 'waiting-for-origin' && !task.claimed
   if (!queued && now - since < 15 * minute) return
+  // Parent or sibling activity says nothing about a dispatched worker's checkout.
+  const worker = p.worker && task.claimed
+  const workerEdit = worker ? await checkoutState(p) : undefined
+  if (worker) {
+    task.monitor = {
+      since: Math.max(since, workerEdit || 0),
+      reason: workerEdit === undefined ? 'Worktree branch changed' : 'Worker activity unconfirmed',
+    }
+    if (workerEdit === undefined) return
+  }
   const release = claim('origin:' + p.session)
   if (!release) return
   try {
@@ -136,20 +146,20 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     const queue = ordered(jobs, p.session)
     const next = queue.find((job) => job.task.claimed ? !job.worker : eligible(job))
     if ((next || queue[0]) !== p) return
-    const monitor = (task.monitor = { since, reason: 'Activity unconfirmed' })
+    const monitor = (task.monitor ??= { since, reason: 'Activity unconfirmed' })
     if (p.author && p.author !== 'codex') return
     const session = sessionState(p.session)
     if (!session) return
-    monitor.since = Math.max(since, session.time)
+    if (!worker) monitor.since = Math.max(since, session.time)
     if (!queued && now - monitor.since < 15 * minute) return
     const sendingLimit = dispatching.has(p.session)
-    const edited = await checkoutState(p)
+    const edited = workerEdit ?? await checkoutState(p)
     if (edited === undefined) {
       monitor.reason = 'Worktree branch changed'
       return
     }
-    monitor.since = Math.max(since, edited, session.time)
-    const elapsed = now - monitor.since
+    if (!worker) monitor.since = Math.max(since, edited, session.time)
+    const elapsed = now - Math.max(monitor.since, session.time)
     if (!session.idle) {
       monitor.reason = 'Session busy or interrupted'
       return

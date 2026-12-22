@@ -45,7 +45,7 @@ import { restack } from './corrections.js'
 import { migrateMemory } from './memory.js'
 import { sync, insights, recall, remember } from './history.js'
 const options = {}
-for (const key of 'pr timeout lesson reproduced rejection miss repo org company since base branch author intent title body mode session worker replace-worker initiative stack trunk directory storage strategy provider'.split(
+for (const key of 'pr timeout lesson reproduced rejection miss repo org company since base branch author intent title body mode session worker replace-worker remove-worker verify initiative stack trunk directory storage strategy provider'.split(
   ' ',
 ))
   options[key] = { type: 'string' }
@@ -60,9 +60,9 @@ const {
 const help = `pr-flow
   board [--once] [--planned] [--details]   Live dashboard · q to exit
   status [--json]    Snapshot of PRs, agents and blockers
-  next [OWNER/REPO#N] [--unclaimed]
+  next [OWNER/REPO#N] [--unclaimed] | next OWNER/REPO#N --verify TOKEN
   wait [--initiative NAME] [--timeout SECONDS]    One queue per original session
-  bind OWNER/REPO#N [--worker HANDLE [--replace-worker OLD]]
+  bind OWNER/REPO#N [--worker HANDLE [--replace-worker OLD] | --remove-worker OLD]
   release OWNER/REPO#N
   decide OWNER/REPO#N NUMBER apply|answer|reject "Reply or internal note" [--reproduced "Test or trace"]
     [--rejection false-positive|duplicate|out-of-scope|preference|other] [--miss TOPIC]
@@ -313,6 +313,10 @@ async function main() {
   }
   if (opt['replace-worker'] !== undefined)
     check(cmd === 'bind' && opt.worker, 'Use bind --worker with --replace-worker')
+  if (opt['remove-worker'] !== undefined)
+    check(cmd === 'bind' && !opt.worker && opt['remove-worker'], 'Use bind --remove-worker OLD alone')
+  if (opt.verify !== undefined)
+    check(cmd === 'next' && arg && opt.verify && !opt.unclaimed, 'Use next OWNER/REPO#N --verify TOKEN')
   if (opt.unclaimed) check(cmd === 'next', 'Use --unclaimed with next')
   if (opt.initiative !== undefined) opt.initiative = check(opt.initiative.trim(), 'Provide --initiative')
   if (cmd === 'init') {
@@ -332,6 +336,7 @@ async function main() {
       return nextTask(list, jobFile, persist, sessionFor(opt.session), {
         key: arg?.toLowerCase(),
         unclaimed: opt.unclaimed,
+        verify: opt.verify,
       })
     case 'wait':
       return waitForWork(
@@ -415,8 +420,12 @@ async function main() {
     }
     if (cmd === 'show') {
       const p = check(read(jobFile(key)) || recall(key), 'Unknown PR')
-      const session = originSession() || opt.session
-      if (!session || session !== p.session) delete p.worker
+      const session = originSession()
+      if (!session || session !== p.session) {
+        delete p.session
+        delete p.worker
+        if (p.task) delete p.task.claimId
+      }
       return p
     }
     return withRecovery(key, () => control(key))

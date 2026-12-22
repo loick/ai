@@ -12,7 +12,7 @@ const { run, git, save, read, config, defaults, state, configDir, claim, files }
 const { plan, route, synthesize, infer } = await import('../review.js')
 process.env.CODEX_THREAD_ID = 'origin-session'
 delete process.env.CLAUDE_CODE_SESSION_ID
-const { ready, fingerprint } = await import('../github.js')
+const { ready, fingerprint, snapshot: readSnapshot } = await import('../github.js')
 const { insights } = await import('../history.js')
 const { jobFile } = await import('../watcher.js')
 const bin = fileURLToPath(new URL('../cli.js', import.meta.url))
@@ -154,15 +154,22 @@ const foreign = (...args) => run(process.execPath, [bin, ...args], {
   cwd: root,
   env: { ...process.env, CODEX_THREAD_ID: 'other-session' },
 })
+function queueCorrection(job, created) {
+  job.task = {
+    created, requests: [], answers: [], head: job.snapshot.head,
+    events: [{ id: 'report', source: 'bot', body: 'Review complete' }],
+    revision: fingerprint(job.snapshot),
+  }
+  job.status = 'waiting-for-origin'
+  save(jobFile(job.key), job)
+}
+
 async function parallelCorrections() {
   const keys = [91, 92, 93].map((n) => 'acme/demo#' + n)
   const workers = ['child/a', 'child/b', 'child/c']
   for (const [i, id] of keys.entries()) {
     await cli('watch', String(91 + i), '--worker', workers[i])
-    const job = read(jobFile(id))
-    job.task = { created: i, events: [], revision: fingerprint(job.snapshot) }
-    job.status = 'waiting-for-origin'
-    save(jobFile(id), job)
+    queueCorrection(read(jobFile(id)), i)
   }
   const tasks = await Promise.all(keys.map(() => json('next', '--unclaimed')))
   assert.deepEqual(tasks.map((t) => t.key).sort(), keys)
@@ -170,16 +177,68 @@ async function parallelCorrections() {
   assert.equal((await json('next', '--unclaimed')).task, null)
   assert.deepEqual((await json('checkpoint')).claimed, keys)
   assert.equal((await json('next')).key, keys[0])
+  for (const k of keys) await cli('decide', k, '1', 'answer', 'Handled ' + k)
+  const siblings = keys.slice(1).map((k) => read(jobFile(k)))
+  await cli('done', keys[0], 'answer', 'No changes needed')
+  assert.deepEqual(keys.slice(1).map((k) => read(jobFile(k))), siblings)
+  assert.deepEqual((await json('checkpoint')).claimed, keys.slice(1))
+  const pr = read(temp + '/pr.json')
+  const later = read(jobFile(keys[0]))
+  save(temp + '/pr.json', { ...pr, headRefOid: 'a'.repeat(40) })
+  later.snapshot = await readSnapshot(later)
+  queueCorrection(later, 4)
+  const next = await json('next', '--unclaimed')
+  assert.equal(next.worker, workers[0])
+  assert.notEqual(next.head, pr.headRefOid)
+  save(temp + '/pr.json', pr)
+
   const id = keys[2]
-  assert.equal(JSON.parse(await foreign('show', id)).worker, undefined)
+  const hidden = JSON.parse(await foreign('show', id))
+  assert.equal(hidden.worker, undefined)
+  assert.equal(hidden.session, undefined)
+  const explicit = JSON.parse(await run(process.execPath, [bin, 'show', id, '--session', 'origin-session'], {
+    cwd: root, env: { ...process.env, CODEX_THREAD_ID: '' },
+  }))
+  assert.equal(explicit.worker, undefined)
+  assert.equal(explicit.session, undefined)
   assert.equal(JSON.parse(await foreign('next', id)).task, null)
   await assert.rejects(foreign('bind', id, '--worker', 'new'), /another session/)
   await assert.rejects(cli('bind', id, '--worker', 'new'), /already linked/)
   const replace = ['bind', id, '--worker', 'new', '--replace-worker']
   await assert.rejects(cli(...replace, workers[0]), /Worker changed/)
-  assert.equal((await json('next', id)).worker, workers[2])
+  const verify = ['next', id, '--verify', tasks.find((t) => t.key === id).claimToken]
+  const before = read(jobFile(id))
+  assert.deepEqual(await json(...verify), { verified: true, key: id })
+  await assert.rejects(foreign(...verify), /Claim changed/)
+  assert.deepEqual(read(jobFile(id)), before)
   await cli(...replace, workers[2])
-  assert.equal((await json('next', id)).worker, 'new')
+  await assert.rejects(cli(...verify), /Claim changed/)
+  const replacement = await json('next', id)
+  assert.equal(replacement.worker, 'new')
+  const remove = ['bind', id, '--remove-worker']
+  await assert.rejects(foreign(...remove, 'new'), /another session/)
+  await assert.rejects(cli(...remove, workers[2]), /Worker changed/)
+  await cli(...remove, 'new')
+  assert.equal((await json('show', id)).worker, undefined)
+  await cli('bind', id, '--worker', 'new')
+  const rebound = await json('next', id)
+  assert.notEqual(rebound.claimToken, replacement.claimToken)
+
+  const stale = ['next', id, '--verify', rebound.claimToken]
+  await cli('release', id)
+  await assert.rejects(cli(...stale), /Claim changed/)
+  queueCorrection(read(jobFile(id)), 5)
+  const pending = read(jobFile(id))
+  await assert.rejects(cli(...stale), /Claim changed/)
+  assert.deepEqual(read(jobFile(id)), pending)
+  const reclaimed = await json('next', id)
+  assert.notEqual(reclaimed.claimToken, rebound.claimToken)
+  await assert.rejects(cli(...stale), /Claim changed/)
+  const changed = read(jobFile(id))
+  changed.snapshot.head = 'b'.repeat(40)
+  save(jobFile(id), changed)
+  await assert.rejects(cli('next', id, '--verify', reclaimed.claimToken), /Revision changed/)
+  assert.deepEqual(read(jobFile(id)), changed)
   for (const k of keys) await cli('unwatch', k)
 }
 
@@ -255,6 +314,11 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await assert.rejects(cli(...create, 'bad handle'), /printable worker/)
   await assert.rejects(foreign(...create, 'worker-a'), /another session/)
   await assert.rejects(foreign('watch', '42', '--worker', 'worker-a'), /another session/)
+  await assert.rejects(foreign(...create.slice(0, -1), '--session', 'other-session'), /another session/)
+  await assert.rejects(foreign('watch', '42', '--session', 'other-session'), /another session/)
+  await assert.rejects(foreign('bind', key, '--worker', 'intruder'), /Unknown PR/)
+  assert.equal(await git(remote, 'branch', '--list', 'topic'), '')
+  assert.doesNotMatch(fs.readFileSync(temp + '/calls', 'utf8'), /pr create/)
   assert.match(await cli(...create, 'worker-a'), /pull\/42/)
   assert.equal((await json('show', key)).worker, 'worker-a')
   await cli('watch', '42')

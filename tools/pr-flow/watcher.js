@@ -24,7 +24,7 @@ import {
   trackedPRs,
   jobFile,
 } from './store.js'
-import { capacity, localWork, published } from './work.js'
+import { capacity, checkReservation, localWork, published } from './work.js'
 import { deltaDecisions, review, reviewInputs, validationJob } from './review.js'
 import { snapshot, fetchRefs, advance, manualFeedback, humanReview, replyPublished } from './github.js'
 import { bindOrigin, budgetReached, enqueue, ordered, resetBudget } from './origin.js'
@@ -153,8 +153,7 @@ export async function register(ctx, number, opt = {}, prior) {
     if (work) {
       p.initiative = work.initiative || p.initiative
       p.author ??= work.author
-      if (opt.worker && work.session)
-        check(work.session === opt.session, 'Branch already belongs to another session')
+      checkReservation(work, opt)
       p.session = opt.session || work.session || p.session
       p.position = work.position
     }

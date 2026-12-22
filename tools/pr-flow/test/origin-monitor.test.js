@@ -141,6 +141,16 @@ test('only the highest priority job can wake a session, and failure never loops'
   assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 1)
 })
 
+test('a stalled second worker stays visible while the parent and first worker are busy', async () => {
+  const first = { ...job(), worker: 'one' }
+  const second = { ...job(), key: 'owner/repo#2', worker: 'two' }
+  first.task.lastActivity = at(60)
+  transcript('task_started', 60)
+  await poll(second, 61, [first])
+  assert.equal(originDelay(second, at(61)).alert, true)
+  assert.equal(fs.readFileSync(log, 'utf8'), '')
+})
+
 test('a session that wakes during the checkout inspection gets no reminder', async () => {
   const p = job()
   const realGit = process.env.PATH.split(path.delimiter).slice(1).join(path.delimiter)
@@ -239,7 +249,7 @@ if [ "$2" = show ]; then cat "$CODEX_HOME/thread.json"; else echo "$@" >> "$CODE
     delete queued.task.claimed
     save(home + '/thread.json', { thread: { ...thread, branch: 'parent', worktreePath: home } })
     await poll(active, 61, [queued])
-    assert.equal(active.task.monitor, undefined)
+    assert.equal(originDelay(active, at(61)).alert, true)
     await poll(queued, 1, [active])
     await poll(queued, 2, [active])
     assert.match(fs.readFileSync(log, 'utf8'), new RegExp('^thread send ' + threadId + ' .*pr-flow next.*\n$'))
