@@ -34,9 +34,20 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
       const bound = new Map()
       const roots = new Map()
       const expected = new Map()
+      const conflicts = new Set()
       const failures = []
       const incomplete = new Set()
       const unavailable = new Set()
+      function expectRegistration(identity) {
+        const first = expected.get(identity.root)
+        if (first && !sameRegistration(first, identity)) {
+          conflicts.add(identity.root)
+          incomplete.add(first.common)
+          incomplete.add(identity.common)
+          throw Error('Conflicting checkout registrations: ' + identity.root)
+        }
+        expected.set(identity.root, identity)
+      }
       async function sourceRoot(item, path, explicit = false) {
         if (!path || expired()) return
         const key = hash(JSON.stringify([item.key, path]))
@@ -46,8 +57,8 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
           const identity = await identify(path, cache)
           if (prior && !sameRegistration(prior.identity, identity) && !explicit)
             throw Error('Checkout identity changed: ' + path)
+          expectRegistration(identity)
           sources.set(key, { source: key, repo: item.repo, identity })
-          expected.set(identity.root, identity)
           return identity.root
         } catch (error) {
           if (prior) incomplete.add(prior.identity.common)
@@ -73,7 +84,7 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
         const pending = []
         for (const [root, owners] of roots) {
           if (expired()) break
-          if (attempted.has(root)) continue
+          if (attempted.has(root) || conflicts.has(root)) continue
           attempted.add(root)
           try {
             let prior = entries.get(root)
@@ -82,12 +93,13 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
               incomplete.add(expected.get(root).common)
               throw Error('Discovered checkout changed before lock')
             }
+            if (focused) for (const id of prior?.owners || []) owners.add(id)
             if (root === explicit && prior?.identity && (await retired(prior.identity))) {
-              await release(root, prior.reason, prior.identity)
+              await release(root, prior.reason, prior.identity, cache, prior.pending)
               prior = undefined
             }
-            if (focused) for (const id of prior?.owners || []) owners.add(id)
             const entry = {
+              ...prior,
               root,
               reason: prior?.reason || 'PR Flow watch ' + randomUUID(),
               owners: [...owners],
@@ -104,7 +116,23 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
         for (const entry of pending) {
           if (expired()) break
           try {
-            const status = await protect(entry.root, entry.reason, entry.identity, cache)
+            const status = await protect(entry.root, entry.reason, entry.identity, cache, () => {
+              entry.pending = true
+              persist()
+            })
+            if (entry.pending) {
+              delete entry.pending
+              persist()
+            }
+            if (entry.root === explicit && checkout) {
+              for (const pin of sources.values()) {
+                if (
+                  pin.identity.root === entry.root &&
+                  pin.identity.common === entry.identity.common
+                )
+                  pin.identity = entry.identity
+              }
+            }
             if (status === 'main') entries.delete(entry.root)
           } catch (error) {
             failures.push(entry.root + ' · ' + error.message)
@@ -115,9 +143,9 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
 
       async function discover(item, root, id, eligible) {
         if (!root || !item.branch || expired()) return
-        let source = entries.get(root)?.identity
+        const source = expected.get(root)
+        if (!source || conflicts.has(root)) return
         try {
-          source ??= await identify(root, cache)
           const path = await linkedBranch(root, item.branch, cache, source)
           if (!path) return
           const resolved = await canonical(path)
@@ -125,11 +153,10 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
           const target = await identify(resolved, cache)
           if (target.common !== source.common)
             throw Error('Discovered checkout belongs to another repository')
-          if (!expected.has(target.root)) expected.set(target.root, target)
+          expectRegistration(target)
           add(target.root, id)
         } catch (error) {
-          if (source) incomplete.add(source.common)
-          else if (item.repo) unavailable.add(item.repo)
+          incomplete.add(source.common)
           failures.push(item.key + ' · ' + error.message)
         }
       }
@@ -182,14 +209,29 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
       }
       await acquire()
       if (!focused) {
+        // Preserve only repository associations needed to retry deferred cleanup.
+        const deferred = new Map()
         for (const [key, pin] of sources) {
-          if (unavailable.has(pin.repo)) incomplete.add(pin.identity.common)
-          else if (!seen.has(key)) sources.delete(key)
+          if (unavailable.has(pin.repo)) {
+            const common = pin.identity.common
+            if (!deferred.has(common)) deferred.set(common, new Set())
+            deferred.get(common).add(pin.repo)
+          }
+          if (!seen.has(key)) sources.delete(key)
         }
         for (const [root, entry] of entries) {
-          if (roots.has(root) || incomplete.has(entry.identity?.common)) continue
+          const common = entry.identity?.common
+          const blocked = new Set(deferred.get(common))
+          for (const repo of entry.deferred || []) if (unavailable.has(repo)) blocked.add(repo)
+          if (blocked.size) {
+            entry.deferred = [...blocked]
+            continue
+          }
+          delete entry.deferred
+          if (roots.has(root) || incomplete.has(common)) continue
           try {
-            if (entry.identity) await release(root, entry.reason, entry.identity)
+            if (entry.identity)
+              await release(root, entry.reason, entry.identity, cache, entry.pending)
             entries.delete(root)
           } catch (error) {
             failures.push(root + ' · ' + error.message)

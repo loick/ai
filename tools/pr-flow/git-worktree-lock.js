@@ -201,6 +201,7 @@ export async function retired(identity) {
 // A crash can leave a pending token on a replacement registration. Index locked
 // registrations once per repository, including those whose checkouts are gone.
 async function recoveryInventory(common, cache) {
+  const deadline = Date.now() + 5000
   const paths = new Map()
   const dir = join(common, 'worktrees')
   if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return paths
@@ -209,6 +210,7 @@ async function recoveryInventory(common, cache) {
   try {
     for (let entry; (entry = entries.readSync());) {
       budget(cache)
+      check(Date.now() < deadline, 'Recovery deferred to watcher')
       if (!entry.isDirectory()) continue
       const admin = join(dir, entry.name)
       const id = adminStamp(admin)

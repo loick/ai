@@ -490,3 +490,117 @@ test('unrelated development branches skip target Git identification', async (t) 
     fs.unlinkSync(file)
   }
 })
+
+test('explicit adoption refreshes both direct and aliased sources of the same checkout', async () => {
+  const dir = home + '/shared-recreated'
+  const alias = dir + '-alias'
+  await git(root, 'worktree', 'add', '--detach', dir)
+  fs.symlinkSync(dir, alias)
+  const one = { key: 'acme/demo#24', root: dir, session: 'first' }
+  const two = { key: 'acme/demo#25', root: alias, session: 'second' }
+  for (const p of [one, two]) save(jobFile(p.key), p)
+  await syncWorktreeLocks()
+  await git(root, 'worktree', 'remove', '--force', '--force', dir)
+  await git(root, 'worktree', 'add', '--detach', dir)
+  await syncWorktreeLocks({ watch: one, checkout: dir })
+  fs.unlinkSync(jobFile(one.key))
+  await syncWorktreeLocks()
+  assert.equal((await locks()).length, 1)
+  fs.unlinkSync(jobFile(two.key))
+  await syncWorktreeLocks()
+  assert.deepEqual(await locks(), [])
+})
+
+test('missing sibling retains cleanup association without retaining completed source pins', async () => {
+  const job = { key: 'acme/demo#26', root: a, repo: 'acme/demo' }
+  save(jobFile(job.key), job)
+  await syncWorktreeLocks()
+  fs.unlinkSync(jobFile(job.key))
+  const file = state + '/work/unavailable.json'
+  save(file, { items: [{ key: 'acme/demo:missing', repo: job.repo, root: home + '/gone' }] })
+  try {
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(syncWorktreeLocks(), /missing/)
+      const records = JSON.parse(fs.readFileSync(state + '/worktree-locks.json'))
+      assert.equal(
+        records.some((e) => e.source),
+        false,
+      )
+      assert.equal((await locks()).length, 1)
+    }
+  } finally {
+    fs.unlinkSync(file)
+  }
+  await syncWorktreeLocks()
+  assert.deepEqual(await locks(), [])
+})
+
+test('a later source cannot replace an identity already discovered in this pass', async (t) => {
+  const dir = home + '/conflict'
+  await git(root, 'worktree', 'add', '-b', 'conflict', dir)
+  const file = state + '/work/conflict.json'
+  save(file, { items: [{ key: 'acme/demo:conflict', root: dir, session: 'parent' }] })
+  const original = fs.lstatSync
+  let reads = 0
+  t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    if (file === path.join(dir, '.git') && ++reads === 2) {
+      execFileSync('git', ['worktree', 'remove', dir], { cwd: root })
+      execFileSync('git', ['worktree', 'add', '-q', '--detach', dir], { cwd: root })
+    }
+    return original(file, ...args)
+  })
+  try {
+    await assert.rejects(
+      syncWorktreeLocks({
+        watch: { key: 'acme/demo#27', root, branch: 'conflict', session: 'parent' },
+      }),
+      /Conflicting checkout/,
+    )
+    assert.deepEqual(await locks(), [])
+  } finally {
+    fs.unlinkSync(file)
+  }
+  await syncWorktreeLocks()
+})
+
+test('primary checkout replacement during a pass cannot redirect branch discovery', async (t) => {
+  const dir = home + '/primary'
+  await git(home, 'init', dir)
+  const old = home + '/previous-primary'
+  const original = fs.lstatSync
+  let reads = 0
+  const key = 'acme/demo#28'
+  save(jobFile(key), { key, root: dir, branch: 'worker-a' })
+  t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    if (file === path.join(dir, '.git') && ++reads === 2) {
+      fs.renameSync(dir, old)
+      fs.symlinkSync(root, dir)
+    }
+    return original(file, ...args)
+  })
+  try {
+    await assert.rejects(syncWorktreeLocks(), /identity changed|checkout root|changed before lock/i)
+    assert.deepEqual(await locks(), [])
+  } finally {
+    fs.unlinkSync(jobFile(key))
+  }
+  await syncWorktreeLocks()
+})
+
+test('confirmed acquisitions stay confirmed when a replacement reuses the lock reason', async () => {
+  const dir = home + '/manual-replacement'
+  await git(root, 'worktree', 'add', '--detach', dir)
+  const key = 'acme/demo#29'
+  save(jobFile(key), { key, root: dir })
+  await syncWorktreeLocks()
+  const before = await locks()
+  assert.equal(before.length, 1)
+  await git(root, 'worktree', 'unlock', dir)
+  await git(root, 'worktree', 'remove', dir)
+  await git(root, 'worktree', 'add', '--detach', dir)
+  await git(root, 'worktree', 'lock', '--reason', before[0].slice('locked '.length), dir)
+  fs.unlinkSync(jobFile(key))
+  await syncWorktreeLocks()
+  assert.deepEqual(await locks(), before)
+  await git(root, 'worktree', 'unlock', dir)
+})
