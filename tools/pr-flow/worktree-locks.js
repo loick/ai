@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import { files, hash, locked, read, save, state, trackedPRs } from './store.js'
-import { identify, linkedBranch, protect, release, retired } from './git-worktree-lock.js'
+import {
+  identify,
+  linkedBranch,
+  protect,
+  release,
+  retired,
+  sameRegistration,
+} from './git-worktree-lock.js'
 
 const journal = state + '/worktree-locks.json'
 const unbound = (p) => hash('pr:' + p.key)
@@ -15,8 +22,12 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
   return locked(
     'worktree-locks',
     async () => {
-      const entries = new Map(read(journal, []).map((entry) => [entry.root, entry]))
-      const persist = () => save(journal, [...entries.values()])
+      const records = read(journal, [])
+      const entries = new Map(records.filter((e) => !e.source).map((e) => [e.root, e]))
+      // Source pins include aliases and primary checkouts. They never confer lock ownership.
+      const sources = new Map(records.filter((e) => e.source).map((e) => [e.source, e]))
+      const seen = new Set()
+      const persist = () => save(journal, [...entries.values(), ...sources.values()])
       const cache = new Map()
       cache.deadline = deadline
       const active = new Set()
@@ -25,7 +36,25 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
       const expected = new Map()
       const failures = []
       const incomplete = new Set()
-      let unknown = false
+      const unavailable = new Set()
+      async function sourceRoot(item, path, explicit = false) {
+        if (!path || expired()) return
+        const key = hash(JSON.stringify([item.key, path]))
+        seen.add(key)
+        const prior = sources.get(key)
+        try {
+          const identity = await identify(path, cache)
+          if (prior && !sameRegistration(prior.identity, identity) && !explicit)
+            throw Error('Checkout identity changed: ' + path)
+          sources.set(key, { source: key, repo: item.repo, identity })
+          expected.set(identity.root, identity)
+          return identity.root
+        } catch (error) {
+          if (prior) incomplete.add(prior.identity.common)
+          else if (item.repo) unavailable.add(item.repo)
+          failures.push(item.key + ' · ' + error.message)
+        }
+      }
       function expired() {
         if (Date.now() < deadline) return false
         if (!failures.includes('Protection deferred to watcher'))
@@ -49,12 +78,14 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
           try {
             let prior = entries.get(root)
             const identity = await identify(root, cache)
-            if (expected.has(root) && expected.get(root) !== identity.common) {
-              incomplete.add(expected.get(root))
+            if (expected.has(root) && !sameRegistration(expected.get(root), identity)) {
+              incomplete.add(expected.get(root).common)
               throw Error('Discovered checkout changed before lock')
             }
-            if (root === explicit && prior?.identity && (await retired(prior.identity)))
+            if (root === explicit && prior?.identity && (await retired(prior.identity))) {
+              await release(root, prior.reason, prior.identity)
               prior = undefined
+            }
             if (focused) for (const id of prior?.owners || []) owners.add(id)
             const entry = {
               root,
@@ -89,14 +120,16 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
           source ??= await identify(root, cache)
           const path = await linkedBranch(root, item.branch, cache, source)
           if (!path) return
-          const target = await identify(path, cache)
+          const resolved = await canonical(path)
+          if (!eligible && !entries.has(resolved) && !roots.has(resolved)) return
+          const target = await identify(resolved, cache)
           if (target.common !== source.common)
             throw Error('Discovered checkout belongs to another repository')
-          expected.set(target.root, source.common)
-          if (eligible || entries.has(target.root) || roots.has(target.root)) add(target.root, id)
+          if (!expected.has(target.root)) expected.set(target.root, target)
+          add(target.root, id)
         } catch (error) {
           if (source) incomplete.add(source.common)
-          else unknown = true
+          else if (item.repo) unavailable.add(item.repo)
           failures.push(item.key + ' · ' + error.message)
         }
       }
@@ -108,11 +141,14 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
           const id = owner(p)
           active.add(id)
           if (p.session) bound.set(unbound(p), id)
-          const root = await canonical(checkout || p.root)
+          const root = await sourceRoot(p, checkout || p.root, !!checkout)
           add(root, id)
           if (focused) await acquire(root)
           if (checkout) continue
-          for (const path of p.protectedRoots || []) add(await canonical(path), id)
+          for (const path of p.protectedRoots || []) {
+            if (expired()) break
+            add(await sourceRoot(p, path), id)
+          }
           await discover(p, root, id, true)
         }
       }
@@ -129,7 +165,7 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
             if (watch && !watching.has(id)) continue
             active.add(id)
             const eligible = watching.has(id) || previousOwners.has(id)
-            const root = await canonical(item.root)
+            const root = await sourceRoot(item, item.root)
             // Sharing the primary checkout alone never grants ownership of its siblings.
             if (eligible || entries.has(root)) add(root, id)
             await discover(item, root, id, eligible)
@@ -145,7 +181,11 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
         }
       }
       await acquire()
-      if (!focused && !unknown) {
+      if (!focused) {
+        for (const [key, pin] of sources) {
+          if (unavailable.has(pin.repo)) incomplete.add(pin.identity.common)
+          else if (!seen.has(key)) sources.delete(key)
+        }
         for (const [root, entry] of entries) {
           if (roots.has(root) || incomplete.has(entry.identity?.common)) continue
           try {

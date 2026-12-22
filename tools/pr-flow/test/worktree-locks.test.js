@@ -1,6 +1,7 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -383,12 +384,109 @@ test('a completed lock still reports deferred discovery after a deadline', async
   const lock = path.join((await identify(a)).admin, 'locked')
   const now = Date.now()
   t.mock.method(Date, 'now', () => now + (fs.existsSync(lock) ? 6000 : 0))
+  let lookups = 0
+  const protectedRoots = [
+    {
+      toJSON() {
+        lookups++
+        return b
+      },
+    },
+  ]
   await assert.rejects(
-    syncWorktreeLocks({ watch: { key: 'acme/demo#19', root: a, branch: 'worker-b' } }),
+    syncWorktreeLocks({
+      watch: { key: 'acme/demo#19', root: a, branch: 'worker-b', protectedRoots },
+    }),
     /deferred/,
   )
   assert.equal((await locks()).length, 1)
   t.mock.restoreAll()
+  assert.equal(lookups, 0)
   await syncWorktreeLocks()
   assert.deepEqual(await locks(), [])
+})
+
+test('a missing development checkout cannot prevent cleanup in another repository', async () => {
+  const key = 'acme/demo#20'
+  save(jobFile(key), { key, root: a, repo: 'acme/demo' })
+  await syncWorktreeLocks()
+  assert.equal((await locks()).length, 1)
+  fs.unlinkSync(jobFile(key))
+  const file = state + '/work/missing.json'
+  save(file, {
+    items: [{ key: 'other/app:gone', repo: 'other/app', root: home + '/gone', branch: 'gone' }],
+  })
+  try {
+    await assert.rejects(syncWorktreeLocks(), /other\/app:gone/)
+    assert.deepEqual(await locks(), [])
+  } finally {
+    fs.unlinkSync(file)
+  }
+})
+
+test('retargeting a watch alias cannot transfer protection', async () => {
+  const alias = home + '/retarget'
+  fs.symlinkSync(a, alias)
+  const key = 'acme/demo#21'
+  save(jobFile(key), { key, root: alias })
+  await syncWorktreeLocks()
+  const before = await locks()
+  assert.equal(before.length, 1)
+  fs.unlinkSync(alias)
+  fs.symlinkSync(b, alias)
+  await assert.rejects(syncWorktreeLocks(), /identity changed/)
+  assert.deepEqual(await locks(), before)
+  fs.unlinkSync(jobFile(key))
+  await syncWorktreeLocks()
+})
+
+test('replacing a primary checkout cannot redirect discovery', async () => {
+  const key = 'acme/demo#22'
+  const main = home + '/source'
+  await git(home, 'init', main)
+  save(jobFile(key), { key, root: main, branch: 'worker-a' })
+  await syncWorktreeLocks()
+  fs.renameSync(main, main + '-old')
+  fs.symlinkSync(root, main)
+  await assert.rejects(syncWorktreeLocks(), /identity changed/)
+  assert.deepEqual(await locks(), [])
+  fs.unlinkSync(jobFile(key))
+  await syncWorktreeLocks()
+})
+
+test('a registration recreated in the same repository between discovery and acquisition is rejected', async (t) => {
+  const dir = home + '/swap'
+  await git(root, 'worktree', 'add', '-b', 'swap', dir)
+  const original = fs.lstatSync
+  let reads = 0
+  t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    if (file === path.join(dir, '.git') && ++reads === 2) {
+      execFileSync('git', ['worktree', 'remove', dir], { cwd: root })
+      execFileSync('git', ['worktree', 'add', '-q', '--detach', dir], { cwd: root })
+    }
+    return original(file, ...args)
+  })
+  await assert.rejects(
+    syncWorktreeLocks({ watch: { key: 'acme/demo#23', root, branch: 'swap' } }),
+    /changed before lock/,
+  )
+  assert.deepEqual(await locks(), [])
+  await syncWorktreeLocks()
+})
+
+test('unrelated development branches skip target Git identification', async (t) => {
+  const file = state + '/work/unrelated.json'
+  save(file, { items: [{ key: 'acme/demo:worker-b', root, branch: 'worker-b', session: 'other' }] })
+  const original = fs.lstatSync
+  let lookups = 0
+  t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    if (file === path.join(b, '.git')) lookups++
+    return original(file, ...args)
+  })
+  try {
+    await syncWorktreeLocks()
+    assert.equal(lookups, 0)
+  } finally {
+    fs.unlinkSync(file)
+  }
 })
