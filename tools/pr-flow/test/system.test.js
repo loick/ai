@@ -12,7 +12,7 @@ const { run, git, save, read, config, defaults, state, configDir, claim, files }
 const { plan, route, synthesize, infer } = await import('../review.js')
 process.env.CODEX_THREAD_ID = 'origin-session'
 delete process.env.CLAUDE_CODE_SESSION_ID
-const { ready, fingerprint } = await import('../github.js')
+const { ready, fingerprint, snapshot: readSnapshot } = await import('../github.js')
 const { insights } = await import('../history.js')
 const { jobFile } = await import('../watcher.js')
 const bin = fileURLToPath(new URL('../cli.js', import.meta.url))
@@ -55,7 +55,11 @@ mock(
 fs.appendFileSync(dir+'/calls',args.slice(0,2).join(' ')+'\\n')
 if(args[0]==='api'){
  if(args[3].startsWith('query=mutation')){log({data:{}})}
- else log({data:{viewer:{login:'me'},repository:{mergeQueue:null,pullRequest:read('pr')}}})
+ else {
+   const number=args.find(arg=>arg.startsWith('number='))?.slice(7)
+   const pr=fs.existsSync(dir+'/pr-'+number+'.json')?read('pr-'+number):read('pr')
+   log({data:{viewer:{login:'me'},repository:{mergeQueue:null,pullRequest:pr}}})
+ }
 }else if(args[0]==='run'&&args[1]==='list')log(read('pr').greenBase===args[3]?[]:[{databaseId:42,workflowName:'CI',conclusion:'failure'}])
 else if(args[0]==='run'&&args[1]==='view')console.log('unrelated')
 else if(args[1]==='view')log(read('pr'))
@@ -150,6 +154,134 @@ test('merge gate pins base and head and blocks dissent', () => {
 })
 const empty = { nodes: [], totalCount: 0 }
 const key = 'acme/demo#42'
+const foreign = (...args) => run(process.execPath, [bin, ...args], {
+  cwd: root,
+  env: { ...process.env, CODEX_THREAD_ID: 'other-session' },
+})
+function queueCorrection(job, created) {
+  job.task = {
+    created, requests: [], answers: [], head: job.snapshot.head,
+    events: [{ id: 'report', source: 'bot', body: 'Review complete' }],
+    revision: fingerprint(job.snapshot),
+  }
+  job.status = 'waiting-for-origin'
+  save(jobFile(job.key), job)
+}
+
+async function parallelCorrections() {
+  const keys = [91, 92, 93].map((n) => 'acme/demo#' + n)
+  const workers = ['child/a', 'child/b', 'child/c']
+  const assignments = []
+  for (const [i, id] of keys.entries()) {
+    const number = 91 + i
+    const branch = 'topic-' + number
+    const cwd = temp + '/' + branch
+    await git(root, 'worktree', 'add', '-b', branch, cwd)
+    save(temp + '/pr-' + number + '.json', { ...read(temp + '/pr.json'), headRefName: branch })
+    await run(process.execPath, [bin, 'watch', String(number), '--worker', workers[i]], { cwd })
+    assignments.push({ key: id, worker: workers[i], root: fs.realpathSync(cwd), branch })
+    queueCorrection(read(jobFile(id)), i)
+  }
+  const tasks = await Promise.all(keys.map(() => json('next', '--unclaimed')))
+  assert.deepEqual(tasks.map((t) => t.key).sort(), keys)
+  for (const { key, worker, root, branch } of tasks)
+    assert.deepEqual({ key, worker, root, branch }, assignments[keys.indexOf(key)])
+  assert.equal((await json('next', '--unclaimed')).task, null)
+  assert.deepEqual((await json('checkpoint')).claimed, keys)
+  const stalled = read(jobFile(keys[0]))
+  stalled.task.lastActivity = Date.now() - 3600000
+  stalled.task.monitor = { since: stalled.task.lastActivity, reason: 'Worker activity unconfirmed' }
+  save(jobFile(stalled.key), stalled)
+  assert.equal((await json('next')).key, stalled.key)
+  assert.equal((await json('next', stalled.key)).key, stalled.key)
+  assert.deepEqual(read(jobFile(stalled.key)), stalled)
+  for (const k of keys) await cli('decide', k, '1', 'answer', 'Handled ' + k)
+  const siblings = keys.slice(1).map((k) => read(jobFile(k)))
+  for (const sibling of siblings)
+    assert.deepEqual(sibling.task.answers, [{ decision: 'answer', body: 'Handled ' + sibling.key }])
+  await cli('done', keys[0], 'answer', 'No changes needed')
+  assert.deepEqual(keys.slice(1).map((k) => read(jobFile(k))), siblings)
+  assert.deepEqual((await json('checkpoint')).claimed, keys.slice(1))
+  const pr = read(temp + '/pr-91.json')
+  const later = read(jobFile(keys[0]))
+  save(temp + '/pr-91.json', { ...pr, headRefOid: 'a'.repeat(40) })
+  later.snapshot = await readSnapshot(later)
+  queueCorrection(later, 4)
+  const next = await json('next', '--unclaimed')
+  assert.equal(next.worker, workers[0])
+  assert.notEqual(next.head, pr.headRefOid)
+  save(temp + '/pr-91.json', pr)
+
+  const id = keys[2]
+  assert.ok(read(jobFile(id)).task.claimId)
+  const hidden = JSON.parse(await foreign('show', id))
+  assert.equal(hidden.task.claimId, undefined)
+  assert.equal(hidden.worker, undefined)
+  assert.equal(hidden.session, undefined)
+  const explicit = JSON.parse(await run(process.execPath, [bin, 'show', id, '--session', 'origin-session'], {
+    cwd: root, env: { ...process.env, CODEX_THREAD_ID: '' },
+  }))
+  assert.equal(explicit.task.claimId, undefined)
+  assert.equal(explicit.worker, undefined)
+  assert.equal(explicit.session, undefined)
+  assert.equal(JSON.parse(await foreign('next', id)).task, null)
+  await assert.rejects(foreign('bind', id, '--worker', 'new'), /another session/)
+  await assert.rejects(cli('bind', id, '--worker', 'new'), /already linked/)
+  const replace = ['bind', id, '--worker', 'new', '--replace-worker']
+  await assert.rejects(cli(...replace, workers[0]), /Worker changed/)
+  const verify = ['next', id, '--verify', tasks.find((t) => t.key === id).claimToken]
+  const before = read(jobFile(id))
+  before.budget.started = Date.now() - (config().review.max_minutes + 1) * 60000
+  save(jobFile(id), before)
+  assert.deepEqual(await json(...verify), { verified: true, key: id })
+  await assert.rejects(foreign(...verify), /Claim changed/)
+  assert.deepEqual(read(jobFile(id)), before)
+  for (const [delta, error] of [
+    [{ requests: ['new instruction'] }, /New owner request/],
+    [{ pendingPush: 'a'.repeat(40) }, /uncertain remote write/],
+    [{ replyInProgress: 'report' }, /uncertain remote write/],
+  ]) {
+    const updated = { ...before, ...delta }
+    save(jobFile(id), updated)
+    await assert.rejects(cli(...verify), error)
+    assert.deepEqual(read(jobFile(id)), updated)
+  }
+  before.budget.started = Date.now()
+  save(jobFile(id), before)
+  await cli(...replace, workers[2])
+  await assert.rejects(cli(...verify), /Claim changed/)
+  const replacement = await json('next', id)
+  assert.equal(replacement.worker, 'new')
+  const remove = ['bind', id, '--remove-worker']
+  await assert.rejects(foreign(...remove, 'new'), /another session/)
+  await assert.rejects(cli(...remove, workers[2]), /Worker changed/)
+  await cli(...remove, 'new')
+  assert.equal((await json('show', id)).worker, undefined)
+  await cli('bind', id, '--worker', 'new')
+  const rebound = await json('next', id)
+  assert.notEqual(rebound.claimToken, replacement.claimToken)
+
+  const stale = ['next', id, '--verify', rebound.claimToken]
+  await cli('release', id)
+  await assert.rejects(cli(...stale), /Claim changed/)
+  queueCorrection(read(jobFile(id)), 5)
+  const pending = read(jobFile(id))
+  await assert.rejects(cli(...stale), /Claim changed/)
+  assert.deepEqual(read(jobFile(id)), pending)
+  const reclaimed = await json('next', id)
+  assert.notEqual(reclaimed.claimToken, rebound.claimToken)
+  await assert.rejects(cli(...stale), /Claim changed/)
+  const changed = read(jobFile(id))
+  changed.snapshot.head = 'b'.repeat(40)
+  save(jobFile(id), changed)
+  await assert.rejects(cli('next', id, '--verify', reclaimed.claimToken), /Revision changed/)
+  assert.deepEqual(read(jobFile(id)), changed)
+  for (const assignment of assignments) {
+    await cli('unwatch', assignment.key)
+    await git(root, 'worktree', 'remove', assignment.root)
+  }
+}
+
 test('real local Git with fake GitHub and agents, from review through archival', async () => {
   await git(root, 'init', '-b', 'main')
   await git(root, 'config', 'user.email', 'fixture@example.test')
@@ -218,9 +350,24 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await assert.rejects(cli('create', '--title', 'Example'), /Linear MCP/)
   assert.equal(await git(remote, 'branch', '--list', 'topic'), '')
   const body = '[Ticket](https://linear.app/acme/issue/DEV-12)'
-  assert.match(await cli('create', '--title', 'Example', '--body', body), /pull\/42/)
+  const create = ['create', '--title', 'Example', '--body', body, '--worker']
+  await assert.rejects(cli(...create, 'bad handle'), /printable worker/)
+  await assert.rejects(foreign('begin', batch[0].id, '--branch', 'topic'), /another session/)
+  await assert.rejects(foreign(...create, 'worker-a'), /another session/)
+  await assert.rejects(foreign('watch', '42', '--worker', 'worker-a'), /another session/)
+  await assert.rejects(foreign(...create.slice(0, -1), '--session', 'other-session'), /another session/)
+  await assert.rejects(foreign('watch', '42', '--session', 'other-session'), /another session/)
+  await assert.rejects(foreign('bind', key, '--worker', 'intruder'), /Unknown PR/)
+  assert.equal(await git(remote, 'branch', '--list', 'topic'), '')
+  assert.doesNotMatch(fs.readFileSync(temp + '/calls', 'utf8'), /pr create/)
+  assert.match(await cli(...create, 'worker-a'), /pull\/42/)
+  assert.equal((await json('show', key)).worker, 'worker-a')
   await cli('watch', '42')
+  await assert.rejects(cli('watch', '42', '--worker', 'other'), /already linked/)
   assert.equal((await json('review', '--pr', '42')).source, 'watcher')
+  await cli('config', 'set', 'history.enabled', 'false')
+  await parallelCorrections()
+  await cli('config', 'set', 'history.enabled', 'true')
   const afterPublish = await json('status', '--json')
   assert.equal(afterPublish.prs.length, 1)
   assert.equal(afterPublish.prs[0].initiative, 'endpoints')
@@ -251,6 +398,7 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.deepEqual((await json('checkpoint')).origin, [key])
   await assert.rejects(cli('next', '--session', 'wrong'), /differs/)
   const conflictTask = await json('next')
+  assert.equal(conflictTask.worker, 'worker-a')
   assert.equal(conflictTask.head, head)
   assert.equal(conflictTask.integration, 'conflict')
   assert.equal(conflictTask.base, base)
@@ -506,7 +654,7 @@ else process.exit(require('node:child_process').spawnSync(${JSON.stringify(realG
   assert.equal(insights({ org: 'other' }).prs, 0)
   assert.doesNotMatch(
     fs.readFileSync(files(state + '/history')[0], 'utf8'),
-    /please inspect|Not appropriate|Value is required/,
+    /worker-a|please inspect|Not appropriate|Value is required/,
   )
 })
 test('repeatable installation provides the local pr workflow in both hosts', async () => {

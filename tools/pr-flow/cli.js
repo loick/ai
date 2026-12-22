@@ -2,7 +2,8 @@
 import fs from 'node:fs'
 import { incident } from './diagnostics.js'
 import { recovering, withRecovery } from './recovery.js'
-import { handleTask, nextTask, resetBudget, sessionFor, waitForWork } from './origin.js'
+import { originSession } from './progress.js'
+import { bindOrigin, handleTask, nextTask, resetBudget, sessionFor, waitForWork } from './origin.js'
 import { githubWriteStatus, resetBackoff } from './github-writes.js'
 import { originDelay } from './origin-monitor.js'
 import { renderBoard, worktreeLookup } from './board.js'
@@ -44,11 +45,11 @@ import { restack } from './corrections.js'
 import { migrateMemory } from './memory.js'
 import { sync, insights, recall, remember } from './history.js'
 const options = {}
-for (const key of 'pr timeout lesson reproduced rejection miss repo org company since base branch author intent title body mode session initiative stack trunk directory storage strategy provider'.split(
+for (const key of 'pr timeout lesson reproduced rejection miss repo org company since base branch author intent title body mode session worker replace-worker remove-worker verify initiative stack trunk directory storage strategy provider'.split(
   ' ',
 ))
   options[key] = { type: 'string' }
-for (const key of 'json plan again approve config effective once planned details interactive non-interactive'.split(
+for (const key of 'json unclaimed plan again approve config effective once planned details interactive non-interactive'.split(
   ' ',
 ))
   options[key] = { type: 'boolean' }
@@ -59,8 +60,10 @@ const {
 const help = `pr-flow
   board [--once] [--planned] [--details]   Live dashboard · q to exit
   status [--json]    Snapshot of PRs, agents and blockers
-  next | wait [--initiative NAME] [--timeout SECONDS]    One queue per original session
-  bind OWNER/REPO#N | release OWNER/REPO#N
+  next [OWNER/REPO#N] [--unclaimed] | next OWNER/REPO#N --verify TOKEN
+  wait [--initiative NAME] [--timeout SECONDS]    One queue per original session
+  bind OWNER/REPO#N [--worker HANDLE [--replace-worker OLD] | --remove-worker OLD]
+  release OWNER/REPO#N
   decide OWNER/REPO#N NUMBER apply|answer|reject "Reply or internal note" [--reproduced "Test or trace"]
     [--rejection false-positive|duplicate|out-of-scope|preference|other] [--miss TOPIC]
   done OWNER/REPO#N SHA|answer|retry "Reason" [--lesson TEXT]
@@ -77,8 +80,8 @@ const help = `pr-flow
          [--plan] [--again] [--strategy balanced|economy|thorough] [--provider NAME]
   dismiss ID REASON [--base REF]
   create --title TEXT [--body TEXT] [--intent TEXT] [--author NAME] [--mode draft|ready|auto-merge]
-         [--initiative NAME] [--base REF] [--stack owner/repo#N]
-  watch NUMBER [--intent TEXT] [--session ID] [--mode MODE]
+         [--initiative NAME] [--base REF] [--stack owner/repo#N] [--session ID] [--worker HANDLE]
+  watch NUMBER [--intent TEXT] [--session ID] [--mode MODE] [--worker HANDLE]
   start | stop | tick | checkpoint
   reset-backoff    Clear consecutive GitHub write limits, keep current pause and hourly usage
   ack-human OWNER/REPO#N    Mark displayed standalone human comments as read locally
@@ -196,9 +199,7 @@ async function control(key) {
       if (['decide', 'done', 'release'].includes(cmd))
         return handleTask(p, sessionFor(opt.session), cmd, args, persist, opt)
       if (cmd === 'bind') {
-        const session = sessionFor(opt.session)
-        check(!p.session || p.session === session, 'PR already belongs to another session')
-        p.session = session
+        bindOrigin(p, opt)
         persist(p)
         return 'Linked to current session'
       }
@@ -305,6 +306,18 @@ async function control(key) {
   )
 }
 async function main() {
+  if (opt.worker !== undefined) {
+    check(['create', 'watch', 'bind'].includes(cmd), 'Use --worker with create, watch or bind')
+    check(/^[!-~]{1,256}$/.test(opt.worker), 'Expected a printable worker handle without spaces')
+    opt.session = sessionFor(opt.session)
+  }
+  if (opt['replace-worker'] !== undefined)
+    check(cmd === 'bind' && opt.worker, 'Use bind --worker with --replace-worker')
+  if (opt['remove-worker'] !== undefined)
+    check(cmd === 'bind' && !opt.worker && opt['remove-worker'], 'Use bind --remove-worker OLD alone')
+  if (opt.verify !== undefined)
+    check(cmd === 'next' && arg && opt.verify && !opt.unclaimed, 'Use next OWNER/REPO#N --verify TOKEN')
+  if (opt.unclaimed) check(cmd === 'next', 'Use --unclaimed with next')
   if (opt.initiative !== undefined) opt.initiative = check(opt.initiative.trim(), 'Provide --initiative')
   if (cmd === 'init') {
     return initialize(opt)
@@ -318,7 +331,13 @@ async function main() {
       if (arg === 'set') return setConfig(args[0], args.slice(1).join(' '), opt.repo)
       return config(opt.repo || (await current().catch(() => null))?.repo)
     case 'next':
-      return nextTask(list, jobFile, persist, sessionFor(opt.session))
+      check(!args.length && (arg === undefined || /^[a-z0-9-]+\/[a-z0-9_.-]+#[1-9]\d*$/i.test(arg)),
+        'Expected next [OWNER/REPO#N]')
+      return nextTask(list, jobFile, persist, sessionFor(opt.session), {
+        key: arg?.toLowerCase(),
+        unclaimed: opt.unclaimed,
+        verify: opt.verify,
+      })
     case 'wait':
       return waitForWork(
         list,
@@ -399,7 +418,16 @@ async function main() {
           .join('\n') || 'No recorded activity'
       )
     }
-    if (cmd === 'show') return check(read(jobFile(key)) || recall(key), 'Unknown PR')
+    if (cmd === 'show') {
+      const p = check(read(jobFile(key)) || recall(key), 'Unknown PR')
+      const session = originSession()
+      if (!session || session !== p.session) {
+        delete p.session
+        delete p.worker
+        if (p.task) delete p.task.claimId
+      }
+      return p
+    }
     return withRecovery(key, () => control(key))
   }
   const ctx = await current()
