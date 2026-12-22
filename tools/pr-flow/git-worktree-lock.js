@@ -160,11 +160,13 @@ function inspect(identity, reason, remove = false) {
   }
 }
 
-export async function protect(root, reason, identity, cache) {
+export async function protect(root, reason, identity, cache, beforeLock) {
   validate(reason)
   const current = await verified(root, cache, identity)
   const status = inspect(current, reason)
   if (status) return status
+  budget(cache)
+  beforeLock?.()
   await git(cache, current.common, 'worktree', 'lock', '--reason', reason, current.root)
   // Git selects a registration by path. A replacement can win the race with lock.
   if (adminStamp(current.admin) === current.stamp && inspect(current, reason) === 'owned')
@@ -196,26 +198,55 @@ export async function retired(identity) {
   return current !== registration(identity)
 }
 
-export async function release(root, reason, identity) {
+// A crash can leave a pending token on a replacement registration. Index locked
+// registrations once per repository, including those whose checkouts are gone.
+async function recoveryInventory(common, cache) {
+  const paths = new Map()
+  const dir = join(common, 'worktrees')
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return paths
+  check((await realpath(dir)) === dir, 'Invalid worktree directory')
+  const entries = fs.opendirSync(dir)
+  try {
+    for (let entry; (entry = entries.readSync());) {
+      budget(cache)
+      if (!entry.isDirectory()) continue
+      const admin = join(dir, entry.name)
+      const id = adminStamp(admin)
+      if (!id || !fs.lstatSync(join(admin, 'locked'), { throwIfNoEntry: false })?.isFile()) continue
+      const path = backlink(admin)
+      if (!paths.has(path)) paths.set(path, [])
+      paths.get(path).push({ common, admin, stamp: id })
+    }
+  } finally {
+    entries.closeSync()
+  }
+  return paths
+}
+
+export async function release(root, reason, identity, cache = new Map(), pending = false) {
   validate(reason)
-  const current = identity ?? (await identify(root))
+  budget(cache)
+  const current = identity ?? (await identify(root, cache))
   if (current.admin === current.common) return
-  if (!(await retired(current))) {
+  const gone = await retired(current)
+  budget(cache)
+  if (!gone) {
     inspect(current, reason, true)
     return
   }
+  if (!pending) return
 
-  // A crash between Git locking a replacement and verification leaves the old
-  // identity in the journal. Recover by token and backlink, even after deletion.
-  const { common } = current
-  const dir = join(common, 'worktrees')
-  if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return
-  check((await realpath(dir)) === dir, 'Invalid worktree directory')
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
-    const admin = join(dir, entry.name)
-    const candidate = { common, admin, stamp: adminStamp(admin) }
-    if (!candidate.stamp || inspect(candidate, reason) !== 'owned') continue
-    if (backlink(admin) === join(current.root, '.git')) inspect(candidate, reason, true)
+  const key = 'recovery:' + current.common
+  if (!cache.has(key)) cache.set(key, recoveryInventory(current.common, cache))
+  const paths = await cache.get(key)
+  budget(cache)
+  const path = join(current.root, '.git')
+  for (const candidate of paths.get(path) || []) {
+    budget(cache)
+    check(
+      adminStamp(candidate.admin) === candidate.stamp && backlink(candidate.admin) === path,
+      'Worktree registration changed during recovery',
+    )
+    inspect(candidate, reason, true)
   }
 }

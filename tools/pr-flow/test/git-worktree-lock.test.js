@@ -269,10 +269,71 @@ test('release recovers a misplaced token after a crash only at the original chec
   for (const path of [linked, other]) worktree('lock', '--reason', reason, path)
   rmSync(linked, { recursive: true })
   fs.renameSync(main, main + '.offline')
-  await assert.rejects(release(linked, reason, original))
+  await assert.rejects(release(linked, reason, original, new Map(), true))
   fs.renameSync(main + '.offline', main)
-  await release(linked, reason, original)
+  await release(linked, reason, original, new Map(), true)
   assert.deepEqual(locks(), ['locked ' + reason])
   worktree('unlock', other)
+  assert.deepEqual(locks(), [])
+})
+
+test('only new Git lock writes trigger the synchronous journal callback', async (t) => {
+  const { main, linked, worktree, locks } = fixture(t)
+  let calls = 0
+  function beforeLock() {
+    assert.deepEqual(locks(), [])
+    calls++
+  }
+  await protect(main, reason, undefined, undefined, beforeLock)
+  await assert.rejects(
+    protect(linked, reason, undefined, undefined, () => {
+      throw Error('journal failed')
+    }),
+    /journal failed/,
+  )
+  assert.deepEqual(locks(), [])
+  await protect(linked, reason, undefined, undefined, beforeLock)
+  await protect(linked, reason, undefined, undefined, beforeLock)
+  worktree('unlock', linked)
+  worktree('lock', linked)
+  await protect(linked, reason, undefined, undefined, beforeLock)
+  assert.equal(calls, 1)
+})
+
+test('a confirmed lock never releases a matching manual lock restored on a replacement', async (t) => {
+  const { linked, worktree, locks } = fixture(t)
+  const original = await identify(linked)
+  await protect(linked, reason, original)
+  worktree('unlock', linked)
+  worktree('remove', linked)
+  worktree('add', '-q', '--detach', linked)
+  worktree('lock', '--reason', reason, linked)
+  await release(linked, reason, original)
+  assert.deepEqual(locks(), ['locked ' + reason])
+})
+
+test('pending recovery aborts on timeout and shares one inventory on retry', async (t) => {
+  const { base, linked, worktree, locks } = fixture(t)
+  const other = join(base, 'other')
+  worktree('add', '-q', '--detach', other)
+  const originals = await Promise.all([identify(linked), identify(other)])
+  for (const { root } of originals) {
+    worktree('remove', root)
+    worktree('add', '-q', '--detach', root)
+    worktree('lock', '--reason', reason, root)
+  }
+  const expired = new Map()
+  const open = fs.opendirSync
+  let scans = 0
+  t.mock.method(fs, 'opendirSync', (...args) => {
+    scans++
+    expired.deadline = 0
+    return open(...args)
+  })
+  await assert.rejects(release(linked, reason, originals[0], expired, true), /deferred/)
+  assert.equal(locks().length, 2)
+  const retry = new Map()
+  for (const identity of originals) await release(identity.root, reason, identity, retry, true)
+  assert.equal(scans, 2)
   assert.deepEqual(locks(), [])
 })
