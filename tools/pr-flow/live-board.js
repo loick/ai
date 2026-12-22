@@ -1,5 +1,5 @@
 import { emitKeypressEvents } from 'node:readline'
-import { renderBoard } from './board.js'
+import { renderBoard, worktreeLookup } from './board.js'
 
 // Only write visible rows. A trailing newline on the last row scrolls the terminal.
 export function frame(data, view, output) {
@@ -29,13 +29,23 @@ export function frame(data, view, output) {
   return '\x1b[H' + [...page, footer].map((line) => '\x1b[2K' + line).join('\r\n')
 }
 
-export function liveBoard(read, opt, input = process.stdin, output = process.stdout) {
+export function liveBoard(
+  read,
+  opt,
+  input = process.stdin,
+  output = process.stdout,
+  lookup = worktreeLookup(),
+) {
   const view = { offset: 0, showPlan: !!opt.planned, details: !!opt.details }
   return new Promise((resolve, reject) => {
     const raw = input.isRaw
     const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
+    let previous
+    let refreshing = false
+    const controller = new AbortController()
     let timer
     function close(error) {
+      controller.abort()
       clearInterval(timer)
       output.off('resize', draw)
       for (const signal of signals) process.off(signal, quit)
@@ -51,9 +61,19 @@ export function liveBoard(read, opt, input = process.stdin, output = process.std
     function quit() {
       close()
     }
+    async function refresh() {
+      draw()
+      if (controller.signal.aborted || refreshing) return
+      refreshing = true
+      const changed = await lookup.refresh(controller.signal)
+      refreshing = false
+      if (changed && !controller.signal.aborted) draw()
+    }
     function draw() {
       try {
-        output.write(frame(read(), view, output))
+        const next = frame(read(lookup), view, output)
+        if (next !== previous) output.write(next)
+        previous = next
       } catch (error) {
         close(error)
       }
@@ -85,7 +105,7 @@ export function liveBoard(read, opt, input = process.stdin, output = process.std
     for (const signal of signals) process.on(signal, quit)
     output.on('resize', draw)
     output.write('\x1b[?1049h\x1b[?25l\x1b[2J')
-    timer = setInterval(draw, 3000)
-    draw()
+    timer = setInterval(refresh, 3000)
+    refresh()
   })
 }

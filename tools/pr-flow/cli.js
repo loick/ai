@@ -5,7 +5,7 @@ import { recovering, withRecovery } from './recovery.js'
 import { handleTask, nextTask, resetBudget, sessionFor, waitForWork } from './origin.js'
 import { githubWriteStatus, resetBackoff } from './github-writes.js'
 import { originDelay } from './origin-monitor.js'
-import { renderBoard } from './board.js'
+import { renderBoard, worktreeLookup } from './board.js'
 import { setLimit, planWork, begin, dropWork, workRows, stage } from './work.js'
 import { initialize } from './init.js'
 import { randomUUID } from 'node:crypto'
@@ -97,13 +97,13 @@ function pendingOperation(p) {
   return 'GitHub connection'
 }
 
-function rows() {
+function rows(resolveWorktree) {
   const queue = files(state + '/queue')
     .map((f) => read(f))
     .filter((t) => t && alive(t.pid))
   const tracked = list()
   return {
-    ...workRows(tracked, queue),
+    ...workRows(tracked, queue, Date.now(), resolveWorktree),
     githubWrites: githubWriteStatus(),
     lastMerge: read(state + '/last-merge.json'),
     watcher: running(),
@@ -122,6 +122,7 @@ function rows() {
       key: p.key,
       url: p.url,
       title: p.snapshot?.title,
+      worktree: resolveWorktree?.(p.root, p.branch),
       status: p.missingSince && !p.block ? 'missing-worktree' : p.status,
       draft: p.snapshot?.draft,
       mergeQueue: p.snapshot?.mergeQueue ?? null,
@@ -170,6 +171,7 @@ function rows() {
       ),
       loopReason: p.loopReason,
       budgetReached: p.budgetReached,
+      paused: p.paused,
       blockKind: p.block ? p.blockKind : null,
       mode: p.mode,
       block: p.block,
@@ -180,8 +182,11 @@ function rows() {
     queue,
   }
 }
-function display() {
-  console.log(renderBoard(rows(), { showPlan: opt.planned, details: opt.details }))
+async function display() {
+  const lookup = worktreeLookup()
+  rows(lookup)
+  await lookup.refresh()
+  console.log(renderBoard(rows(lookup), { showPlan: opt.planned, details: opt.details }))
 }
 async function control(key) {
   return locked(

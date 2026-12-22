@@ -1,6 +1,9 @@
 import { test } from 'node:test'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import assert from 'node:assert/strict'
-import { renderBoard } from '../board.js'
+import { renderBoard, worktreeLookup } from '../board.js'
 
 const url = 'https://github.com/stocklineapp/website/pull/9415'
 const data = {
@@ -263,4 +266,346 @@ test('one shared GitHub cooldown for multiple waiting PRs', () => {
   assert.match(text, /GitHub rate limit · 2 waiting · Automatic retry/)
   assert.equal(text.match(/GitHub rate limit/g).length, 1)
   assert.doesNotMatch(text, /BLOCKED|errors|RECOVERING/)
+})
+
+test('PR and development cards show only the linked worktree holding their branch', async (t) => {
+  const { git } = await import('../store.js')
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'board-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  await git(root, 'init', '-b', 'main')
+  await git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+    '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'base')
+  const path = join(root, 'linked checkout')
+  await git(root, 'worktree', 'add', '-b', 'topic', path)
+  const other = join(root, 'other')
+  await git(root, 'clone', '--quiet', root, other)
+  await git(other, 'worktree', 'add', '-b', 'topic', join(other, 'wrong'))
+  const lookup = worktreeLookup()
+  assert.equal(lookup(path, 'topic'), undefined)
+  const overrides = {
+    GIT_DIR: join(other, '.git'),
+    GIT_WORK_TREE: other,
+    GIT_COMMON_DIR: join(other, '.git'),
+  }
+  const saved = { ...process.env }
+  try {
+    Object.assign(process.env, overrides)
+    await lookup.refresh()
+  } finally {
+    for (const key of Object.keys(overrides)) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+  }
+  assert.equal(lookup(root, 'main'), undefined)
+  assert.equal(lookup(root, 'topic'), path)
+  assert.equal(lookup(path, 'topic'), path)
+  assert.equal(lookup(undefined, 'topic'), undefined)
+  const item = { key: 'demo/app:topic', title: 'Topic', agents: [], updated: Date.now() }
+  const text = renderBoard({
+    ...data,
+    prs: [{ ...data.prs[0], worktree: lookup(path, 'topic') }],
+    development: [{ ...item, worktree: lookup(root, 'topic') }],
+  }, { tty: false, columns: 120 })
+  assert.equal(text.match(/Worktree · /g)?.length, 2)
+  assert.match(text, /linked checkout/)
+  await git(root, 'worktree', 'remove', path)
+  lookup(root, 'topic')
+  await lookup.refresh()
+  assert.equal(lookup(root, 'topic'), undefined)
+  assert.equal(lookup(path, 'topic'), undefined)
+})
+
+test('choosing pause or manual takeover clears the decision prompt on the board', () => {
+  for (const status of ['pause', 'takeover']) {
+    const held = { ...data.prs[0], status, paused: true, block: 'PR limit reached · 180 minutes elapsed',
+      budgetReached: true, blockKind: 'decision' }
+    const text = renderBoard({ ...data, prs: [held] }, { columns: 120 })
+    assert.match(text, status === 'pause' ? /Paused/ : /Manual takeover/)
+    assert.doesNotMatch(text, /DECISION NEEDED|Restart limits|BLOCKED/)
+  }
+})
+
+test('paused and taken over loops suppress the continue prompt', () => {
+  const loop = { ...data.prs[0], block: 'Repeated correction', loopReason: 'Repeated correction' }
+  const draw = (pr) => renderBoard({ ...data, prs: [pr] }, { columns: 120 })
+  assert.match(draw(loop), /Continue once/)
+  for (const status of ['pause', 'takeover']) {
+    assert.doesNotMatch(draw({ ...loop, status, paused: true }), /Continue once/)
+  }
+})
+
+test('aliases share a refresh, missing locked paths stay hidden and failures expire', async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aliases-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const detached = join(root, 'detached')
+  const linked = join(root, 'linked')
+  mkdirSync(detached)
+  mkdirSync(linked)
+  let calls = 0
+  let time = 0
+  const lookup = worktreeLookup(async () => {
+    if (++calls > 1) throw Error('timeout')
+    return [
+      'worktree ' + root + '\0branch refs/heads/main',
+      'worktree ' + detached + '\0detached',
+      'worktree ' + linked + '\0branch refs/heads/topic',
+      'worktree ' + join(root, 'missing') + '\0branch refs/heads/gone\0locked',
+    ].join('\0\0')
+  }, () => time)
+  lookup(linked, 'topic')
+  await lookup.refresh()
+  for (const path of [linked, root, detached]) {
+    assert.equal(lookup(path, 'topic'), linked)
+    assert.equal(lookup(path, 'main'), undefined)
+    assert.equal(lookup(path, 'gone'), undefined)
+  }
+  await lookup.refresh()
+  assert.equal(calls, 2)
+  assert.equal(lookup(root, 'topic'), linked)
+  time += 60000
+  assert.equal(lookup(root, 'topic'), undefined)
+  assert.equal(lookup(linked, 'topic'), undefined)
+})
+
+function checkouts(t, count) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'board-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  return Array.from({ length: count }, (_, index) => {
+    const path = join(root, String(index))
+    mkdirSync(path)
+    return path
+  })
+}
+
+test('worktree discovery bounds asynchronous Git calls', async (t) => {
+  const roots = checkouts(t, 12)
+  const started = Promise.withResolvers()
+  let active = 0
+  let peak = 0
+  let calls = 0
+  const lookup = worktreeLookup(async () => {
+    calls++
+    peak = Math.max(peak, ++active)
+    if (active === 4) started.resolve()
+    if (calls <= 4) await started.promise
+    active--
+    return ''
+  })
+  for (const root of roots) lookup(root, 'topic')
+  await lookup.refresh()
+  assert.equal(calls, 12)
+  assert.equal(peak, 4)
+})
+
+function listing(paths) {
+  return paths.map((path, i) => 'worktree ' + path + '\0branch refs/heads/b' + i).join('\0\0')
+}
+
+test('a successful cold load covers queued aliases', async (t) => {
+  const paths = checkouts(t, 12)
+  let calls = 0
+  const lookup = worktreeLookup(async () => {
+    calls++
+    return listing(paths)
+  })
+  for (const path of paths) lookup(path, 'b1')
+  await lookup.refresh()
+  assert.ok(calls <= 4)
+  for (const path of paths) assert.equal(lookup(path, 'b1'), paths[1])
+})
+
+test('symlink roots survive repeated refreshes and reject ancestor discovery', async (t) => {
+  const [main, linked, other] = checkouts(t, 3)
+  const alias = join(other, 'alias')
+  symlinkSync(main, alias)
+  let paths = [main, linked]
+  const lookup = worktreeLookup(async () => listing(paths))
+  lookup(alias, 'b1')
+  for (let i = 0; i < 3; i++) {
+    assert.equal(await lookup.refresh(), i === 0)
+    assert.equal(lookup(alias, 'b1'), linked)
+  }
+  paths = [other, linked]
+  assert.equal(await lookup.refresh(), true)
+  assert.equal(lookup(alias, 'b1'), undefined)
+  assert.equal(lookup(main, 'b1'), undefined)
+  assert.equal(lookup(linked, 'b1'), undefined)
+})
+
+test('cancelled directory checks cannot continue or overwrite a later refresh', async (t) => {
+  const [main, old, updated] = checkouts(t, 3)
+  const started = Promise.withResolvers()
+  const slow = Promise.withResolvers()
+  const directory = { isDirectory: () => true }
+  const checks = []
+  let paths = [main, old]
+  const lookup = worktreeLookup(async () => listing(paths), Date.now, async (path) => {
+    checks.push(path)
+    if (checks.length === 1) {
+      started.resolve()
+      return slow.promise
+    }
+    return directory
+  })
+  lookup(main, 'b1')
+  const controller = new AbortController()
+  const first = lookup.refresh(controller.signal)
+  await started.promise
+  controller.abort()
+  await first
+  paths = [main, updated]
+  lookup(main, 'b1')
+  await lookup.refresh()
+  assert.deepEqual(checks, [main])
+  slow.resolve(directory)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(lookup(main, 'b1'), undefined)
+  await lookup.refresh()
+  assert.deepEqual(checks, [main, main, updated])
+  assert.equal(lookup(main, 'b1'), updated)
+})
+
+test('live refresh redraws changed frames once and stops on close', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
+  const input = new PassThrough()
+  input.isTTY = true
+  input.setRawMode = (value) => { input.isRaw = value }
+  const output = new PassThrough()
+  output.columns = 120
+  output.rows = 40
+  const frames = []
+  output.on('data', (chunk) => frames.push(chunk.toString()))
+  let path
+  let pending
+  let refreshes = 0
+  let signal
+  const lookup = () => path
+  lookup.refresh = (cancel) => {
+    refreshes++
+    signal = cancel
+    pending = Promise.withResolvers()
+    return pending.promise
+  }
+  let reads = 0
+  const read = (resolve) => {
+    reads++
+    return { ...data, prs: [{ ...data.prs[0], worktree: resolve() }] }
+  }
+  const running = liveBoard(read, {}, input, output, lookup)
+  try {
+    assert.equal(frames.length, 2)
+    t.mock.timers.tick(3000)
+    assert.equal(refreshes, 1)
+    assert.equal(reads, 2)
+    path = '/new-path'
+    pending.resolve(true)
+    await Promise.resolve()
+    assert.equal(reads, 3)
+    assert.match(frames.at(-1), /new-path/)
+    t.mock.timers.tick(3000)
+    pending.resolve(false)
+    await Promise.resolve()
+    assert.equal(refreshes, 2)
+    assert.equal(reads, 4)
+    t.mock.timers.tick(3000)
+  } finally {
+    input.write('q')
+    await running
+  }
+  assert.equal(signal.aborted, true)
+  const closed = frames.length
+  path = '/late'
+  pending.resolve(true)
+  await Promise.resolve()
+  t.mock.timers.tick(3000)
+  assert.equal(refreshes, 3)
+  assert.equal(frames.length, closed)
+  assert.match(frames.at(-1), /1049l/)
+})
+
+test('expired refreshes keep outstanding directory checks bounded', async (t) => {
+  const paths = checkouts(t, 12)
+  const slow = Promise.withResolvers()
+  let started
+  let calls = 0
+  let deadline
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal)
+  const lookup = worktreeLookup(async (root) => listing([root]), Date.now, async () => {
+    if (++calls % 4 === 0) started.resolve()
+    return slow.promise
+  })
+  for (let i = 0; i < 3; i++) {
+    started = Promise.withResolvers()
+    deadline = new AbortController()
+    for (const root of paths) lookup(root, 'b1')
+    const refresh = lookup.refresh()
+    if (i < 2) await started.promise
+    else await refresh
+    deadline.abort()
+    await refresh
+  }
+  slow.resolve({ isDirectory: () => true })
+  assert.equal(calls, 8)
+})
+
+test('a stalled checkout and its alias leave healthy siblings free across deadlines', async (t) => {
+  const [stalled, healthy, linked] = checkouts(t, 3)
+  const alias = join(healthy, 'alias')
+  symlinkSync(stalled, alias)
+  const slow = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  let attempts = 0
+  let successes = 0
+  const lookup = worktreeLookup(async (root) => {
+    if (root === stalled) {
+      if (++attempts > 1) return ''
+      started.resolve()
+      return slow.promise
+    }
+    successes++
+    return listing([healthy, linked])
+  })
+  const controller = new AbortController()
+  lookup(stalled, 'b1')
+  const refresh = lookup.refresh(controller.signal)
+  await started.promise
+  controller.abort()
+  await refresh
+  for (let i = 0; i < 10; i++) {
+    lookup(stalled, 'b1')
+    lookup(alias, 'b1')
+    lookup(healthy, 'b1')
+    await lookup.refresh()
+    assert.equal(lookup(healthy, 'b1'), linked)
+  }
+  slow.resolve('')
+  assert.equal(attempts, 1)
+  assert.equal(successes, 10)
+})
+
+test('short deadlines resume at the next unstarted root', async (t) => {
+  const roots = checkouts(t, 12)
+  const visited = new Set()
+  let deadline
+  let batch
+  let calls = 0
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal)
+  const lookup = worktreeLookup(async (root) => {
+    visited.add(root)
+    if (++calls % 4 === 0) {
+      deadline.abort()
+      batch.resolve()
+    }
+    await batch.promise
+    return listing([root])
+  })
+  for (let i = 0; i < 3; i++) {
+    deadline = new AbortController()
+    batch = Promise.withResolvers()
+    for (const root of roots) lookup(root, 'b1')
+    await lookup.refresh()
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  assert.equal(visited.size, roots.length)
 })

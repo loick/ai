@@ -1,3 +1,132 @@
+import { realpath, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { sep } from 'node:path'
+import { run } from './store.js'
+
+async function listWorktrees(root) {
+  const env = { ...process.env }
+  for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
+  return run('git', ['worktree', 'list', '--porcelain', '-z'], {
+    cwd: root,
+    env,
+    raw: true,
+    timeout: 1000,
+  })
+}
+
+// Drawing only reads the cache. Refresh aliases together, even for detached checkouts.
+export function worktreeLookup(list = listWorktrees, now = Date.now, inspect = stat) {
+  const cache = new Map()
+  const aliases = new Map()
+  let requested = []
+  const inFlight = new Set()
+  let nextRoot
+  let busy = 0
+  function cached(root, branch) {
+    const entry = cache.get(aliases.get(root) || root)
+    if (entry && now() < entry.expires) return entry.byBranch.get(branch)
+  }
+  function lookup(root, branch) {
+    if (!root || !branch) return
+    const path = cached(root, branch)
+    requested.push([root, branch, path])
+    return path
+  }
+  async function load(root, signal, covered) {
+    const output = await list(root)
+    const byBranch = new Map()
+    const paths = []
+    for (const [index, record] of output.split('\0\0').entries()) {
+      if (!record || record.includes('\0prunable')) continue
+      signal.throwIfAborted()
+      const [location, ...fields] = record.split('\0')
+      const path = location.slice('worktree '.length)
+      if (!(await inspect(path).catch(() => null))?.isDirectory()) continue
+      paths.push(path)
+      // Git lists the main checkout first. Only display linked branches.
+      const ref = fields.find((field) => field.startsWith('branch refs/heads/'))
+      if (index && ref) byBranch.set(ref.slice('branch refs/heads/'.length), path)
+    }
+    signal.throwIfAborted()
+    const previous = cache.get(root)
+    for (const path of previous?.paths || []) {
+      if (cache.get(path) === previous) cache.delete(path)
+    }
+    // Git can walk up from a former checkout into an unrelated repository.
+    if (!paths.includes(root)) return
+    const entry = { paths, byBranch, expires: now() + 15000 }
+    for (const path of paths) {
+      cache.set(path, entry)
+      covered.add(path)
+    }
+  }
+  lookup.refresh = async (parent) => {
+    if (parent?.aborted) return false
+    const visible = requested
+    requested = []
+    const roots = new Set(visible.map(([root]) => root))
+    for (const [path, entry] of cache) if (now() >= entry.expires) cache.delete(path)
+    for (const path of aliases.keys()) if (!roots.has(path)) aliases.delete(path)
+    if (!roots.size) return false
+    // Resume after the last attempted root when a deadline cuts the queue short.
+    const ordered = [...roots]
+    let cursor = Math.max(0, ordered.indexOf(nextRoot))
+    let remaining = ordered.length
+    const covered = new Set()
+    const deadline = AbortSignal.timeout(5000)
+    const signal = parent ? AbortSignal.any([parent, deadline]) : deadline
+    async function worker() {
+      while (!signal.aborted && remaining > 0) {
+        remaining--
+        const path = ordered[cursor]
+        cursor = (cursor + 1) % ordered.length
+        nextRoot = ordered[cursor]
+        if (inFlight.has(path)) continue
+        inFlight.add(path)
+        let reserved
+        try {
+          const canonical = await realpath(path).catch(() => null)
+          signal.throwIfAborted()
+          if (!canonical) {
+            aliases.delete(path)
+            cache.delete(path)
+            continue
+          }
+          if (path !== canonical) aliases.set(path, canonical)
+          else aliases.delete(path)
+          const root = cache.get(canonical)?.paths[0] || canonical
+          if (covered.has(root) || (path !== root && inFlight.has(root))) continue
+          inFlight.add(root)
+          reserved = root
+          covered.add(root)
+          await load(root, signal, covered)
+        } catch {
+          // Keep the last successful result until expiry on transient Git failures.
+        } finally {
+          inFlight.delete(path)
+          if (reserved) inFlight.delete(reserved)
+        }
+      }
+    }
+    // Filesystem calls can outlive a deadline. Count their workers until they settle.
+    const count = Math.min(4, roots.size, 8 - busy)
+    busy += count
+    const workers = Array.from({ length: count }, () => worker().finally(() => busy--))
+    await Promise.race([
+      Promise.all(workers),
+      new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true })),
+    ])
+    return visible.some(([root, branch, path]) => cached(root, branch) !== path)
+  }
+  return lookup
+}
+
+function showWorktree(row, path) {
+  if (!path) return
+  const home = homedir()
+  row('Worktree · ' + (path.startsWith(home + sep) ? '~' + path.slice(home.length) : path))
+}
+
 const clean = (value) =>
   String(value ?? '')
     .replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')
@@ -88,7 +217,7 @@ export function renderBoard(
     }
   }
   const decision = (p) =>
-    p.block &&
+    !p.paused && p.block &&
     (p.blockKind === 'decision' ||
       (!p.blockKind &&
         /^(Human objection dismissed|Review rebase or restack|Confirm disagreement|Base also fails|No actionable CI)/.test(
@@ -98,7 +227,7 @@ export function renderBoard(
   const retries = prs.filter((p) => p.recovery && !p.block).length
   const decisions = prs.filter(decision).length
   const alerts = prs.filter((p) => p.originDelay?.alert && !p.recovery).length
-  const blocked = prs.filter((p) => p.block).length - decisions
+  const blocked = prs.filter((p) => p.block && !p.paused).length - decisions
   card(blue, (row) => {
     row(
       [
@@ -181,7 +310,7 @@ export function renderBoard(
     const delay = !p.recovery && p.originDelay
     const accent = waiting
       ? amber
-      : p.block || delay?.alert
+      : (p.block && !p.paused) || delay?.alert
         ? red
         : delay || p.recovery || manual || p.status === 'missing-worktree'
           ? amber
@@ -198,7 +327,7 @@ export function renderBoard(
         [
           waiting
             ? 'DECISION NEEDED'
-            : p.block
+            : p.block && !p.paused
               ? '! BLOCKED'
               : p.recovery
                 ? 'RECOVERING'
@@ -234,6 +363,7 @@ export function renderBoard(
       }
       row(p.title, '1')
       row(p.url, '4;96', link)
+      showWorktree(row, p.worktree)
       const human = p.humanReview
       if (human?.pending) {
         row(
@@ -281,8 +411,8 @@ export function renderBoard(
         } else {
           row('Reason · ' + p.block, accent)
           row('Inspect · pr-flow show ' + p.key, amber)
-          if (p.budgetReached) row('Restart limits · pr-flow resume ' + p.key, amber)
-          if (p.loopReason)
+          if (p.budgetReached && !p.paused) row('Restart limits · pr-flow resume ' + p.key, amber)
+          if (p.loopReason && !p.paused)
             row('Continue once · pr-flow resume ' + p.key + ' · or take over manually', amber)
           if (
             /failed to delete .*worktrees.*Directory not empty|Review rebase or restack/.test(p.block) &&
@@ -333,6 +463,7 @@ export function renderBoard(
     card(item.stale ? amber : blue, (row) => {
       row('Development · ' + item.key + (details ? ' · ' + item.id : ''), blue)
       row(item.title, '1')
+      showWorktree(row, item.worktree)
       const age = Math.max(0, Math.floor((Date.now() - item.updated) / 60000))
       row(
         [item.author || 'agent', item.status, (item.stale ? 'stale · ' : '') + age + 'm ago'].join(

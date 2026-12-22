@@ -161,3 +161,25 @@ test('direct CLI creation at capacity stops before push or GitHub mutation', asy
   assert.equal(await git(bare, 'branch', '--list', branch), '')
   assert.equal(fs.readFileSync(root + '/calls', 'utf8').trim(), 'pr list')
 })
+
+test('begin persists the checkout for development cards without exposing root', async () => {
+  const { begin, workRows } = await import('../work.js')
+  const branch = 'board-topic'
+  const item = await begin(
+    { root, repo },
+    { branch, title: 'Board', initiative: 'board' },
+    null,
+    () => [],
+  )
+  const linked = path.join(root, 'linked')
+  const calls = []
+  const rows = workRows([], [], Date.now(), (...args) => {
+    calls.push(args)
+    return linked
+  })
+  const card = rows.development.find((row) => row.id === item.id)
+  assert.ok(calls.some(([cwd, name]) => cwd === root && name === branch))
+  assert.equal(card.worktree, linked)
+  assert.equal('root' in card, false)
+  assert.equal('root' in workRows([], []).development.find((row) => row.id === item.id), false)
+})

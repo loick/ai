@@ -40,6 +40,7 @@ export function files(dir) {
         .map((x) => path.join(dir, x))
     : []
 }
+export const jobFile = (key) => state + '/prs/' + hash(key) + '.json'
 export const trackedPRs = () =>
   files(state + '/prs')
     .map((f) => read(f))

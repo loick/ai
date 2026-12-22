@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { state, hash, read, save, files, claim } from './store.js'
+import { state, hash, read, save, files, claim, jobFile } from './store.js'
 
 const folder = (id) => state + '/progress/' + hash(id)
 export function originSession() {
@@ -31,6 +31,45 @@ export function progress(p, c, message, { alert = false } = {}) {
     console.error('PR Flow session notification unavailable')
   }
 }
+
+// The foreground wait, hook and idle monitor compete for one notice per limit window.
+const noticeFile = (p) => state + '/limit-notices/' + hash(p.session + ':' + p.key) + '.json'
+export function pendingLimit(p, foreground = false) {
+  if (!p?.session || !p.limitNotice || !p.budgetReached || !p.block || p.paused ||
+      p.missingSince || p.status !== 'needs-attention' ||
+      typeof p.key !== 'string' || !/^[\w-][\w.-]*\/(?!\.{1,2}#)[\w.-]+#[1-9]\d*$/.test(p.key)) return false
+  const receipt = read(noticeFile(p))
+  return receipt?.id !== p.limitNotice || (foreground && receipt.outcome === 'not-started')
+}
+
+// Caller holds the PR lock. Reserve before dispatch so a crash cannot cause a second send.
+export function recordLimit(p, outcome) {
+  save(noticeFile(p), { id: p.limitNotice, outcome })
+}
+
+export function takeLimits(session, jobs) {
+  const decisions = []
+  for (const p of jobs) {
+    if (p.session !== session || !pendingLimit(p, true)) continue
+    const release = claim(p.key)
+    if (!release) continue
+    try {
+      const current = read(jobFile(p.key))
+      if (current?.session !== session || current.key !== p.key ||
+          current.limitNotice !== p.limitNotice || !pendingLimit(current, true)) continue
+      recordLimit(current, 'foreground')
+      decisions.push({ key: current.key, reason: current.block })
+    } finally {
+      release()
+    }
+  }
+  return decisions
+}
+
+export const limitPrompt =
+  'PR Flow limit reached. Use pr-watch and pr-flow show to verify the current limit and original session. ' +
+  'Ask the user once whether to resume with fresh limits, stay paused, take over or unwatch. ' +
+  'Never resume without explicit approval. Continue other authorized PRs.'
 
 export function consume(session, jobs) {
   if (typeof session !== 'string' || !session) return

@@ -8,7 +8,8 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-monitor-'))
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 process.env.T3CODE_HOME = process.env.PR_FLOW_HOME = process.env.CODEX_HOME = home
 process.env.PATH = home + path.delimiter + process.env.PATH
-const { claim, config, git, state, save } = await import('../store.js')
+const { takeLimits } = await import('../progress.js')
+const { claim, config, git, state, save, jobFile, read, hash } = await import('../store.js')
 const { monitorOrigin, originDelay } = await import('../origin-monitor.js')
 const session = '019abcde-1234-7890-aaaa-123456789abc'
 const root = home + '/checkout'
@@ -200,4 +201,75 @@ if [ "$2" = show ]; then cat "$CODEX_HOME/thread.json"; else echo "$@" >> "$CODE
   await poll(p, 1)
   await poll(p, 2)
   assert.match(fs.readFileSync(log, 'utf8'), new RegExp('^thread send ' + threadId + ' .*pr-flow next.*\\n$'))
+
+  await t.test('a worker limit wakes the idle parent across checkouts once', async () => {
+    const held = { ...job(), task: undefined, branch: 'worker', root: home + '/worker',
+      budgetReached: true, limitNotice: 'rounds', status: 'needs-attention', block: 'private' }
+    save(home + '/thread.json', { thread: { ...thread, pendingRequestCount: 1 } })
+    await poll(held, 1)
+    save(home + '/thread.json', { thread })
+    await poll(held, 1.1)
+    const release = claim('wait:' + session)
+    try {
+      await poll(held, 2)
+    } finally {
+      release()
+    }
+    await poll({ ...held, paused: true }, 1)
+    await poll(held, 1, [], { ...config(), watcher: { auto_resume: false } })
+    assert.equal(fs.readFileSync(log, 'utf8'), '')
+    const sibling = { ...p, key: 'owner/repo#2', task: { created: start, events: [] } }
+    let monitoring
+    await poll(held, 2, [], config(), () => {
+      queueMicrotask(() => { monitoring = poll(sibling, 2) })
+    })
+    await monitoring
+    assert.equal(sibling.task.monitor.reason, 'Limit reminder in progress')
+    assert.equal(sibling.task.reminder, undefined)
+    await poll(structuredClone(held), 3)
+    const calls = fs.readFileSync(log, 'utf8')
+    assert.match(calls, new RegExp('^thread send ' + threadId + ' .*limit reached.*owner/repo#1\\n$'))
+    assert.doesNotMatch(calls, /private/)
+    assert.equal(held.status, 'needs-attention')
+  })
+
+  await t.test('uncertain send is attempted once and only failed spawn allows foreground fallback', async () => {
+    const held = { ...job(), task: undefined, budgetReached: true, limitNotice: 'uncertain',
+      status: 'needs-attention', block: 'limit' }
+    const persist = () => save(jobFile(held.key), held)
+    fs.writeFileSync(home + '/t3', `#!/bin/sh
+if [ "$2" = show ]; then
+  cat "$CODEX_HOME/thread.json"
+else
+  echo attempted >> "$CODEX_HOME/calls"
+  exit 1
+fi
+`)
+    await poll(held, 4, [], config(), persist)
+    await poll(held, 5)
+    assert.equal(fs.readFileSync(log, 'utf8'), 'attempted\n')
+    assert.deepEqual(takeLimits(session, [held]), [])
+    held.limitNotice = 'spawn-failed'
+    fs.writeFileSync(home + '/t3', `#!/bin/sh
+/bin/cat "$CODEX_HOME/thread.json"
+/bin/rm "$CODEX_HOME/t3"
+`)
+    const previousPath = process.env.PATH
+    process.env.PATH = home
+    try {
+      await poll(held, 6, [], config(), persist)
+      assert.deepEqual(read(state + '/limit-notices/' + hash(session + ':' + held.key) + '.json'),
+        { id: 'spawn-failed', outcome: 'not-started' })
+      fs.writeFileSync(home + '/t3', `#!/bin/sh
+echo unexpected >> "$CODEX_HOME/calls"
+/bin/cat "$CODEX_HOME/thread.json"
+`, { mode: 0o755 })
+      await poll(held, 7)
+      assert.equal(fs.readFileSync(log, 'utf8'), 'attempted\n')
+    } finally {
+      process.env.PATH = previousPath
+    }
+    assert.equal(takeLimits(session, [held]).length, 1)
+    assert.deepEqual(takeLimits(session, [held]), [])
+  })
 })

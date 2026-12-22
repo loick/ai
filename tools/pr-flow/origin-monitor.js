@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { claim, read, run, state } from './store.js'
+import { limitPrompt, pendingLimit, recordLimit } from './progress.js'
 import { ordered } from './origin.js'
 import { manualFeedback } from './github.js'
 
@@ -90,8 +91,7 @@ async function idleThread(binding, p) {
     !thread.activeRunId &&
     thread.pendingRequestCount === 0 &&
     !thread.archived && !thread.settled && !thread.snoozed &&
-    thread.branch === p.branch &&
-    (!thread.worktreePath || thread.worktreePath === p.root)
+    (!p || (thread.branch === p.branch && (!thread.worktreePath || thread.worktreePath === p.root)))
   )
 }
 
@@ -120,6 +120,7 @@ export function originDelay(p, now = Date.now()) {
 
 // Called only by the daemon under the PR lock. Never wait for nextTask's session lock.
 export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
+  if (pendingLimit(p)) return remindLimit(p, c, saveNow, now)
   if (!p.task) return
   const task = p.task
   delete task.monitor
@@ -138,6 +139,7 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     if (!session) return
     monitor.since = Math.max(since, session.time)
     if (!queued && now - monitor.since < 15 * minute) return
+    const sendingLimit = dispatching.has(p.session)
     const edited = await checkoutState(p)
     if (edited === undefined) {
       monitor.reason = 'Worktree branch changed'
@@ -153,16 +155,16 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
       monitor.reason = task.reminder
       return
     }
-    if (
-      !c.watcher.auto_resume ||
-      !c.providers.codex.enabled ||
-      !c.routing.allowed_providers.includes('codex')
-    ) {
+    if (!remindersEnabled(c)) {
       monitor.reason = 'Automatic reminders disabled'
       return
     }
     if (task.events.some((event) => manualFeedback(p.snapshot, event))) {
       monitor.reason = 'Human feedback requires inspection'
+      return
+    }
+    if (sendingLimit || dispatching.has(p.session)) {
+      monitor.reason = 'Limit reminder in progress'
       return
     }
     if (read(state + '/stopped.json')) return
@@ -209,4 +211,61 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
   } finally {
     release()
   }
+}
+
+function remindersEnabled(c) {
+  return c.watcher.auto_resume && c.providers.codex.enabled && c.routing.allowed_providers.includes('codex')
+}
+
+const nextProbe = new Map()
+let nextCleanup = 0
+const dispatching = new Set()
+
+// A decision belongs to the parent conversation even when the worker owns the checkout.
+async function remindLimit(p, c, saveNow, now) {
+  const id = p.session
+  if ((p.author && p.author !== 'codex') || !remindersEnabled(c) || read(state + '/stopped.json')) return
+  if (dispatching.has(id) || now < nextProbe.get(id)) return
+  const probe = claim('wait:' + id)
+  if (!probe) return
+  probe()
+  const session = sessionState(id)
+  if (!session?.idle) return
+  if (now >= nextCleanup) {
+    for (const [key, until] of nextProbe) if (until <= now) nextProbe.delete(key)
+    nextCleanup = now + 30_000
+  }
+  nextProbe.set(id, now + 30_000)
+  const binding = await t3Binding(id)
+  if (!(await idleThread(binding))) return
+
+  // Reserve only after the external lookup. Never hold session locks across T3 I/O.
+  const release = claim('origin:' + id)
+  if (!release) return
+  try {
+    const unlock = claim('wait:' + id)
+    if (!unlock) return
+    try {
+      const latest = sessionState(id)
+      if (!latest?.idle || latest.time !== session.time || read(state + '/stopped.json') || !pendingLimit(p)) return
+      saveNow()
+      recordLimit(p, 'uncertain')
+      dispatching.add(id)
+    } finally {
+      unlock()
+    }
+  } finally {
+    release()
+  }
+
+  let outcome = 'sent'
+  try {
+    await run('t3', ['thread', 'send', binding.thread_id, limitPrompt + ' PR ' + p.key], { timeout: 15000 })
+  } catch (error) {
+    // Only a failed spawn proves T3 never received the request.
+    outcome = error.syscall?.startsWith('spawn ') ? 'not-started' : 'uncertain'
+  } finally {
+    dispatching.delete(id)
+  }
+  recordLimit(p, outcome)
 }

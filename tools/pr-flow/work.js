@@ -83,6 +83,7 @@ export function reservePublication(local, opt, tracked) {
     else if (name) {
       data.items.push({
         ...newItem(local, opt, opt.title),
+        root: local.root,
         key: local.key,
         branch: local.branch,
         status: 'publishing',
@@ -179,6 +180,7 @@ export async function begin(ctx, opt, id, tracked) {
       if (!active) requireSpace(ctx.repo, work.initiative, prs, data)
       if (!item) data.items.push(work)
       Object.assign(work, {
+        root: ctx.root,
         branch,
         key,
         status: 'implementing',
@@ -246,7 +248,7 @@ export async function published(p) {
   })
 }
 
-export function workRows(tracked, queue, now = Date.now()) {
+export function workRows(tracked, queue, now = Date.now(), resolveWorktree) {
   const planned = [],
     development = [],
     batches = []
@@ -260,7 +262,7 @@ export function workRows(tracked, queue, now = Date.now()) {
       )
         batches.push({ ...batch, capacity: capacity(batch.repo, batch.initiative, tracked, data) })
     }
-    for (const { session, ...item } of data.items) {
+    for (const { session, root, ...item } of data.items) {
       if (!item.key) {
         planned.push(item)
         continue
@@ -268,6 +270,7 @@ export function workRows(tracked, queue, now = Date.now()) {
       if (tracked.some((p) => p.repo === item.repo && p.branch === item.branch)) continue
       const agents = queue.filter((t) => t.key === item.key)
       const stale = !agents.length && now - item.updated >= staleAfter
+      if (resolveWorktree) item.worktree = resolveWorktree(root, item.branch)
       development.push({ ...item, agents, stale })
     }
   }
