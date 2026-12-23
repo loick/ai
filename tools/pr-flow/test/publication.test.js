@@ -72,7 +72,17 @@ fake(
 const verification=input.includes('Verify each candidate')?JSON.parse(input.trim().split('\\n').at(-1)):null
 const candidates=verification?.candidates
 if(candidates)fs.writeFileSync(home+'/verification.json',JSON.stringify(verification))
-const result=candidates?{decisions:candidates.map(f=>({...f,verdict:f.anchorSides?'publish':'unsupported',side:f.anchorSides?.[0],evidence:'Throws on null',fix:'Guard the input'}))}:{findings:[{file:'one.js',line:1,issue:'Missing guard',severity:'high'}]}
+const result = candidates
+  ? { decisions: candidates.map(({ id, issue, line, anchorSides }) => ({
+      id,
+      verdict: anchorSides ? 'publish' : 'unsupported',
+      line: anchorSides ? line : 0,
+      side: anchorSides?.[0] ?? 'RIGHT',
+      issue,
+      evidence: anchorSides ? 'Throws on null' : 'No matching changed line',
+      fix: anchorSides ? 'Guard the input' : '',
+    })) }
+  : { findings: [{ file: 'one.js', line: 1, issue: 'Missing guard', severity: 'high' }] }
 log({type:'thread.started',model:'test-codex-actual'})
 log({item:{type:'agent_message',text:JSON.stringify(result)}})
 `,
