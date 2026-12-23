@@ -58,19 +58,20 @@ function snapshot(branch, status = 'OPEN') {
 }
 await cli(root, 'config', 'set', 'watcher.auto_start', 'false')
 
-test('a session keeps parent and sibling checkouts through pause, stop and partial merge', async () => {
+test('publication hands off to the parent and sibling watches keep only their own locks', async () => {
   await cli(parent, 'begin', '--title', 'First', '--branch', 'worker-a')
   snapshot('worker-a')
   await cli(a, 'watch', '1')
-  assert.equal((await locks()).length, 2)
+  assert.equal((await locks()).length, 1)
+  assert.equal(JSON.parse(fs.readFileSync(jobFile('acme/demo#1'))).root, parent)
   snapshot('worker-b')
   await cli(root, 'watch', '2')
-  assert.equal((await locks()).length, 3)
+  assert.equal((await locks()).length, 2)
   const correction = home + '/correction'
   await git(root, 'worktree', 'add', '--detach', correction)
   await cli(correction, 'protect', '2')
   const before = await locks()
-  assert.equal(before.length, 4)
+  assert.equal(before.length, 3)
   await cli(b, 'pause', '2')
   await cli(root, 'stop')
   assert.deepEqual(await locks(), before)
@@ -80,9 +81,31 @@ test('a session keeps parent and sibling checkouts through pause, stop and parti
   const { tickOne } = await import('../watcher.js')
   await tickOne('acme/demo#1', true)
   assert.equal(fs.existsSync(jobFile('acme/demo#1')), false)
-  assert.deepEqual(await locks(), before)
+  assert.equal((await locks()).length, 2)
   snapshot('worker-b', 'CLOSED')
   await tickOne('acme/demo#2', true)
+  assert.deepEqual(await locks(), [])
+})
+
+test('a published worker can be removed while its PR and sibling remain active', async () => {
+  snapshot('worker-b')
+  await cli(b, 'watch', '101')
+  const dir = home + '/publishing'
+  await git(root, 'worktree', 'add', '-b', 'publishing', dir)
+  await cli(parent, 'begin', '--title', 'Publish', '--branch', 'publishing')
+  assert.equal((await locks()).length, 3)
+  snapshot('publishing')
+  await cli(dir, 'watch', '102')
+  await syncWorktreeLocks()
+  assert.equal((await locks()).length, 2)
+  await git(root, 'worktree', 'remove', dir)
+  await syncWorktreeLocks()
+  snapshot('publishing', 'MERGED')
+  const { tickOne } = await import('../watcher.js')
+  await tickOne('acme/demo#102', true)
+  assert.equal(fs.existsSync(jobFile('acme/demo#102')), false)
+  assert.equal((await locks()).length, 1)
+  await cli(b, 'unwatch', '101')
   assert.deepEqual(await locks(), [])
 })
 
@@ -145,7 +168,7 @@ test('binding an unbound watch retains a checkout that detached after discovery'
   }
 })
 
-test('binding transfers ownership even when a historical checkout is temporarily missing', async () => {
+test('binding preserves PR ownership when a historical checkout is temporarily missing', async () => {
   const { register } = await import('../watcher.js')
   const { config } = await import('../store.js')
   snapshot('worker-a')
@@ -161,7 +184,7 @@ test('binding transfers ownership even when a historical checkout is temporarily
     fs.renameSync(a + '.offline', a)
   }
   await cli(root, 'unwatch', '71')
-  assert.deepEqual(await locks(), before)
+  assert.equal((await locks()).length, 1)
   await cli(root, 'unwatch', '72')
   assert.deepEqual(await locks(), [])
 })
@@ -178,7 +201,7 @@ test('discover an unpublished worker after begin and retain it across the last m
   snapshot('worker-a', 'MERGED')
   const { tickOne } = await import('../watcher.js')
   await tickOne('acme/demo#8', true)
-  assert.equal((await locks()).length, 3)
+  assert.equal((await locks()).length, 2)
   await cli(parent, 'drop', item.id)
   assert.deepEqual(await locks(), [])
 })

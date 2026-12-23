@@ -11,8 +11,8 @@ import {
 } from './git-worktree-lock.js'
 
 const journal = state + '/worktree-locks.json'
-const unbound = (p) => hash('pr:' + p.key)
-const owner = (p) => (p.session ? hash('session:' + p.session) : unbound(p))
+// Sessions coordinate discovery. Each PR or development item owns its own locks.
+const owner = (item) => hash('pr:' + item.key)
 const canonical = async (path) => path && (await realpath(path).catch(() => path))
 
 // A focused pass only acquires protection. Only a complete snapshot can authorize release.
@@ -161,18 +161,8 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
       }
 
       const watches = watch ? [watch] : trackedPRs()
-      const watching = new Set(watches.map(owner))
+      const watching = new Set(watches.map((p) => p.session).filter(Boolean))
       if (!development) {
-        // Binding transfers historical locks even when a checkout is offline.
-        const bound = new Map(watches.filter((p) => p.session).map((p) => [unbound(p), owner(p)]))
-        let transferred = false
-        for (const entry of entries.values()) {
-          if (!entry.owners.some((id) => bound.has(id))) continue
-          entry.owners = [...new Set(entry.owners.map((id) => bound.get(id) || id))]
-          transferred = true
-        }
-        if (transferred) persist()
-
         for (const p of watches) {
           const id = owner(p)
           active.add(id)
@@ -184,7 +174,7 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
             if (expired()) break
             add(await sourceRoot(p, path), id)
           }
-          await discover(p, root, id, true)
+          if (!p.parentCheckout) await discover(p, root, id, true)
         }
       }
 
@@ -197,9 +187,9 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
             if (expired()) break scan
             if (!item.key) continue
             const id = owner(item)
-            if (watch && !watching.has(id)) continue
+            if (watch && !watching.has(item.session)) continue
             active.add(id)
-            const eligible = watching.has(id) || previousOwners.has(id)
+            const eligible = watching.has(item.session) || previousOwners.has(id)
             const root = await sourceRoot(item, item.root)
             // Sharing the primary checkout alone never grants ownership of its siblings.
             if (eligible || entries.has(root)) add(root, id)

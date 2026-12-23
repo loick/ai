@@ -1,3 +1,4 @@
+import { identify } from './git-worktree-lock.js'
 import { refreshWorktreeLocks, syncWorktreeLocks } from './worktree-locks.js'
 import { alignMergedBranch } from './align.js'
 import { githubWriteStatus, rateRejected, WriteDeferred } from './github-writes.js'
@@ -158,7 +159,17 @@ export async function register(ctx, number, opt = {}, prior) {
       checkReservation(work, opt)
       p.session = opt.session || work.session || p.session
       p.position = work.position
-      if (work.root && work.root !== root) p.protectedRoots = [work.root]
+      if (work.root && work.root !== root) {
+        // Keep polling after the publishing worker's checkout is removed.
+        const parent = await identify(work.root).catch(() => null)
+        const worker = await identify(root).catch(() => null)
+        if (parent && worker && parent.common === worker.common && parent.root !== worker.root) {
+          p.root = parent.root
+          p.parentCheckout = true
+        } else {
+          p.protectedRoots = [work.root]
+        }
+      }
     }
     if (opt.worker !== undefined) bindOrigin(p, opt)
     p.branch = s.branch
@@ -169,8 +180,8 @@ export async function register(ctx, number, opt = {}, prior) {
     progress(p, c, 'Tracking started')
     persist(p)
     fs.rmSync(detached(key), { force: true })
-    await refreshWorktreeLocks(p)
     await published(p)
+    await refreshWorktreeLocks(p.parentCheckout ? undefined : p)
     if (c.watcher.auto_start) start()
     return p
   })
