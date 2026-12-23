@@ -1,3 +1,4 @@
+import { identify } from './git-worktree-lock.js'
 import { refreshWorktreeLocks, syncWorktreeLocks } from './worktree-locks.js'
 import { alignMergedBranch } from './align.js'
 import { githubWriteStatus, rateRejected, WriteDeferred } from './github-writes.js'
@@ -151,6 +152,7 @@ export async function register(ctx, number, opt = {}, prior) {
       [s.title, s.description].filter(Boolean).join('\n')
     p.author ??= cached?.author
     p.initiative ??= cached?.initiative
+    let handoff
     const work = localWork(repo, s.branch)
     if (work) {
       p.initiative = work.initiative || p.initiative
@@ -158,7 +160,22 @@ export async function register(ctx, number, opt = {}, prior) {
       checkReservation(work, opt)
       p.session = opt.session || work.session || p.session
       p.position = work.position
-      if (work.root && work.root !== root) p.protectedRoots = [work.root]
+      if (work.root && work.root !== root) {
+        // Keep polling after the publishing worker's checkout is removed.
+        const [parent, worker] = await Promise.all([
+          identify(work.root).catch(() => null),
+          identify(root).catch(() => null),
+        ])
+        if (parent && worker && parent.common === worker.common && parent.root !== worker.root) {
+          p.root = parent.root
+          p.parentCheckout = true
+          handoff = 'polling from parent'
+        } else {
+          if (!parent || !worker) handoff = 'kept worker · verification failed'
+          else if (parent.common !== worker.common) handoff = 'kept worker · repository mismatch'
+          p.protectedRoots = [work.root]
+        }
+      }
     }
     if (opt.worker !== undefined) bindOrigin(p, opt)
     p.branch = s.branch
@@ -166,11 +183,11 @@ export async function register(ctx, number, opt = {}, prior) {
     p.snapshot = s
     p.ciWait = { head: s.head, since: Date.now() }
     resetBudget(p)
-    progress(p, c, 'Tracking started')
+    progress(p, c, ['Tracking started', handoff].filter(Boolean).join(' · '))
     persist(p)
     fs.rmSync(detached(key), { force: true })
-    await refreshWorktreeLocks(p)
     await published(p)
+    await refreshWorktreeLocks(p.parentCheckout ? undefined : p)
     if (c.watcher.auto_start) start()
     return p
   })
