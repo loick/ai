@@ -71,8 +71,18 @@ fake(
   `
 const verification=input.includes('Verify each candidate')?JSON.parse(input.trim().split('\\n').at(-1)):null
 const candidates=verification?.candidates
-if(candidates)fs.writeFileSync(home+'/anchors.json',JSON.stringify(verification.anchors))
-const result=candidates?{decisions:candidates.map(f=>({...f,verdict:'publish',evidence:'Throws on null',fix:'Guard the input'}))}:{findings:[{file:'one.js',line:1,issue:'Missing guard',severity:'high'}]}
+if(candidates)fs.writeFileSync(home+'/verification.json',JSON.stringify(verification))
+const result = candidates
+  ? { decisions: candidates.map(({ id, issue, line, anchorSides }) => ({
+      id,
+      verdict: anchorSides ? 'publish' : 'unsupported',
+      line: anchorSides ? line : 0,
+      side: anchorSides?.[0] ?? 'RIGHT',
+      issue,
+      evidence: anchorSides ? 'Throws on null' : 'No matching changed line',
+      fix: anchorSides ? 'Guard the input' : '',
+    })) }
+  : { findings: [{ file: 'one.js', line: 1, issue: 'Missing guard', severity: 'high' }] }
 log({type:'thread.started',model:'test-codex-actual'})
 log({item:{type:'agent_message',text:JSON.stringify(result)}})
 `,
@@ -377,7 +387,7 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   const tick = async () => processSnapshot(p, await snapshot(p), c, () => {})
   save(home + '/disconnect', '1')
   await assert.rejects(tick(), /gh failed/)
-  assert.deepEqual(read(home + '/anchors.json')['one.js'], { RIGHT: [1], LEFT: [1] })
+  assert.deepEqual(read(home + '/verification.json').anchors['one.js'], { RIGHT: [1], LEFT: [1] })
   assert.equal(p.reviewDraft.body.comments[0].line, 1)
   assert.equal(p.reviewDraft.delivery.creates, 1)
   assert.equal(read(home + '/pr.json').reviews.nodes[0].state, 'PENDING')
@@ -1586,4 +1596,55 @@ test('publishReview counts binary candidates and only anchors changed text', asy
     mixed.comments.map((c) => c.path),
     ['one.js'],
   )
+})
+
+test('triage prompt distinguishes changed sides from context at the same number', async () => {
+  const { publishReview } = await import('../review-publication.js')
+  const root = fs.mkdtempSync(home + '/sides-')
+  await git(root, 'init', '-b', 'topic')
+  await git(root, 'config', 'user.email', 'test@example.org')
+  await git(root, 'config', 'user.name', 'Test')
+  await git(root, 'config', 'commit.gpgsign', 'false')
+  fs.writeFileSync(root + '/one.js', 'old\ndeleted\nkeep\ntail\n')
+  await git(root, 'add', '.')
+  await git(root, 'commit', '-m', 'base')
+  const base = await git(root, 'rev-parse', 'HEAD')
+  fs.writeFileSync(root + '/one.js', 'new\nkeep\ntail\nadded\n')
+  await git(root, 'commit', '-am', 'change both sides')
+  const head = await git(root, 'rev-parse', 'HEAD')
+  save(home + '/pr.json', {
+    state: 'OPEN',
+    author: { login: 'me' },
+    headRefOid: head,
+    baseRefOid: base,
+    baseRefName: 'main',
+    headRefName: 'topic',
+    reviews: group([]),
+    comments: group([]),
+    reviewThreads: group([]),
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: 'PENDING' } } }] },
+  })
+  const p = {
+    root,
+    repo: 'acme/demo',
+    key: 'acme/demo#5',
+    number: 5,
+    branch: 'topic',
+    metrics: [],
+    seen: [],
+  }
+  const report = {
+    plan: [{ name: 'engineering' }],
+    metrics: [{ name: 'engineering' }],
+    findings: [1, 2, 3, 4].map((line) => ({ ...candidate, line, id: String(line).repeat(16) })),
+  }
+  await publishReview(p, await snapshot(p), config(), report, false, () => {})
+  const { candidates } = read(home + '/verification.json')
+  const { line, ...context } = report.findings[2]
+  assert.deepEqual(candidates, [
+    { ...report.findings[0], anchorSides: ['RIGHT', 'LEFT'] },
+    { ...report.findings[1], anchorSides: ['LEFT'] },
+    { ...context, contextLine: line },
+    { ...report.findings[3], anchorSides: ['RIGHT'] },
+  ])
 })

@@ -300,8 +300,8 @@ async function providerOutput(job, target, options, metric, structured) {
     try {
       if (job.validate) job.validate(result)
       else synthesize([{ output: result, metric }])
-    } catch {
-      throw new OutputError(job.name, target, 'model-output validation', null)
+    } catch (error) {
+      throw new OutputError(job.name, target, 'model-output validation', null, error)
     }
   }
   return result
@@ -335,7 +335,7 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
       const attempt = { name: job.name }
       const strict = firstError
         ? 'Previous attempt failed: ' +
-          firstError.details.stage +
+          (firstError.details.reason || firstError.details.stage) +
           '. STRICT JSON: Return exactly one complete JSON object. No Markdown, commentary or trailing text.\n'
         : ''
       try {

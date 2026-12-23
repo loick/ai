@@ -21,6 +21,7 @@ const fs=require('node:fs'), root=process.env.PR_FLOW_HOME
 const args=process.argv.slice(2)
 const prompt=fs.readFileSync(0,'utf8')
 const name='${name}'
+if(prompt.startsWith('Previous attempt failed:'))fs.writeFileSync(root+'/retry',prompt)
 const log=root+'/'+name+'.log'
 const count=fs.existsSync(log)?fs.readFileSync(log,'utf8').trim().split('\\n').length:0
 const flag=name==='claude'?'--json-schema':'--output-schema'
@@ -280,4 +281,51 @@ test('unexpected alternative models preserve accounting and primary results', as
       assert.equal(result.comparison.modelMismatch, true)
     }
   }
+})
+
+test('triage retries with a safe reason and records it without the private path', async () => {
+  const { infer } = await import('../review.js')
+  const { verified } = await import('../review-publication.js')
+  const { files, state } = await import('../store.js')
+  const c = structuredClone(defaults)
+  c.providers.claude.enabled = true
+  c.routing.reviewers = { triage: { provider: 'claude' } }
+  c.history = { enabled: true, storage: 'local' }
+  const file = 'private-path.js'
+  const decision = { id: 'a', verdict: 'publish', issue: 'bug', fix: 'fix', evidence: 'proof' }
+  const job = {
+    name: 'triage',
+    tier: 'standard',
+    validate: (out) => verified([{ id: 'a', file }], out, new Map([[file, new Set([2])]])),
+  }
+  fs.rmSync(home + '/claude.log', { force: true })
+  const responses = [1, 2].map((line) => JSON.stringify({ decisions: [{ ...decision, line }] }))
+  fs.writeFileSync(home + '/responses.json', JSON.stringify(responses))
+  const before = new Set(files(state + '/diagnostics'))
+  const { metric } = await infer({ key: 'fixture', c }, job, 'verify', null, 1, true)
+  assert.equal(metric.attempts, 2)
+  const report = files(state + '/diagnostics').find((f) => !before.has(f))
+  const entry = JSON.parse(fs.readFileSync(report, 'utf8'))
+  assert.match(entry.reason, /Invalid inline anchor.*candidate 1/)
+  assert.equal(entry.recovered, true)
+  assert.doesNotMatch(JSON.stringify(entry), /private-path/)
+  const retry = fs.readFileSync(home + '/retry', 'utf8')
+  assert.ok(retry.includes(entry.reason))
+  assert.doesNotMatch(retry, /private-path/)
+
+  fs.rmSync(home + '/claude.log')
+  const previous = new Set(files(state + '/diagnostics'))
+  job.validate = (out) => {
+    if (out.decisions[0].line === 1) throw new Error('private-validator-marker')
+  }
+  await infer({ key: 'fixture', c }, job, 'verify', null, 1, true)
+  const genericReport = files(state + '/diagnostics').find((f) => !previous.has(f))
+  const genericRetry = fs.readFileSync(home + '/retry', 'utf8')
+  assert.match(genericRetry, /Previous attempt failed: model-output validation/)
+  assert.doesNotMatch(genericRetry, /private-validator-marker/)
+  const genericEntry = JSON.parse(fs.readFileSync(genericReport, 'utf8'))
+  assert.equal(genericEntry.stage, 'model-output validation')
+  assert.equal(genericEntry.recovered, true)
+  assert.equal(Object.hasOwn(genericEntry, 'reason'), false)
+  assert.doesNotMatch(JSON.stringify(genericEntry), /private-validator-marker/)
 })

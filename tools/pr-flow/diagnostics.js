@@ -17,22 +17,26 @@ export function providerFailure(message) {
   return 'unknown'
 }
 
+// Triage checks use fixed labels only. Never include a path or model text.
+export class TriageError extends Error {}
+
 export class OutputError extends Error {
-  constructor(role, target, stage, position) {
+  constructor(role, target, stage, position, cause) {
     const { provider, model } = target
+    const reason = cause instanceof TriageError ? cause.message : undefined
     super(
       [
         role,
         provider,
         model || 'default',
         stage,
-        stage === 'provider invocation' ? 'failed' : 'invalid output',
+        stage === 'provider invocation' ? 'failed' : reason || 'invalid output',
         position == null ? '' : 'position ' + position,
       ]
         .filter(Boolean)
         .join(' · '),
     )
-    this.details = { role, provider, model: model || 'default', stage, position }
+    this.details = { role, provider, model: model || 'default', stage, position, reason }
   }
 }
 
@@ -97,6 +101,7 @@ export async function diagnose(ctx, error, recovered, attempts) {
     model,
     stage,
     position,
+    ...(error.details.reason && { reason: error.details.reason }),
     ...(stage === 'provider invocation' && { category: error.category || 'unknown' }),
     attempts,
     recovered,
