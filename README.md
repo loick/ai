@@ -21,7 +21,7 @@ A mindset, not a rulebook. The principles are stable; the numbers and mechanics 
 
 The [PR Flow toolkit](./tools/pr-flow/README.md) includes six skills, a terminal board and an on-demand watcher. Use `/pr` for reviewed publication or to draft the description alone. The watcher requires Node 22+, Git and an authenticated GitHub CLI. Installation alone does not start it.
 
-Portable AI coding-agent config, shared across machines and tools. `install.sh` links `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to the same `AGENTS.md`, and exposes the shared `RTK.md` guide to both clients. Custom skills are linked into `~/.claude/skills` for Claude Code and `~/.agents/skills` for Codex. Remote skills are installed for Claude Code, Codex, and Cursor. Subagents, slash commands and MCP setup are configured for Claude Code.
+Portable AI coding-agent config, shared across machines and tools. `install.sh` links `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to the same `AGENTS.md`, and exposes the shared `RTK.md` guide to both clients. Custom skills are linked into `~/.claude/skills` for Claude Code and `~/.agents/skills` for Codex. Remote skills are installed for Claude Code, Codex, and Cursor. Plugins and MCP servers are configured for both clients. Slash commands are configured for Claude Code. Both clients default to automatic approval review: `auto` mode in Claude Code, `auto_review` with the `workspace-write` sandbox in Codex.
 
 ### Prerequisites
 
@@ -45,7 +45,9 @@ cp .env.example .env   # fill in your tokens
 
 Re-run `./install.sh` to reconcile the managed configuration. Native RTK hook declarations are deduplicated on each run. Restart Claude Code and Codex afterward so new sessions load the hooks and shared instructions. Use this installer for RTK setup: running `rtk init` directly can rewrite the shared documents through their symlinks.
 
-Check registration with `rtk init --show` and `rtk init --codex --show`. In Codex, open `/hooks` and review/trust the new RTK hook before testing: newly added or changed non-managed hooks are skipped until trusted. Verify a supported command is rewritten once in each client. Run `node --test setup-rtk.test.mjs` for the configuration merge checks.
+Each run also removes skills, commands, plugins and MCP servers that an earlier run installed and this repo no longer lists. Anything the installer did not add stays in place. Run `./install.sh --dry-run` to preview the removals. Installed items are recorded in `~/.local/state/ai/installed.json`; removed files go to the Trash, or to `~/.local/state/ai/removed` without one.
+
+Check registration with `rtk init --show` and `rtk init --codex --show`. In Codex, open `/hooks` and review/trust the new RTK hook before testing: newly added or changed non-managed hooks are skipped until trusted. Verify a supported command is rewritten once in each client. Run `node --test setup-rtk.test.mjs prune.test.mjs` for the configuration merge and removal checks.
 
 After downloading remote skills, the installer applies `patches/grilling.patch` to ask one question at a time. Upstream remains the source; if the patch no longer applies, installation fails so the customization can be reviewed.
 
@@ -63,10 +65,10 @@ Use `/pr-feedback <GitHub PR URL>` to watch a PR until it merges and decide on f
 
 - `AGENTS.md`: global agent instructions (`CLAUDE.md` is a symlink)
 - `RTK.md`: rule file `@`-imported by `AGENTS.md`
-- `agents.txt`: subagents to pull from the upstream catalog
 - `skills/`: custom skills; `skills.txt`: remote skills to install
 - `commands/`: global slash commands
-- `plugins.txt`: Claude Code plugins and their marketplaces
+- `plugins.txt`: Claude Code and Codex plugins and their marketplaces
+- `prune.mjs`: removes items retired from this repo
 - `setup-mcp.sh`: MCP server and permission configuration
 
 ### Secrets

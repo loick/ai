@@ -24,6 +24,13 @@ add_mcp() {
   echo "  ✔ MCP '$name' configured"
 }
 
+# Register an MCP server in Codex when absent, keeping existing approvals and logins.
+# Usage: add_codex_mcp <name> (--url <url> | -- <command>...)
+add_codex_mcp() {
+  command -v codex > /dev/null 2>&1 || return 0
+  codex mcp get "$1" > /dev/null 2>&1 || codex mcp add "$@"
+}
+
 # Add a permission if it doesn't already exist.
 # Usage: add_permission <tool>
 add_permission() {
@@ -41,12 +48,13 @@ add_permission() {
   echo "  ✔ Permission '$tool' added"
 }
 
-echo "Configuring Claude MCP servers..."
+echo "Configuring MCP servers for Claude Code and Codex..."
 
 add_mcp "context7" '{
   "command": "npx",
   "args": ["-y", "@upstash/context7-mcp@latest"]
 }'
+add_codex_mcp context7 -- npx -y @upstash/context7-mcp@latest
 
 add_permission "mcp__context7__resolve-library-id"
 add_permission "mcp__context7__query-docs"
@@ -55,6 +63,7 @@ add_mcp "chrome-devtools" '{
   "command": "npx",
   "args": ["-y", "chrome-devtools-mcp@latest"]
 }'
+add_codex_mcp chrome-devtools -- npx -y chrome-devtools-mcp@latest
 
 # Lazyweb's OAuth only accepts hosted Claude connectors: local clients send its
 # install token as a Bearer header. The token is minted once and kept out of Git.
@@ -84,6 +93,7 @@ add_mcp "duo-gallery" '{
   "type": "http",
   "url": "https://duogallery.io/mcp"
 }'
+add_codex_mcp duo-gallery --url https://duogallery.io/mcp
 
 if command -v codex > /dev/null 2>&1; then
   if [ -n "$LAZYWEB_TOKEN" ]; then
@@ -92,9 +102,6 @@ if command -v codex > /dev/null 2>&1; then
     codex mcp remove lazyweb > /dev/null 2>&1 || true
     printf '\n[mcp_servers.lazyweb]\nurl = "https://www.lazyweb.com/mcp"\nhttp_headers = { Authorization = "Bearer %s" }\n' \
       "$LAZYWEB_TOKEN" >> "${CODEX_HOME:-$HOME/.codex}/config.toml"
-  fi
-  if ! codex mcp get duo-gallery > /dev/null 2>&1; then
-    codex mcp add duo-gallery --url https://duogallery.io/mcp
   fi
 fi
 
@@ -111,6 +118,7 @@ if command -v argent > /dev/null 2>&1; then
     "command": "argent",
     "args": ["mcp"]
   }'
+  add_codex_mcp argent -- argent mcp
 else
   echo "  ⚠ argent CLI unavailable (npm install failed?) — skipping argent MCP"
 fi
