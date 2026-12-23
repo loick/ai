@@ -12,7 +12,7 @@ process.env.PR_FLOW_HOME = home
 process.env.CODEX_THREAD_ID = 'parent'
 delete process.env.CLAUDE_CODE_SESSION_ID
 process.env.PATH = home + path.delimiter + process.env.PATH
-const { run, git, save, state, jobFile } = await import('../store.js')
+const { run, git, save, state, jobFile, hash, read } = await import('../store.js')
 const { syncWorktreeLocks } = await import('../worktree-locks.js')
 const cli = (cwd, ...args) =>
   run(process.execPath, [fileURLToPath(new URL('../cli.js', import.meta.url)), ...args], { cwd })
@@ -41,8 +41,9 @@ const locks = async () =>
 const gh = home + '/gh'
 fs.writeFileSync(gh, '#!/bin/sh\ncat "$PR_FLOW_HOME/pr.json"\n', { mode: 0o755 })
 const empty = { nodes: [], totalCount: 0 }
-function snapshot(branch, status = 'OPEN') {
+function snapshot(branch, status = 'OPEN', mergeQueueEntry) {
   const pullRequest = {
+    mergeQueueEntry,
     state: status,
     headRefOid: 'a'.repeat(40),
     baseRefOid: 'b'.repeat(40),
@@ -96,16 +97,87 @@ test('a published worker can be removed while its PR and sibling remain active',
   assert.equal((await locks()).length, 3)
   snapshot('publishing')
   await cli(dir, 'watch', '102')
-  await syncWorktreeLocks()
-  assert.equal((await locks()).length, 2)
   await git(root, 'worktree', 'remove', dir)
   await syncWorktreeLocks()
-  snapshot('publishing', 'MERGED')
+  assert.equal((await locks()).length, 2)
   const { tickOne } = await import('../watcher.js')
+  snapshot('publishing', 'OPEN', { position: 2 })
+  await tickOne('acme/demo#102', true)
+  const job = read(jobFile('acme/demo#102'))
+  assert.equal(job.root, parent)
+  assert.equal(job.snapshot.mergeQueue.position, 2)
+  assert.equal(job.status, 'in-merge-queue')
+  assert.equal(job.error, null)
+  snapshot('publishing', 'MERGED')
   await tickOne('acme/demo#102', true)
   assert.equal(fs.existsSync(jobFile('acme/demo#102')), false)
   assert.equal((await locks()).length, 1)
   await cli(b, 'unwatch', '101')
+  assert.deepEqual(await locks(), [])
+})
+
+for (const missing of [false, true]) {
+  const reason = missing ? 'verification failed' : 'repository mismatch'
+  test('watch retains the worker when handoff reports ' + reason, async () => {
+    const source = missing ? parent : home + '/clone'
+    if (!missing) {
+      await git(home, 'clone', root, source)
+      await git(source, 'remote', 'set-url', 'origin', 'https://github.com/acme/demo.git')
+    }
+    await cli(source, 'begin', '--title', 'Fallback', '--branch', 'worker-a')
+    if (missing) fs.renameSync(source, source + '.offline')
+    try {
+      snapshot('worker-a')
+      await cli(a, 'watch', '103')
+      const job = read(jobFile('acme/demo#103'))
+      assert.equal(job.root, a)
+      assert.equal(job.parentCheckout, undefined)
+      assert.ok(job.activity.at(-1).text.endsWith(reason))
+      const listing = await git(root, 'worktree', 'list', '--porcelain')
+      const worker = listing.split('\n\n').find((row) => row.startsWith('worktree ' + a + '\n'))
+      assert.match(worker, /locked PR Flow watch/)
+    } finally {
+      if (missing) fs.renameSync(source + '.offline', source)
+      await cli(a, 'unwatch', '103')
+    }
+    assert.deepEqual(await locks(), [])
+  })
+}
+
+function seedLegacyOwners() {
+  const file = state + '/worktree-locks.json'
+  const records = read(file)
+  for (const entry of records) if (entry.owners) entry.owners = [hash('session:parent')]
+  save(file, records)
+}
+
+test('legacy session ownership protects a detached historical checkout', async () => {
+  snapshot('worker-a')
+  await cli(root, 'watch', '104')
+  const before = await locks()
+  assert.equal(before.length, 1)
+  seedLegacyOwners()
+  await git(a, 'switch', '--detach')
+  try {
+    await syncWorktreeLocks()
+    assert.deepEqual(await locks(), before)
+    await cli(root, 'unwatch', '104')
+    assert.deepEqual(await locks(), [])
+  } finally {
+    await git(a, 'switch', 'worker-a')
+  }
+})
+
+test('legacy session ownership keeps development eligible after the last watch', async () => {
+  snapshot('worker-a')
+  await cli(a, 'watch', '105')
+  const item = JSON.parse(await cli(parent, 'begin', '--title', 'Legacy', '--branch', 'legacy'))
+  await cli(a, 'unwatch', '105')
+  seedLegacyOwners()
+  await git(root, 'worktree', 'add', '-b', 'legacy', home + '/legacy')
+  await syncWorktreeLocks()
+  assert.equal((await locks()).length, 2)
+  await cli(parent, 'drop', item.id)
   assert.deepEqual(await locks(), [])
 })
 

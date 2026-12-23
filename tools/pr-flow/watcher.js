@@ -152,6 +152,7 @@ export async function register(ctx, number, opt = {}, prior) {
       [s.title, s.description].filter(Boolean).join('\n')
     p.author ??= cached?.author
     p.initiative ??= cached?.initiative
+    let handoff
     const work = localWork(repo, s.branch)
     if (work) {
       p.initiative = work.initiative || p.initiative
@@ -161,12 +162,17 @@ export async function register(ctx, number, opt = {}, prior) {
       p.position = work.position
       if (work.root && work.root !== root) {
         // Keep polling after the publishing worker's checkout is removed.
-        const parent = await identify(work.root).catch(() => null)
-        const worker = await identify(root).catch(() => null)
+        const [parent, worker] = await Promise.all([
+          identify(work.root).catch(() => null),
+          identify(root).catch(() => null),
+        ])
         if (parent && worker && parent.common === worker.common && parent.root !== worker.root) {
           p.root = parent.root
           p.parentCheckout = true
+          handoff = 'polling from parent'
         } else {
+          if (!parent || !worker) handoff = 'kept worker · verification failed'
+          else if (parent.common !== worker.common) handoff = 'kept worker · repository mismatch'
           p.protectedRoots = [work.root]
         }
       }
@@ -177,7 +183,7 @@ export async function register(ctx, number, opt = {}, prior) {
     p.snapshot = s
     p.ciWait = { head: s.head, since: Date.now() }
     resetBudget(p)
-    progress(p, c, 'Tracking started')
+    progress(p, c, ['Tracking started', handoff].filter(Boolean).join(' · '))
     persist(p)
     fs.rmSync(detached(key), { force: true })
     await published(p)

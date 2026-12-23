@@ -13,6 +13,9 @@ import {
 const journal = state + '/worktree-locks.json'
 // Sessions coordinate discovery. Each PR or development item owns its own locks.
 const owner = (item) => hash('pr:' + item.key)
+// Older journals cannot distinguish siblings. Keep existing session locks until
+// the last item leaves, but never assign a session owner to a new checkout.
+const legacyOwner = (item) => item.session && hash('session:' + item.session)
 const canonical = async (path) => path && (await realpath(path).catch(() => path))
 
 // A focused pass only acquires protection. Only a complete snapshot can authorize release.
@@ -166,6 +169,7 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
         for (const p of watches) {
           const id = owner(p)
           active.add(id)
+          if (p.session) active.add(legacyOwner(p))
           const root = await sourceRoot(p, checkout || p.root, !!checkout)
           add(root, id)
           if (focused) await acquire(root)
@@ -189,7 +193,10 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
             const id = owner(item)
             if (watch && !watching.has(item.session)) continue
             active.add(id)
-            const eligible = watching.has(item.session) || previousOwners.has(id)
+            const legacy = legacyOwner(item)
+            if (legacy) active.add(legacy)
+            const eligible =
+              watching.has(item.session) || previousOwners.has(id) || previousOwners.has(legacy)
             const root = await sourceRoot(item, item.root)
             // Sharing the primary checkout alone never grants ownership of its siblings.
             if (eligible || entries.has(root)) add(root, id)
