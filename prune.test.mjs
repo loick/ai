@@ -33,9 +33,9 @@ function setup(t, { clientStatus = 0 } = {}) {
     state: () => JSON.parse(readFileSync(join(home, '.local/state/ai/installed.json'), 'utf8')),
     calls: () => (existsSync(join(root, 'calls')) ? readFileSync(join(root, 'calls'), 'utf8').trim().split('\n') : []),
     trashed: () => readdirSync(join(home, '.Trash'), { recursive: true }).map(String),
-    run(...args) {
+    run(args = [], status = 0) {
       const result = spawnSync(process.execPath, [join(root, 'repo/prune.mjs'), ...args], { env, encoding: 'utf8' })
-      assert.equal(result.status, 0, result.stderr)
+      assert.equal(result.status, status, result.stderr)
       return result.stdout
     },
   }
@@ -52,7 +52,7 @@ function installOldItems({ write, home }) {
   write('home/.agents/.skill-lock.json', { version: 3, skills: { gone: {}, remote: {} } })
   write('home/.claude/plugins/installed_plugins.json', { plugins: { 'gone@market': [], 'keep@market': [], 'mine@market': [] } })
   write('home/.claude.json', { mcpServers: { gone: {}, keep: {}, linear: {} } })
-  write('home/.codex/config.toml', '[mcp_servers.gone]\n[mcp_servers.linear]\n[plugins."gone@market"]\n')
+  write('home/.codex/config.toml', '[mcp_servers.gone] # comment\n[mcp_servers.linear]\n[plugins."gone@market"]\n')
 }
 
 test('removes only retired items it installed, and is repeatable', t => {
@@ -78,7 +78,7 @@ test('dry run reports retired items without changing anything', t => {
   const context = setup(t)
   installOldItems(context)
   const before = context.state()
-  const output = context.run('--dry-run')
+  const output = context.run(['--dry-run'])
   assert.match(output, /would remove .*skills\/gone/)
   assert.match(output, /would run codex mcp remove gone/)
   assert.ok(lstatSync(join(context.home, '.claude/skills/linked')).isSymbolicLink())
@@ -91,7 +91,7 @@ test('dry run reports retired items without changing anything', t => {
 test('failed client removals stay recorded for the next install', t => {
   const context = setup(t, { clientStatus: 1 })
   installOldItems(context)
-  context.run()
+  context.run([], 1)
   assert.deepEqual(context.state().mcp, ['gone', 'keep', 'optional'])
   assert.deepEqual(context.state().plugins, ['gone@market', 'keep@market'])
 })
@@ -99,16 +99,26 @@ test('failed client removals stay recorded for the next install', t => {
 test('first run cleans legacy agents and skills but keeps personal ones', t => {
   const context = setup(t)
   context.write('home/.claude/agents-src/categories/01-core/qa-expert.md', '')
-  for (const name of ['qa-expert', 'mine']) {
+  context.write('home/.claude/agents-src/categories/01-core/unselected.md', '')
+  for (const name of ['qa-expert', 'unselected', 'mine']) {
     context.write(`home/.claude/agents/${name}.md`, '')
     context.write(`home/.codex/agents/${name}.toml`, '')
   }
-  context.write('home/.agents/.skill-lock.json', { skills: { teach: {} } })
-  for (const skill of ['teach', 'wizard']) context.write(`home/.claude/skills/${skill}/SKILL.md`, '')
+  context.write('home/.agents/.skill-lock.json', { skills: { teach: { source: 'mattpocock/skills' }, retro: { source: 'someone/else' } } })
+  for (const skill of ['teach', 'retro', 'wizard']) context.write(`home/.claude/skills/${skill}/SKILL.md`, '')
   context.run()
-  assert.deepEqual(readdirSync(join(context.home, '.claude/agents')), ['mine.md'])
-  assert.deepEqual(readdirSync(join(context.home, '.codex/agents')), ['mine.toml'])
+  assert.deepEqual(readdirSync(join(context.home, '.claude/agents')), ['mine.md', 'unselected.md'])
+  assert.deepEqual(readdirSync(join(context.home, '.codex/agents')), ['mine.toml', 'unselected.toml'])
   assert.equal(existsSync(join(context.home, '.claude/agents-src')), false)
-  // wizard is absent from the lock, so it was not installed by the skills CLI.
-  assert.deepEqual(readdirSync(join(context.home, '.claude/skills')), ['wizard'])
+  // retro came from another source and wizard is absent from the lock, so both are personal.
+  assert.deepEqual(readdirSync(join(context.home, '.claude/skills')), ['retro', 'wizard'])
+})
+
+test('a wildcard source keeps recorded skills for a later install', t => {
+  const context = setup(t)
+  installOldItems(context)
+  context.write('repo/skills.txt', 'https://example.com/repo *\n')
+  context.run()
+  assert.deepEqual(context.state().skills, ['custom', 'gone', 'linked'])
+  assert.ok(existsSync(join(context.home, '.claude/skills/gone')))
 })

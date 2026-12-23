@@ -45,7 +45,7 @@ cp .env.example .env   # fill in your tokens
 
 Re-run `./install.sh` to reconcile the managed configuration. Native RTK hook declarations are deduplicated on each run. Restart Claude Code and Codex afterward so new sessions load the hooks and shared instructions. Use this installer for RTK setup: running `rtk init` directly can rewrite the shared documents through their symlinks.
 
-Each run also removes skills, commands, plugins and MCP servers that an earlier run installed and this repo no longer lists. Anything the installer did not add stays in place. Run `./install.sh --dry-run` to preview the removals. Installed items are recorded in `~/.local/state/ai/installed.json`; removed files go to the Trash, or to `~/.local/state/ai/removed` without one.
+Each run also removes skills, commands, plugins and MCP servers that this repo listed at an earlier install and no longer lists. Anything it never listed stays in place. Run `./install.sh --dry-run` to preview the removals. Installed items are recorded in `~/.local/state/ai/installed.json`; removed files go to the Trash, or to `~/.local/state/ai/removed` without one.
 
 Check registration with `rtk init --show` and `rtk init --codex --show`. In Codex, open `/hooks` and review/trust the new RTK hook before testing: newly added or changed non-managed hooks are skipped until trusted. Verify a supported command is rewritten once in each client. Run `node --test setup-rtk.test.mjs prune.test.mjs` for the configuration merge and removal checks.
 

@@ -200,7 +200,7 @@ tmp=$(mktemp)
 {
   printf '%s\n' 'approval_policy = "on-request"' 'approvals_reviewer = "auto_review"' 'sandbox_mode = "workspace-write"'
   awk '/^[[:space:]]*\[/ { table = 1 } table || !/^[[:space:]]*(approval_policy|approvals_reviewer|sandbox_mode)[[:space:]]*=/' "$CODEX_CONFIG"
-} > "$tmp" && cat "$tmp" > "$CODEX_CONFIG" || exit 1
+} > "$tmp" && cat "$tmp" > "$CODEX_CONFIG" || { rm -f "$tmp"; exit 1; }
 rm -f "$tmp"
 echo "✔ Codex automatic approval review configured"
 

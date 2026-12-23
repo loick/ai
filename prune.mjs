@@ -1,11 +1,11 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-// Remove what an earlier install added and this repo no longer lists.
-// Anything the installer never added (Linear, Orca, project tools) is left alone.
+// Remove what this repo listed at an earlier install and no longer lists.
+// Listing a name makes the repo its owner. Names it never listed (Linear, Orca, project tools) are left alone.
 const dryRun = process.argv.includes('--dry-run')
 const repo = dirname(fileURLToPath(import.meta.url))
 const home = homedir()
@@ -33,12 +33,24 @@ const wanted = {
   mcp: [...readFileSync(join(repo, 'setup-mcp.sh'), 'utf8').matchAll(/^\s*add_mcp "([^"]+)"/gm)].map(match => match[1]),
 }
 
-// Skills retired before installs were recorded. The lock proves they came from the skills CLI.
+// Skills retired before installs were recorded. The lock tells them apart from personal skills with the same name.
 const lock = json(lockFile)
 const retiredSkills = [
   'domain-modeling', 'improve-codebase-architecture', 'loop-me', 'retro', 'teach', 'to-questionnaire',
   'wait-what', 'wizard', 'writing-beats', 'writing-fragments',
-].filter(name => lock.skills?.[name])
+].filter(name => lock.skills?.[name]?.source === 'mattpocock/skills')
+// Agents retired before installs were recorded. Codex held converted copies of the same selection.
+const retiredAgents = `
+  api-designer backend-developer frontend-developer fullstack-developer websocket-engineer ui-designer
+  expo-react-native-expert javascript-pro react-specialist sql-pro typescript-pro database-administrator
+  deployment-engineer devops-engineer docker-expert platform-engineer security-engineer sre-engineer
+  accessibility-tester architect-reviewer chaos-engineer code-reviewer compliance-auditor debugger
+  error-detective performance-engineer qa-expert security-auditor ai-engineer data-analyst data-engineer
+  data-scientist database-optimizer postgres-pro dx-optimizer git-workflow-manager mcp-developer
+  refactoring-specialist tooling-engineer mobile-app-developer payment-integration seo-specialist
+  business-analyst content-marketer customer-success-manager legal-advisor product-manager project-manager
+  ux-researcher multi-agent-coordinator competitive-analyst data-researcher market-researcher research-analyst
+`.trim().split(/\s+/)
 const previous = existsSync(stateFile) ? json(stateFile) : { skills: retiredSkills }
 
 function discard(path) {
@@ -47,9 +59,15 @@ function discard(path) {
   console.log(`  ${dryRun ? 'would remove' : '✔ removed'} ${path}`)
   if (dryRun) return
   if (stat.isSymbolicLink()) return unlinkSync(path)
-  const target = join(removed, path.slice(home.length + 1).replaceAll('/', '__'))
+  const target = join(removed, relative(home, path).replaceAll('/', '__'))
   mkdirSync(removed, { recursive: true })
-  renameSync(path, target)
+  try {
+    renameSync(path, target)
+  } catch (error) {
+    if (error.code !== 'EXDEV') throw error
+    cpSync(path, target, { recursive: true })
+    rmSync(path, { recursive: true })
+  }
 }
 
 function run(present, command, ...args) {
@@ -61,7 +79,7 @@ function run(present, command, ...args) {
   return ok
 }
 
-const codexHas = table => read(join(codexDir, 'config.toml')).split('\n').some(line => table.includes(line.trim()))
+const codexHas = table => read(join(codexDir, 'config.toml')).split('\n').some(line => table.some(header => line.trim().startsWith(header)))
 
 const removers = {
   skills(name) {
@@ -93,9 +111,7 @@ console.log(dryRun ? 'Checking for retired items...' : 'Removing retired items..
 // Agents came from a cloned catalog that only older versions of install.sh created.
 const catalog = join(claudeDir, 'agents-src')
 if (existsSync(join(catalog, 'categories'))) {
-  for (const file of readdirSync(join(catalog, 'categories'), { recursive: true })) {
-    const name = basename(file, '.md')
-    if (!file.endsWith('.md') || name === 'README') continue
+  for (const name of retiredAgents) {
     discard(join(claudeDir, 'agents', `${name}.md`))
     discard(join(codexDir, 'agents', `${name}.toml`))
   }
@@ -103,15 +119,18 @@ if (existsSync(join(catalog, 'categories'))) {
 }
 
 const installed = {}
+const outstanding = []
 for (const [kind, remove] of Object.entries(removers)) {
   const known = previous[kind] ?? []
   // A `*` entry installs a whole repo, so retired skills cannot be told apart from current ones.
-  const retired = wanted[kind].includes('*') ? [] : known.filter(name => !wanted[kind].includes(name))
+  const wildcard = wanted[kind].includes('*')
+  const retired = wildcard ? [] : known.filter(name => !wanted[kind].includes(name))
   for (const name of retired) {
     if (basename(name) !== name || name.startsWith('.') || name.startsWith('-')) throw new Error(`Unexpected ${kind} name: ${name}`)
   }
   const failed = retired.filter(name => !remove(name))
-  installed[kind] = [...new Set([...wanted[kind].filter(name => name !== '*'), ...failed])].sort()
+  installed[kind] = [...new Set([...wanted[kind].filter(name => name !== '*'), ...failed, ...(wildcard ? known : [])])].sort()
+  outstanding.push(...failed)
 }
 
 if (dryRun) {
@@ -120,5 +139,10 @@ if (dryRun) {
   mkdirSync(dirname(stateFile), { recursive: true })
   writeFileSync(stateFile, JSON.stringify(installed, null, 2) + '\n')
   if (existsSync(removed)) console.log(`  Removed files are kept in ${removed}`)
-  console.log('✔ Setup matches the repo')
+  if (outstanding.length) {
+    console.error(`✘ Could not remove: ${outstanding.join(', ')}`)
+    process.exitCode = 1
+  } else {
+    console.log('✔ Retired items removed')
+  }
 }
