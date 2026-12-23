@@ -169,7 +169,8 @@ export async function syncWorktreeLocks({ watch, checkout, development } = {}) {
         for (const p of watches) {
           const id = owner(p)
           active.add(id)
-          if (p.session) active.add(legacyOwner(p))
+          const legacy = legacyOwner(p)
+          if (legacy) active.add(legacy)
           const root = await sourceRoot(p, checkout || p.root, !!checkout)
           add(root, id)
           if (focused) await acquire(root)

@@ -161,7 +161,10 @@ test('legacy session ownership protects a detached historical checkout', async (
   try {
     await syncWorktreeLocks()
     assert.deepEqual(await locks(), before)
+    const item = JSON.parse(await cli(root, 'begin', '--title', 'Sibling', '--branch', 'sibling'))
     await cli(root, 'unwatch', '104')
+    assert.deepEqual(await locks(), before)
+    await cli(root, 'drop', item.id)
     assert.deepEqual(await locks(), [])
   } finally {
     await git(a, 'switch', 'worker-a')
@@ -174,9 +177,12 @@ test('legacy session ownership keeps development eligible after the last watch',
   const item = JSON.parse(await cli(parent, 'begin', '--title', 'Legacy', '--branch', 'legacy'))
   await cli(a, 'unwatch', '105')
   seedLegacyOwners()
-  await git(root, 'worktree', 'add', '-b', 'legacy', home + '/legacy')
+  const worker = home + '/legacy'
+  await git(root, 'worktree', 'add', '-b', 'legacy', worker)
   await syncWorktreeLocks()
   assert.equal((await locks()).length, 2)
+  const entry = read(state + '/worktree-locks.json').find((record) => record.root === worker)
+  assert.equal(entry.owners.includes(hash('session:parent')), false)
   await cli(parent, 'drop', item.id)
   assert.deepEqual(await locks(), [])
 })
