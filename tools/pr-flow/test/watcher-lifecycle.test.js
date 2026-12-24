@@ -19,6 +19,18 @@ async function until(condition) {
   assert.fail('Timed out waiting for ' + condition)
 }
 
+function mockSleep(body) {
+  const script = `
+    import timers from 'node:timers/promises'
+    import { syncBuiltinESMExports } from 'node:module'
+    import fs from 'node:fs'
+    const sleep = timers.setTimeout
+    ${body}
+    syncBuiltinESMExports()
+  `
+  return ['--import', 'data:text/javascript,' + encodeURIComponent(script)]
+}
+
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-flow-lifecycle-'))
   const daemon = home + '/state/daemon.json'
@@ -38,17 +50,24 @@ function fixture(t) {
     await until(() => fs.existsSync(daemon))
     assert.equal(JSON.parse(fs.readFileSync(daemon)).pid, pid)
   }
+  const releases = []
   const watcher = () => {
     const exited = exec(process.execPath, ['-e', 'process.stdin.resume()'], { timeout: 70000 })
-    fs.writeFileSync(daemon, JSON.stringify({ pid: exited.child.pid }))
-    return async () => {
-      exited.child.stdin.end()
+    const release = async () => {
+      if (!exited.child.stdin.writableEnded) exited.child.stdin.end()
       await exited
     }
+    releases.push(release)
+    fs.writeFileSync(daemon, JSON.stringify({ pid: exited.child.pid }))
+    return release
   }
   t.after(async () => {
-    if (fs.existsSync(daemon)) await run('stop')
-    fs.rmSync(home, { recursive: true, force: true })
+    try {
+      await Promise.all(releases.map((release) => release()))
+      if (fs.existsSync(daemon)) await run('stop')
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true })
+    }
   })
   return { run, daemon, stopped, ready, watcher }
 }
@@ -75,7 +94,7 @@ for (const command of ['stop', 'restart']) {
     } else {
       assert.equal(output, 'Stopped')
       assert.equal(repeated, 'Stopped')
-      assert.ok(fs.existsSync(stopped))
+      assert.equal(JSON.parse(fs.readFileSync(stopped)), true)
       assert.equal(await run('stop'), 'Stopped')
     }
   })
@@ -84,16 +103,21 @@ for (const command of ['stop', 'restart']) {
     const { run, daemon, stopped, watcher } = fixture(t)
     const release = watcher()
     const original = JSON.parse(fs.readFileSync(daemon))
-    const clock = 'let now = 0; Date.now = () => now += 30000'
+    const clock = mockSleep(`
+      let now = 0
+      Date.now = () => now
+      timers.setTimeout = async () => {
+        if (now === 60000) throw Error('Waited beyond deadline')
+        now = now === 0 ? 59999 : 60000
+        console.error('elapsed', now)
+      }
+    `)
     try {
-      await assert.rejects(
-        run(command, ['--import', 'data:text/javascript,' + encodeURIComponent(clock)]),
-        {
-          code: 1,
-          stderr: /60 seconds.*stop request remains.*pr-flow start/,
-        },
-      )
-      assert.deepEqual(JSON.parse(fs.readFileSync(stopped)), original)
+      await assert.rejects(run(command, clock), {
+        code: 1,
+        stderr: /elapsed 59999\nelapsed 60000\n.*60 seconds.*stop request remains.*pr-flow start/,
+      })
+      assert.equal(JSON.parse(fs.readFileSync(stopped)).pid, original.pid)
       assert.deepEqual(JSON.parse(fs.readFileSync(daemon)), original)
     } finally {
       await release()
@@ -101,23 +125,46 @@ for (const command of ['stop', 'restart']) {
   })
 }
 
-test('start waits for a new stop request received while draining', async (t) => {
-  const { run, daemon, stopped, ready, watcher } = fixture(t)
-  const releaseFirst = watcher()
-  fs.copyFileSync(daemon, stopped)
-  const result = run('start')
-  assert.equal(await Promise.race([result, sleep(500)]), undefined)
-  const releaseSecond = watcher()
-  fs.copyFileSync(daemon, stopped)
-  await releaseFirst()
-  try {
-    assert.equal(await Promise.race([result, sleep(500)]), undefined)
-    assert.ok(fs.existsSync(stopped))
-  } finally {
-    fs.unlinkSync(daemon)
+for (const source of ['marker', 'daemon']) {
+  test(`start waits for a replacement visible only through the ${source}`, async (t) => {
+    const { run, daemon, stopped, ready, watcher } = fixture(t)
+    const releaseFirst = watcher()
+    fs.copyFileSync(daemon, stopped)
+    const observed = stopped + '.observed'
+    const result = run(
+      'start',
+      mockSleep(`
+      timers.setTimeout = (delay) => {
+        fs.writeFileSync(${JSON.stringify(observed)}, '')
+        return sleep(delay)
+      }
+    `),
+    )
+    await until(() => fs.existsSync(observed))
+    const releaseSecond = watcher()
+    const { pid } = JSON.parse(fs.readFileSync(daemon))
+    if (source === 'marker') {
+      fs.copyFileSync(daemon, stopped)
+      fs.unlinkSync(daemon)
+    }
+    await releaseFirst()
+    if (source === 'daemon') {
+      await until(() => JSON.parse(fs.readFileSync(stopped)).pid === pid)
+      fs.unlinkSync(daemon)
+    }
+    const repeated = run('stop')
+    assert.equal(await Promise.race([result, repeated, sleep(500)]), undefined)
+    assert.equal(JSON.parse(fs.readFileSync(stopped)).pid, pid)
     await releaseSecond()
-  }
-  await ready(Number(await result))
+    assert.equal(await repeated, 'Stopped')
+    await ready(Number(await result))
+  })
+}
+
+test('start ignores a reused PID after an interrupted stop', async (t) => {
+  const { run, stopped, ready } = fixture(t)
+  fs.writeFileSync(stopped, JSON.stringify({ pid: process.pid, started: 'previous process' }))
+  await ready(Number(await run('start')))
 })
 
 test('stop returns after the real watcher exits', async (t) => {

@@ -8,7 +8,7 @@ import { failureKind, gh, pollOperation, withRecovery } from './recovery.js'
 import { sendDraft, publishReview, reviewPolicy, revisionId } from './review-publication.js'
 import { progress, originSession, summarize } from './progress.js'
 import fs from 'node:fs'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
   check,
@@ -51,31 +51,54 @@ export function running() {
   const pid = read(daemon)?.pid
   return pid && alive(pid) ? pid : null
 }
-async function waitForExit() {
+// A timed-out or interrupted stop can outlive the watcher and its PID.
+function startedAt(pid) {
+  return spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+    encoding: 'utf8',
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+    timeout: 1000,
+  }).stdout?.trim()
+}
+
+export function halt() {
+  const request = read(stopped)
+  if (request?.pid && alive(request.pid)) {
+    const started = startedAt(request.pid)
+    if (!request.started || !started || request.started === started) return request.pid
+  }
+  // Pin replacements before daemon.json disappears. Retire completed PIDs.
+  const pid = running()
+  save(stopped, pid ? { pid, started: startedAt(pid) } : true)
+  return pid
+}
+
+export async function controlWatcher(command) {
   const deadline = Date.now() + 60000
-  // The watcher removes daemon.json before releasing its lock and exiting.
+  let requestStop = command !== 'start'
   while (true) {
-    const request = read(stopped)
-    if (!request) return
-    const pid = request.pid && alive(request.pid) ? request.pid : running()
-    if (!pid) return
+    // Serialize marker changes, but let other commands join the wait.
+    const result = await locked(
+      'watcher-lifecycle',
+      () => {
+        const pid = (requestStop || read(stopped)) && halt()
+        requestStop = false
+        if (pid) return { pid }
+        if (command === 'stop') return { output: 'Stopped' }
+        fs.rmSync(stopped, { force: true })
+        return { output: start() }
+      },
+      5000,
+    )
+    if (!result.pid) return result.output
     do {
+      const remaining = deadline - Date.now()
       check(
-        Date.now() < deadline,
+        remaining > 0,
         'Watcher still stopping after 60 seconds. The stop request remains in place. To start watching again, run pr-flow start after it exits.',
       )
-      await sleep(200)
-    } while (alive(pid))
+      await sleep(Math.min(remaining, 200))
+    } while (alive(result.pid))
   }
-}
-export async function stopManually() {
-  halt()
-  await waitForExit()
-}
-export async function startManually() {
-  await waitForExit()
-  fs.rmSync(stopped, { force: true })
-  return start()
 }
 export function start() {
   if (read(stopped) || running()) return running()
@@ -86,10 +109,6 @@ export function start() {
   })
   child.unref()
   return child.pid
-}
-export function halt() {
-  const pid = running() ?? read(stopped)?.pid
-  save(stopped, { pid })
 }
 
 export async function register(ctx, number, opt = {}, prior) {

@@ -34,9 +34,7 @@ import {
   serve,
   persist,
   start,
-  startManually,
-  stopManually,
-  halt,
+  controlWatcher,
   running,
   checkpoint,
   jobFile,
@@ -369,13 +367,9 @@ async function main() {
     case 'reset-backoff':
       return resetBackoff()
     case 'start':
-      return startManually()
     case 'stop':
-      await stopManually()
-      return 'Stopped'
     case 'restart':
-      halt()
-      return startManually()
+      return controlWatcher(cmd)
     case 'tick':
       await tick(true)
       return rows()
