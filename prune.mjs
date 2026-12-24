@@ -53,6 +53,16 @@ const retiredAgents = `
 `.trim().split(/\s+/)
 const previous = existsSync(stateFile) ? json(stateFile) : { skills: retiredSkills }
 
+// A `*` entry installs a whole repo, so its skills count as listed. The lock records each one's source as `owner/repo`.
+const names = column('skills.txt', 1)
+const wildcardSources = column('skills.txt', 0)
+  .filter((_, index) => names[index] === '*')
+  .map(url => url.replace('https://github.com/', '').split('/').slice(0, 2).join('/').replace(/\.git$/, ''))
+wanted.skills = [
+  ...wanted.skills.filter(name => name !== '*'),
+  ...(previous.skills ?? []).filter(name => wildcardSources.includes(lock.skills?.[name]?.source)),
+]
+
 function discard(path) {
   const stat = lstatSync(path, { throwIfNoEntry: false })
   if (!stat) return
@@ -65,7 +75,7 @@ function discard(path) {
     renameSync(path, target)
   } catch (error) {
     if (error.code !== 'EXDEV') throw error
-    cpSync(path, target, { recursive: true })
+    cpSync(path, target, { recursive: true, verbatimSymlinks: true })
     rmSync(path, { recursive: true })
   }
 }
@@ -121,16 +131,13 @@ if (existsSync(join(catalog, 'categories'))) {
 const installed = {}
 const outstanding = []
 for (const [kind, remove] of Object.entries(removers)) {
-  const known = previous[kind] ?? []
-  // A `*` entry installs a whole repo, so retired skills cannot be told apart from current ones.
-  const wildcard = wanted[kind].includes('*')
-  const retired = wildcard ? [] : known.filter(name => !wanted[kind].includes(name))
+  const retired = (previous[kind] ?? []).filter(name => !wanted[kind].includes(name))
   for (const name of retired) {
     if (basename(name) !== name || name.startsWith('.') || name.startsWith('-')) throw new Error(`Unexpected ${kind} name: ${name}`)
   }
   const failed = retired.filter(name => !remove(name))
-  installed[kind] = [...new Set([...wanted[kind].filter(name => name !== '*'), ...failed, ...(wildcard ? known : [])])].sort()
-  outstanding.push(...failed)
+  installed[kind] = [...new Set([...wanted[kind], ...failed])].sort()
+  outstanding.push(...failed.map(name => `${kind}:${name}`))
 }
 
 if (dryRun) {

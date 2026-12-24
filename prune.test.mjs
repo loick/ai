@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -29,6 +29,7 @@ function setup(t, { clientStatus = 0 } = {}) {
   return {
     root,
     home,
+    env,
     write,
     state: () => JSON.parse(readFileSync(join(home, '.local/state/ai/installed.json'), 'utf8')),
     calls: () => (existsSync(join(root, 'calls')) ? readFileSync(join(root, 'calls'), 'utf8').trim().split('\n') : []),
@@ -36,7 +37,7 @@ function setup(t, { clientStatus = 0 } = {}) {
     run(args = [], status = 0) {
       const result = spawnSync(process.execPath, [join(root, 'repo/prune.mjs'), ...args], { env, encoding: 'utf8' })
       assert.equal(result.status, status, result.stderr)
-      return result.stdout
+      return result.stdout + result.stderr
     },
   }
 }
@@ -91,7 +92,7 @@ test('dry run reports retired items without changing anything', t => {
 test('failed client removals stay recorded for the next install', t => {
   const context = setup(t, { clientStatus: 1 })
   installOldItems(context)
-  context.run([], 1)
+  assert.match(context.run([], 1), /Could not remove: plugins:gone@market, mcp:gone\n/)
   assert.deepEqual(context.state().mcp, ['gone', 'keep', 'optional'])
   assert.deepEqual(context.state().plugins, ['gone@market', 'keep@market'])
 })
@@ -114,11 +115,32 @@ test('first run cleans legacy agents and skills but keeps personal ones', t => {
   assert.deepEqual(readdirSync(join(context.home, '.claude/skills')), ['retro', 'wizard'])
 })
 
-test('a wildcard source keeps recorded skills for a later install', t => {
+for (const url of ['https://github.com/owner/repo', 'https://github.com/owner/repo.git', 'https://github.com/owner/repo/tree/main/sub/path']) {
+  test(`a wildcard keeps only recorded skills from its source: ${url}`, t => {
+    const context = setup(t)
+    installOldItems(context)
+    context.write('home/.local/state/ai/installed.json', { skills: ['custom', 'gone', 'linked', 'whole'] })
+    context.write('home/.agents/.skill-lock.json', { skills: { gone: { source: 'other/repo' }, whole: { source: 'owner/repo' } } })
+    context.write('home/.claude/skills/whole/SKILL.md', '')
+    context.write('repo/skills.txt', `${url} *\n`)
+    context.run()
+    // linked is absent from the lock, so nothing ties it to the wildcard source.
+    assert.deepEqual(context.state().skills, ['custom', 'whole'])
+    assert.deepEqual(readdirSync(join(context.home, '.claude/skills')).sort(), ['custom', 'mine', 'whole'])
+  })
+}
+
+test('a backup on another disk keeps relative links', t => {
   const context = setup(t)
   installOldItems(context)
-  context.write('repo/skills.txt', 'https://example.com/repo *\n')
+  symlinkSync('SKILL.md', join(context.home, '.claude/skills/gone/link.md'))
+  context.write('exdev.mjs', `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+fs.renameSync = () => { throw Object.assign(new Error('cross-device'), { code: 'EXDEV' }) }
+syncBuiltinESMExports()`)
+  context.env.NODE_OPTIONS = `--import=${join(context.root, 'exdev.mjs')}`
   context.run()
-  assert.deepEqual(context.state().skills, ['custom', 'gone', 'linked'])
-  assert.ok(existsSync(join(context.home, '.claude/skills/gone')))
+  const link = context.trashed().find(path => path.endsWith('.claude__skills__gone/link.md'))
+  assert.equal(readlinkSync(join(context.home, '.Trash', link)), 'SKILL.md')
+  assert.equal(existsSync(join(context.home, '.claude/skills/gone')), false)
 })
