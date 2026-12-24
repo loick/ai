@@ -201,7 +201,7 @@ export const defaults = {
     reduce_reviewers: true,
     minimum_severity_by_round: ['nit', 'nit', 'medium', 'medium', 'high'],
     max_corrections: 10,
-    max_minutes: 180,
+    max_minutes: 0,
     wait_for_ci: true,
     ci_start_grace_seconds: 60,
     ci_alert_seconds: 1800,

@@ -8,8 +8,9 @@ process.env.PR_FLOW_HOME = home
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 const { ordered, nextTask, enqueue, waitForWork, handleTask } = await import('../origin.js')
 const { checkpoint, persist, list, jobFile } = await import('../watcher.js')
-const { config, save, state, hash } = await import('../store.js')
+const { config, setConfig, save, state, hash } = await import('../store.js')
 const c = config()
+const timed = { ...c, review: { ...c.review, max_minutes: 180 } }
 const make = (i, session = 'owner') => ({
   key: 'acme/demo#' + i,
   repo: 'acme/demo',
@@ -294,7 +295,7 @@ test('per-PR limits stop at the first threshold and resume preserves lifetime co
   const { budgetReached, resetBudget } = await import('../origin.js')
   const p = { ...make(91), originRounds: 9 }
   assert.equal(c.review.max_corrections, 10)
-  assert.equal(c.review.max_minutes, 180)
+  assert.equal(c.review.max_minutes, 0)
   assert.equal(budgetReached(p, c), false)
   p.originRounds++
   await enqueue(p, {}, c, [], false)
@@ -306,25 +307,27 @@ test('per-PR limits stop at the first threshold and resume preserves lifetime co
   assert.equal(p.originRounds, 10)
   assert.equal(budgetReached(p, c), false)
   p.budget.started -= 180 * 60000
-  assert.equal(budgetReached(p, { review: { max_minutes: 0, max_corrections: 0 } }), false)
-  assert.equal(budgetReached(p, c), true)
+  assert.equal(budgetReached(p, c), false)
+  assert.equal(budgetReached(p, timed), true)
   assert.match(p.block, /180 minutes/)
 })
 
 test('expired queued work is skipped at claim time without interrupting an active correction', async () => {
   const { nextTask, budgetReached } = await import('../origin.js')
   const expired = { ...make(93), budget: { started: Date.now() - 10800000, baseline: 0 } }
-  expired.task.claimed = Date.now()
-  assert.equal(budgetReached(expired, c), false)
-  delete expired.task.claimed
-  const other = make(94)
-  persist(expired)
+  const limits = setConfig('review.max_minutes', '180', expired.repo)
   try {
+    expired.task.claimed = Date.now()
+    assert.equal(budgetReached(expired, limits), false)
+    delete expired.task.claimed
+    const other = make(94)
+    persist(expired)
     const result = await nextTask(() => [expired], jobFile, persist, 'owner')
     assert.ok(result.attention[0].commands.includes('pr-flow resume ' + expired.key))
     assert.deepEqual(ordered([...list(), other], 'owner').map(p => p.key), [other.key])
   } finally {
-    fs.unlinkSync(jobFile(expired.key))
+    setConfig('review.max_minutes', '0', expired.repo)
+    fs.rmSync(jobFile(expired.key), { force: true })
   }
 })
 
@@ -396,7 +399,7 @@ test('wait surfaces each limit once ahead of sibling CI without consuming other 
   assert.equal((await wait('other')).limitDecisions[0].key, other.key)
   resetBudget(p)
   p.budget.started -= 180 * 60000
-  assert.ok(budgetReached(p, c))
+  assert.ok(budgetReached(p, timed))
   save(jobFile(p.key), p)
   assert.match((await wait('owner')).limitDecisions[0].reason, /180 minutes/)
   sibling.status = 'waiting-for-origin'
