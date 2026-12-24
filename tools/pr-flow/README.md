@@ -108,7 +108,10 @@ pr-flow resume 'owner/repo#124'
 pr-flow checkpoint --initiative endpoints
 pr-flow start
 pr-flow stop
+pr-flow restart
 ```
+
+`pr-flow stop` waits up to 60 seconds for the watcher to finish pending work and exit. `pr-flow restart` waits for the same shutdown, then starts a watcher and prints its PID. If the watcher is already stopped, `restart` starts it. On timeout, both commands fail and leave the stop request in place.
 
 Cross-session requests are queued on disk. A successful takeover suspends automation for the PR. If a writer is busy, wait for takeover to succeed before editing. The lock protects cooperating clients on this machine. A separate clone on another computer cannot see it. Use a single watcher machine. Local branches in your development checkout can lag behind watcher commits. Fetch before manual work.
 

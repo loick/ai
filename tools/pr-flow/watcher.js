@@ -51,13 +51,21 @@ export function running() {
   const pid = read(daemon)?.pid
   return pid && alive(pid) ? pid : null
 }
-export async function startManually() {
-  // Keep the stop request visible while the previous watcher drains its work.
+async function waitForExit(pid) {
   const deadline = Date.now() + 60000
-  while (read(stopped) && running()) {
-    check(Date.now() < deadline, 'Watcher still stopping. Run pr-flow start again after it exits.')
+  while (pid && alive(pid)) {
+    check(Date.now() < deadline, 'Watcher still stopping after 60 seconds.')
     await sleep(200)
   }
+}
+export async function stopManually() {
+  // Capture the PID before shutdown removes daemon.json and releases the lock.
+  const pid = running()
+  halt()
+  await waitForExit(pid ?? running())
+}
+export async function startManually() {
+  if (read(stopped)) await waitForExit(running())
   fs.rmSync(stopped, { force: true })
   return start()
 }

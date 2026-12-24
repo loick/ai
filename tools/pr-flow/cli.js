@@ -35,7 +35,7 @@ import {
   persist,
   start,
   startManually,
-  halt,
+  stopManually,
   running,
   checkpoint,
   jobFile,
@@ -83,7 +83,7 @@ const help = `pr-flow
   create --title TEXT [--body TEXT] [--intent TEXT] [--author NAME] [--mode draft|ready|auto-merge]
          [--initiative NAME] [--base REF] [--stack owner/repo#N] [--session ID] [--worker HANDLE]
   watch NUMBER [--intent TEXT] [--session ID] [--mode MODE] [--worker HANDLE]
-  start | stop | tick | checkpoint
+  start | stop | restart | tick | checkpoint
   reset-backoff    Clear consecutive GitHub write limits, keep current pause and hourly usage
   ack-human OWNER/REPO#N    Mark displayed standalone human comments as read locally
   show | pause | takeover | resume | unwatch | approve | restack | reconcile  OWNER/REPO#N
@@ -370,8 +370,11 @@ async function main() {
     case 'start':
       return startManually()
     case 'stop':
-      halt()
-      return 'Stop requested'
+      await stopManually()
+      return 'Stopped'
+    case 'restart':
+      await stopManually()
+      return startManually()
     case 'tick':
       await tick(true)
       return rows()
