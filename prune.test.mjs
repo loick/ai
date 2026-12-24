@@ -146,7 +146,10 @@ test('wildcard skills are recorded on the first run and removed once the wildcar
   assert.deepEqual(readdirSync(join(context.home, '.claude/skills')), ['mine'])
 })
 
-for (const url of ['https://example.com/owner/repo', 'https://github.com/owner/repo/tree/main/sub/path']) test(`an unsupported wildcard URL stops before anything changes: ${url}`, t => {
+for (const url of [
+  'https://example.com/owner/repo', 'https://github.com/owner/repo/tree/main/sub/path',
+  'https://github.com/owner/repo#readme', 'https://github.com/owner/repo?tab=readme',
+]) test(`an unsupported wildcard URL stops before anything changes: ${url}`, t => {
   const context = setup(t)
   installOldItems(context)
   const before = context.state()

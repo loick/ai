@@ -59,7 +59,7 @@ const wildcardSources = column('skills.txt', 0)
   .filter((_, index) => names[index] === '*')
   .map(url => {
     // The lock does not record sub-paths, so a `/tree/...` wildcard would claim skills it never installed.
-    const source = url.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([^/]+\/[^/]+?)(?:\.git)?\/?$/i)?.[1]
+    const source = url.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i)?.[1]
     if (!source) throw new Error(`Unsupported wildcard URL in skills.txt: ${url}`)
     return source.toLowerCase()
   })
