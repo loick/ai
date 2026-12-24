@@ -156,6 +156,8 @@ if [ -f "$PLUGINS_LIST" ]; then
   # Install each plugin
   grep -v '^\s*#' "$PLUGINS_LIST" | grep -v '^\s*$' | awk '{print $2}' | while read -r plugin; do
     claude plugin install "$plugin" < /dev/null 2>/dev/null || true
+    # `install` keeps an existing version. Codex `plugin add` already fetches the latest one.
+    claude plugin update "$plugin" < /dev/null || echo "⚠ Claude plugin not updated: $plugin"
     if command -v codex > /dev/null 2>&1; then
       codex plugin add "$plugin" < /dev/null || echo "⚠ Codex plugin not installed: $plugin"
     fi
