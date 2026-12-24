@@ -3,4 +3,3 @@
 # Lines starting with # are ignored
 
 DietrichGebert/ponytail ponytail@ponytail
-PostHog/ai-plugin posthog@posthog
