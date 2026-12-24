@@ -57,10 +57,14 @@ const previous = existsSync(stateFile) ? json(stateFile) : { skills: retiredSkil
 const names = column('skills.txt', 1)
 const wildcardSources = column('skills.txt', 0)
   .filter((_, index) => names[index] === '*')
-  .map(url => url.replace('https://github.com/', '').split('/').slice(0, 2).join('/').replace(/\.git$/, ''))
+  .map(url => {
+    const source = url.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([^/]+\/[^/]+?)(?:\.git)?(?:\/tree\/.+)?\/?$/i)?.[1]
+    if (!source) throw new Error(`Unsupported wildcard URL in skills.txt: ${url}`)
+    return source.toLowerCase()
+  })
 wanted.skills = [
   ...wanted.skills.filter(name => name !== '*'),
-  ...(previous.skills ?? []).filter(name => wildcardSources.includes(lock.skills?.[name]?.source)),
+  ...Object.keys(lock.skills ?? {}).filter(name => wildcardSources.includes(lock.skills[name].source?.toLowerCase())),
 ]
 
 function discard(path) {

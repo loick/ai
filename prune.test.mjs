@@ -115,8 +115,11 @@ test('first run cleans legacy agents and skills but keeps personal ones', t => {
   assert.deepEqual(readdirSync(join(context.home, '.claude/skills')), ['retro', 'wizard'])
 })
 
-for (const url of ['https://github.com/owner/repo', 'https://github.com/owner/repo.git', 'https://github.com/owner/repo/tree/main/sub/path']) {
-  test(`a wildcard keeps only recorded skills from its source: ${url}`, t => {
+for (const url of [
+  'https://github.com/owner/repo', 'https://github.com/owner/repo.git', 'https://github.com/owner/repo/tree/main/sub/path',
+  'git@github.com:owner/repo.git', 'https://GitHub.com/Owner/Repo',
+]) {
+  test(`a wildcard keeps only skills from its source: ${url}`, t => {
     const context = setup(t)
     installOldItems(context)
     context.write('home/.local/state/ai/installed.json', { skills: ['custom', 'gone', 'linked', 'whole'] })
@@ -129,6 +132,31 @@ for (const url of ['https://github.com/owner/repo', 'https://github.com/owner/re
     assert.deepEqual(readdirSync(join(context.home, '.claude/skills')).sort(), ['custom', 'mine', 'whole'])
   })
 }
+
+test('wildcard skills are recorded on the first run and removed once the wildcard is dropped', t => {
+  const context = setup(t)
+  context.write('home/.agents/.skill-lock.json', { skills: { whole: { source: 'Owner/Repo' }, mine: { source: 'other/repo' } } })
+  for (const skill of ['whole', 'mine']) context.write(`home/.claude/skills/${skill}/SKILL.md`, '')
+  context.write('repo/skills.txt', 'https://github.com/owner/repo *\n')
+  context.run()
+  assert.deepEqual(context.state().skills, ['custom', 'whole'])
+  context.write('repo/skills.txt', '')
+  context.run()
+  assert.deepEqual(context.state().skills, ['custom'])
+  assert.deepEqual(readdirSync(join(context.home, '.claude/skills')), ['mine'])
+})
+
+test('an unsupported wildcard URL stops before anything changes', t => {
+  const context = setup(t)
+  installOldItems(context)
+  const before = context.state()
+  context.write('repo/skills.txt', 'https://example.com/owner/repo *\n')
+  assert.match(context.run([], 1), /Unsupported wildcard URL in skills\.txt: https:\/\/example\.com\/owner\/repo/)
+  assert.deepEqual(context.state(), before)
+  assert.deepEqual(context.trashed(), [])
+  assert.deepEqual(context.calls(), [])
+  assert.ok(lstatSync(join(context.home, '.claude/skills/linked')).isSymbolicLink())
+})
 
 test('a backup on another disk keeps relative links', t => {
   const context = setup(t)
