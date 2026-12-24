@@ -1,5 +1,5 @@
 # Remote skills to install via skills CLI
-# Format: <github-repo-url> <skill-name>   (use * to install every skill in the repo)
+# Format: <github-repo-url> <skill-name>   (use * to install every skill in the repo; not with a /tree/ URL)
 # Lines starting with # are ignored
 
 https://github.com/cursor/plugins/tree/main/thermos/skills/thermo-nuclear-review thermo-nuclear-review

@@ -116,7 +116,7 @@ test('first run cleans legacy agents and skills but keeps personal ones', t => {
 })
 
 for (const url of [
-  'https://github.com/owner/repo', 'https://github.com/owner/repo.git', 'https://github.com/owner/repo/tree/main/sub/path',
+  'https://github.com/owner/repo', 'https://github.com/owner/repo.git',
   'git@github.com:owner/repo.git', 'https://GitHub.com/Owner/Repo',
 ]) {
   test(`a wildcard keeps only skills from its source: ${url}`, t => {
@@ -146,12 +146,12 @@ test('wildcard skills are recorded on the first run and removed once the wildcar
   assert.deepEqual(readdirSync(join(context.home, '.claude/skills')), ['mine'])
 })
 
-test('an unsupported wildcard URL stops before anything changes', t => {
+for (const url of ['https://example.com/owner/repo', 'https://github.com/owner/repo/tree/main/sub/path']) test(`an unsupported wildcard URL stops before anything changes: ${url}`, t => {
   const context = setup(t)
   installOldItems(context)
   const before = context.state()
-  context.write('repo/skills.txt', 'https://example.com/owner/repo *\n')
-  assert.match(context.run([], 1), /Unsupported wildcard URL in skills\.txt: https:\/\/example\.com\/owner\/repo/)
+  context.write('repo/skills.txt', `${url} *\n`)
+  assert.ok(context.run([], 1).includes(`Unsupported wildcard URL in skills.txt: ${url}`))
   assert.deepEqual(context.state(), before)
   assert.deepEqual(context.trashed(), [])
   assert.deepEqual(context.calls(), [])
