@@ -51,24 +51,39 @@ export function running() {
   const pid = read(daemon)?.pid
   return pid && alive(pid) ? pid : null
 }
+function remaining(deadline) {
+  const ms = deadline - Date.now()
+  check(
+    ms > 0,
+    'Watcher still stopping after 60 seconds. The stop request remains in place. To start watching again, run pr-flow start after it exits.',
+  )
+  return ms
+}
+
 // A timed-out or interrupted stop can outlive the watcher and its PID.
-function startedAt(pid) {
+function startedAt(pid, deadline = Infinity) {
   return spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], {
     encoding: 'utf8',
     env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
-    timeout: 1000,
+    timeout: Math.min(1000, remaining(deadline)),
   }).stdout?.trim()
 }
 
-export function halt() {
+export function halt(deadline = Infinity) {
   const request = read(stopped)
   if (request?.pid && alive(request.pid)) {
-    const started = startedAt(request.pid)
+    const started = startedAt(request.pid, deadline)
+    remaining(deadline)
     if (!request.started || !started || request.started === started) return request.pid
+    // Do not rediscover a rejected PID through stale daemon metadata.
+    const current = read(daemon)
+    if (current?.pid === request.pid && current.started !== started) {
+      fs.rmSync(daemon, { force: true })
+    }
   }
   // Pin replacements before daemon.json disappears. Retire completed PIDs.
   const pid = running()
-  save(stopped, pid ? { pid, started: startedAt(pid) } : true)
+  save(stopped, pid ? { pid, started: startedAt(pid, deadline) } : true)
   return pid
 }
 
@@ -76,32 +91,37 @@ export async function controlWatcher(command) {
   const deadline = Date.now() + 60000
   let requestStop = command !== 'start'
   while (true) {
-    // Serialize marker changes, but let other commands join the wait.
-    const result = await locked(
-      'watcher-lifecycle',
-      () => {
-        const pid = (requestStop || read(stopped)) && halt()
-        requestStop = false
-        if (pid) return { pid }
-        if (command === 'stop') return { output: 'Stopped' }
+    remaining(deadline)
+    const release = claim('watcher-lifecycle')
+    if (!release) {
+      await sleep(Math.min(100, remaining(deadline)))
+      continue
+    }
+    let pid
+    try {
+      remaining(deadline)
+      pid = (requestStop || read(stopped)) && halt(deadline)
+      requestStop = false
+      remaining(deadline)
+      if (!pid) {
+        if (command === 'stop') return 'Stopped'
         fs.rmSync(stopped, { force: true })
-        return { output: start() }
-      },
-      5000,
-    )
-    if (!result.pid) return result.output
+        return start(deadline)
+      }
+    } finally {
+      release()
+    }
     do {
-      const remaining = deadline - Date.now()
-      check(
-        remaining > 0,
-        'Watcher still stopping after 60 seconds. The stop request remains in place. To start watching again, run pr-flow start after it exits.',
-      )
-      await sleep(Math.min(remaining, 200))
-    } while (alive(result.pid))
+      await sleep(Math.min(200, remaining(deadline)))
+    } while (alive(pid))
   }
 }
-export function start() {
+export function start(deadline = Infinity) {
   if (read(stopped) || running()) return running()
+  if (Date.now() >= deadline) {
+    save(stopped, true)
+    remaining(deadline)
+  }
   const child = spawn(process.execPath, [process.argv[1], 'daemon'], {
     detached: true,
     stdio: 'ignore',
@@ -987,13 +1007,22 @@ export function startProtection(sync = syncWorktreeLocks) {
 export async function serve() {
   const release = claim('daemon')
   if (!release) return
-  save(daemon, { pid: process.pid })
   let stopProtection
   let lastDiscovery = 0
   let lastSync = 0
   let flushing
   const pending = new Map()
   try {
+    // Publish under the same lock used to discard stale daemon metadata.
+    const publish = () => save(daemon, { pid: process.pid, started: startedAt(process.pid) })
+    const unlock = claim('watcher-lifecycle')
+    if (unlock) {
+      try {
+        publish()
+      } finally {
+        unlock()
+      }
+    } else await locked('watcher-lifecycle', publish, 5000)
     while (!read(stopped)) {
       try {
         const c = config()

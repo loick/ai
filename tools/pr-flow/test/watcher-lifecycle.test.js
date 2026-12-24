@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -161,10 +162,82 @@ for (const source of ['marker', 'daemon']) {
   })
 }
 
-test('start ignores a reused PID after an interrupted stop', async (t) => {
-  const { run, stopped, ready } = fixture(t)
-  fs.writeFileSync(stopped, JSON.stringify({ pid: process.pid, started: 'previous process' }))
-  await ready(Number(await run('start')))
+for (const staleDaemon of [false, true]) {
+  test(`start rejects a reused PID with stale daemon metadata: ${staleDaemon}`, async (t) => {
+    const { run, daemon, stopped, ready } = fixture(t)
+    fs.writeFileSync(stopped, JSON.stringify({ pid: process.pid, started: 'previous process' }))
+    if (staleDaemon) fs.writeFileSync(daemon, JSON.stringify({ pid: process.pid }))
+    try {
+      const pid = Number(await run('start'))
+      assert.notEqual(pid, process.pid)
+      await ready(pid)
+    } finally {
+      if (fs.existsSync(daemon) && JSON.parse(fs.readFileSync(daemon)).pid === process.pid) {
+        fs.unlinkSync(daemon)
+      }
+    }
+  })
+}
+
+test('restart leaves the stop request in place when the lock frees at the deadline', async (t) => {
+  const { run, daemon, stopped, watcher } = fixture(t)
+  watcher()
+  const lock = path.join(
+    path.dirname(stopped),
+    'locks',
+    createHash('sha256').update('watcher-lifecycle').digest('hex'),
+  )
+  const clock = mockSleep(`
+    let now = 0
+    Date.now = () => now
+    const lock = ${JSON.stringify(lock)}
+    const pid = JSON.parse(fs.readFileSync(${JSON.stringify(daemon)})).pid
+    const kill = process.kill
+    process.kill = (target, signal) => {
+      if (now && target === pid) throw Object.assign(Error(), { code: 'ESRCH' })
+      return kill(target, signal)
+    }
+    timers.setTimeout = async (ms) => {
+      if (!now) {
+        now = 59999
+        fs.unlinkSync(${JSON.stringify(daemon)})
+        fs.writeFileSync(lock, JSON.stringify({ pid: process.pid }))
+      } else {
+        if (ms !== 1) throw Error('Exceeded remaining time')
+        now += ms
+        fs.unlinkSync(lock)
+      }
+    }
+  `)
+  await assert.rejects(run('restart', clock), {
+    code: 1,
+    stderr: /60 seconds.*stop request remains/,
+  })
+  assert.ok(fs.existsSync(stopped))
+  assert.ok(!fs.existsSync(daemon))
+})
+
+test('start bounds process inspection by the remaining deadline', async (t) => {
+  const { run, stopped } = fixture(t)
+  const marker = JSON.stringify({ pid: process.pid, started: 'previous process' })
+  fs.writeFileSync(stopped, marker)
+  const clock = mockSleep(`
+    import childProcess from 'node:child_process'
+    let now = 0
+    Date.now = () => now
+    const read = fs.readFileSync
+    fs.readFileSync = (file, ...args) => {
+      if (file === ${JSON.stringify(stopped)}) now = 59999
+      return read(file, ...args)
+    }
+    childProcess.spawnSync = (command, args, options) => {
+      if (options.timeout !== 1) throw Error('Exceeded remaining time')
+      now += options.timeout
+      return { stdout: 'different process' }
+    }
+  `)
+  await assert.rejects(run('start', clock), { code: 1, stderr: /60 seconds.*stop request remains/ })
+  assert.equal(fs.readFileSync(stopped, 'utf8'), marker)
 })
 
 test('stop returns after the real watcher exits', async (t) => {
