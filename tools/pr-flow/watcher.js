@@ -18,6 +18,7 @@ import {
   save,
   files,
   claim,
+  lockOwner,
   locked,
   git,
   config,
@@ -53,11 +54,12 @@ export function running() {
 }
 function remaining(deadline) {
   const ms = deadline - Date.now()
-  check(
-    ms > 0,
-    'Watcher still stopping after 60 seconds. The stop request remains in place. To start watching again, run pr-flow start after it exits.',
+  if (ms > 0) return ms
+  throw Error(
+    read(stopped)
+      ? 'Watcher still stopping after 60 seconds. The stop request remains in place. To start watching again, run pr-flow start after it exits.'
+      : 'Watcher command timed out after 60 seconds. No stop request is in place. Retry the command.',
   )
-  return ms
 }
 
 // A timed-out or interrupted stop can outlive the watcher and its PID.
@@ -71,20 +73,25 @@ function startedAt(pid, deadline = Infinity) {
 
 export function halt(deadline = Infinity) {
   const request = read(stopped)
-  if (request?.pid && alive(request.pid)) {
-    const started = startedAt(request.pid, deadline)
+  const current = read(daemon)
+  // The daemon claims its lock before it can publish metadata under our lifecycle lock.
+  const owner = lockOwner('daemon')
+  for (const pid of new Set([request?.pid, current?.pid, owner])) {
+    if (!pid || !alive(pid)) continue
+    const started = startedAt(pid, deadline)
     remaining(deadline)
-    if (!request.started || !started || request.started === started) return request.pid
-    // Do not rediscover a rejected PID through stale daemon metadata.
-    const current = read(daemon)
-    if (current?.pid === request.pid && current.started !== started) {
-      fs.rmSync(daemon, { force: true })
+    const previous = request?.pid === pid ? request.started : undefined
+    const registered = current?.pid === pid ? current.started : undefined
+    // A new registration can establish a replacement even if it reused the old PID.
+    if (started && (registered || previous) && started !== registered && started !== previous) {
+      if (current?.pid === pid) fs.rmSync(daemon, { force: true })
+      continue
     }
+    save(stopped, { pid, started: started || registered || previous })
+    return pid
   }
-  // Pin replacements before daemon.json disappears. Retire completed PIDs.
-  const pid = running()
-  save(stopped, pid ? { pid, started: startedAt(pid, deadline) } : true)
-  return pid
+  save(stopped, true)
+  return null
 }
 
 export async function controlWatcher(command) {

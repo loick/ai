@@ -38,7 +38,8 @@ function fixture(t) {
   const stopped = home + '/state/stopped.json'
   fs.mkdirSync(home + '/config')
   fs.writeFileSync(home + '/config/config.yaml', 'watcher:\n  auto_stop: false\n')
-  fs.mkdirSync(home + '/state')
+  fs.mkdirSync(home + '/state/locks', { recursive: true })
+  const lock = (name) => home + '/state/locks/' + createHash('sha256').update(name).digest('hex')
   const run = async (arg, options = []) => {
     const { stdout } = await exec(process.execPath, [...options, cli, arg], {
       env: { ...process.env, PR_FLOW_HOME: home },
@@ -70,7 +71,7 @@ function fixture(t) {
       fs.rmSync(home, { recursive: true, force: true })
     }
   })
-  return { run, daemon, stopped, ready, watcher }
+  return { run, daemon, stopped, ready, watcher, lock }
 }
 
 for (const command of ['stop', 'restart']) {
@@ -179,18 +180,53 @@ for (const staleDaemon of [false, true]) {
   })
 }
 
-test('restart leaves the stop request in place when the lock frees at the deadline', async (t) => {
+test('first stop discards daemon metadata for a reused PID', async (t) => {
   const { run, daemon, stopped, watcher } = fixture(t)
   watcher()
-  const lock = path.join(
-    path.dirname(stopped),
-    'locks',
-    createHash('sha256').update('watcher-lifecycle').digest('hex'),
-  )
+  const { pid } = JSON.parse(fs.readFileSync(daemon))
+  fs.writeFileSync(daemon, JSON.stringify({ pid, started: 'previous process' }))
+  const noWait = mockSleep(`timers.setTimeout = () => { throw Error('Waited for unrelated PID') }`)
+  assert.equal(await run('stop', noWait), 'Stopped')
+  assert.equal(JSON.parse(fs.readFileSync(stopped)), true)
+  assert.ok(!fs.existsSync(daemon))
+})
+
+test('stop reports when the lifecycle lock prevents recording the request', async (t) => {
+  const { run, stopped, lock } = fixture(t)
+  fs.writeFileSync(lock('watcher-lifecycle'), JSON.stringify({ pid: process.pid }))
   const clock = mockSleep(`
     let now = 0
     Date.now = () => now
-    const lock = ${JSON.stringify(lock)}
+    timers.setTimeout = async () => { now = 60000 }
+  `)
+  await assert.rejects(run('stop', clock), {
+    code: 1,
+    stderr: /60 seconds.*No stop request.*Retry/,
+  })
+  assert.ok(!fs.existsSync(stopped))
+})
+
+test('stop waits for a watcher holding the daemon lock before registration', async (t) => {
+  const { run, stopped, daemon, watcher, lock } = fixture(t)
+  const release = watcher()
+  const { pid } = JSON.parse(fs.readFileSync(daemon))
+  fs.renameSync(daemon, lock('daemon'))
+  const result = run('stop')
+  await until(() => fs.existsSync(stopped))
+  assert.equal(JSON.parse(fs.readFileSync(stopped)).pid, pid)
+  fs.unlinkSync(lock('daemon'))
+  assert.equal(await Promise.race([result, sleep(300)]), undefined)
+  await release()
+  assert.equal(await result, 'Stopped')
+})
+
+test('restart leaves the stop request in place when the lock frees at the deadline', async (t) => {
+  const { run, daemon, stopped, watcher, lock } = fixture(t)
+  watcher()
+  const clock = mockSleep(`
+    let now = 0
+    Date.now = () => now
+    const lock = ${JSON.stringify(lock('watcher-lifecycle'))}
     const pid = JSON.parse(fs.readFileSync(${JSON.stringify(daemon)})).pid
     const kill = process.kill
     process.kill = (target, signal) => {

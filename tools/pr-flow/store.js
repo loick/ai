@@ -62,8 +62,12 @@ export function alive(pid) {
     return e.code === 'EPERM'
   }
 }
+const lockFile = (name) => state + '/locks/' + hash(name)
+export function lockOwner(name) {
+  return read(lockFile(name))?.pid
+}
 export function claim(name) {
-  const target = state + '/locks/' + hash(name)
+  const target = lockFile(name)
   const claimFile = target + '.' + randomUUID()
   save(claimFile, { pid: process.pid, id: claimFile })
   try {
