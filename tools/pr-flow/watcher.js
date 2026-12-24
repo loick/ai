@@ -8,7 +8,7 @@ import { failureKind, gh, pollOperation, withRecovery } from './recovery.js'
 import { sendDraft, publishReview, reviewPolicy, revisionId } from './review-publication.js'
 import { progress, originSession, summarize } from './progress.js'
 import fs from 'node:fs'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
   check,
@@ -18,6 +18,7 @@ import {
   save,
   files,
   claim,
+  lockOwner,
   locked,
   git,
   config,
@@ -51,18 +52,83 @@ export function running() {
   const pid = read(daemon)?.pid
   return pid && alive(pid) ? pid : null
 }
-export async function startManually() {
-  // Keep the stop request visible while the previous watcher drains its work.
-  const deadline = Date.now() + 60000
-  while (read(stopped) && running()) {
-    check(Date.now() < deadline, 'Watcher still stopping. Run pr-flow start again after it exits.')
-    await sleep(200)
-  }
-  fs.rmSync(stopped, { force: true })
-  return start()
+function remaining(deadline) {
+  const ms = deadline - Date.now()
+  if (ms > 0) return ms
+  throw Error(
+    read(stopped)
+      ? 'Watcher still stopping after 60 seconds. The stop request remains in place. To start watching again, run pr-flow start after it exits.'
+      : 'Watcher command timed out after 60 seconds. No stop request is in place. Retry the command.',
+  )
 }
-export function start() {
+
+// A timed-out or interrupted stop can outlive the watcher and its PID.
+function startedAt(pid, deadline = Infinity) {
+  return spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+    encoding: 'utf8',
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+    timeout: Math.min(1000, remaining(deadline)),
+  }).stdout?.trim()
+}
+
+export function halt(deadline = Infinity) {
+  const request = read(stopped)
+  const current = read(daemon)
+  // The daemon claims its lock before it can publish metadata under our lifecycle lock.
+  const owner = lockOwner('daemon')
+  for (const pid of new Set([request?.pid, current?.pid, owner])) {
+    if (!pid || !alive(pid)) continue
+    const started = startedAt(pid, deadline)
+    remaining(deadline)
+    const previous = request?.pid === pid ? request.started : undefined
+    const registered = current?.pid === pid ? current.started : undefined
+    // A new registration can establish a replacement even if it reused the old PID.
+    if (started && (registered || previous) && started !== registered && started !== previous) {
+      if (current?.pid === pid) fs.rmSync(daemon, { force: true })
+      continue
+    }
+    save(stopped, { pid, started: started || registered || previous })
+    return pid
+  }
+  save(stopped, true)
+  return null
+}
+
+export async function controlWatcher(command) {
+  const deadline = Date.now() + 60000
+  let requestStop = command !== 'start'
+  while (true) {
+    remaining(deadline)
+    const release = claim('watcher-lifecycle')
+    if (!release) {
+      await sleep(Math.min(100, remaining(deadline)))
+      continue
+    }
+    let pid
+    try {
+      remaining(deadline)
+      pid = (requestStop || read(stopped)) && halt(deadline)
+      requestStop = false
+      remaining(deadline)
+      if (!pid) {
+        if (command === 'stop') return 'Stopped'
+        fs.rmSync(stopped, { force: true })
+        return start(deadline)
+      }
+    } finally {
+      release()
+    }
+    do {
+      await sleep(Math.min(200, remaining(deadline)))
+    } while (alive(pid))
+  }
+}
+export function start(deadline = Infinity) {
   if (read(stopped) || running()) return running()
+  if (Date.now() >= deadline) {
+    save(stopped, true)
+    remaining(deadline)
+  }
   const child = spawn(process.execPath, [process.argv[1], 'daemon'], {
     detached: true,
     stdio: 'ignore',
@@ -70,9 +136,6 @@ export function start() {
   })
   child.unref()
   return child.pid
-}
-export function halt() {
-  save(stopped, true)
 }
 
 export async function register(ctx, number, opt = {}, prior) {
@@ -951,13 +1014,22 @@ export function startProtection(sync = syncWorktreeLocks) {
 export async function serve() {
   const release = claim('daemon')
   if (!release) return
-  save(daemon, { pid: process.pid })
   let stopProtection
   let lastDiscovery = 0
   let lastSync = 0
   let flushing
   const pending = new Map()
   try {
+    // Publish under the same lock used to discard stale daemon metadata.
+    const publish = () => save(daemon, { pid: process.pid, started: startedAt(process.pid) })
+    const unlock = claim('watcher-lifecycle')
+    if (unlock) {
+      try {
+        publish()
+      } finally {
+        unlock()
+      }
+    } else await locked('watcher-lifecycle', publish, 5000)
     while (!read(stopped)) {
       try {
         const c = config()
