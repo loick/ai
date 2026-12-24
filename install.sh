@@ -164,6 +164,8 @@ if [ -f "$PLUGINS_LIST" ]; then
   done
   # Hide ponytail's cost band above the prompt; `/ponytail band on` brings it back.
   printf off > ~/.claude/.ponytail-band
+  # Stop ponytail from saving a cost and token file per task.
+  printf '{"ledger":"false"}' | claude plugin configure ponytail@ponytail --values-stdin || echo "⚠ ponytail ledger not disabled"
   echo "✔ Plugins installed"
 fi
 
