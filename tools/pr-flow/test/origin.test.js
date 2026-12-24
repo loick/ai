@@ -316,18 +316,18 @@ test('expired queued work is skipped at claim time without interrupting an activ
   const { nextTask, budgetReached } = await import('../origin.js')
   const expired = { ...make(93), budget: { started: Date.now() - 10800000, baseline: 0 } }
   const limits = setConfig('review.max_minutes', '180', expired.repo)
-  expired.task.claimed = Date.now()
-  assert.equal(budgetReached(expired, limits), false)
-  delete expired.task.claimed
-  const other = make(94)
-  persist(expired)
   try {
+    expired.task.claimed = Date.now()
+    assert.equal(budgetReached(expired, limits), false)
+    delete expired.task.claimed
+    const other = make(94)
+    persist(expired)
     const result = await nextTask(() => [expired], jobFile, persist, 'owner')
     assert.ok(result.attention[0].commands.includes('pr-flow resume ' + expired.key))
     assert.deepEqual(ordered([...list(), other], 'owner').map(p => p.key), [other.key])
   } finally {
     setConfig('review.max_minutes', '0', expired.repo)
-    fs.unlinkSync(jobFile(expired.key))
+    fs.rmSync(jobFile(expired.key), { force: true })
   }
 })
 

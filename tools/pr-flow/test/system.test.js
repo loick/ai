@@ -232,24 +232,29 @@ async function parallelCorrections() {
   const verify = ['next', id, '--verify', tasks.find((t) => t.key === id).claimToken]
   const before = read(jobFile(id))
   await cli('config', 'set', 'review.max_minutes', '1')
-  before.budget.started = Date.now() - 2 * 60000
-  save(jobFile(id), before)
-  assert.deepEqual(await json(...verify), { verified: true, key: id })
-  await assert.rejects(foreign(...verify), /Claim changed/)
-  assert.deepEqual(read(jobFile(id)), before)
-  for (const [delta, error] of [
-    [{ requests: ['new instruction'] }, /New owner request/],
-    [{ pendingPush: 'a'.repeat(40) }, /uncertain remote write/],
-    [{ replyInProgress: 'report' }, /uncertain remote write/],
-  ]) {
-    const updated = { ...before, ...delta }
-    save(jobFile(id), updated)
-    await assert.rejects(cli(...verify), error)
-    assert.deepEqual(read(jobFile(id)), updated)
+  try {
+    const limits = await json('config', '--repo', before.repo)
+    assert.equal(limits.review.max_minutes, 1)
+    before.budget.started = Date.now() - 2 * 60000
+    save(jobFile(id), before)
+    assert.deepEqual(await json(...verify), { verified: true, key: id })
+    await assert.rejects(foreign(...verify), /Claim changed/)
+    assert.deepEqual(read(jobFile(id)), before)
+    for (const [delta, error] of [
+      [{ requests: ['new instruction'] }, /New owner request/],
+      [{ pendingPush: 'a'.repeat(40) }, /uncertain remote write/],
+      [{ replyInProgress: 'report' }, /uncertain remote write/],
+    ]) {
+      const updated = { ...before, ...delta }
+      save(jobFile(id), updated)
+      await assert.rejects(cli(...verify), error)
+      assert.deepEqual(read(jobFile(id)), updated)
+    }
+  } finally {
+    await cli('config', 'set', 'review.max_minutes', '0')
+    before.budget.started = Date.now()
+    save(jobFile(id), before)
   }
-  await cli('config', 'set', 'review.max_minutes', '0')
-  before.budget.started = Date.now()
-  save(jobFile(id), before)
   await cli(...replace, workers[2])
   await assert.rejects(cli(...verify), /Claim changed/)
   const replacement = await json('next', id)
