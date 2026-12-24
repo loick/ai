@@ -51,21 +51,29 @@ export function running() {
   const pid = read(daemon)?.pid
   return pid && alive(pid) ? pid : null
 }
-async function waitForExit(pid) {
+async function waitForExit() {
   const deadline = Date.now() + 60000
-  while (pid && alive(pid)) {
-    check(Date.now() < deadline, 'Watcher still stopping after 60 seconds.')
-    await sleep(200)
+  // The watcher removes daemon.json before releasing its lock and exiting.
+  while (true) {
+    const request = read(stopped)
+    if (!request) return
+    const pid = request.pid && alive(request.pid) ? request.pid : running()
+    if (!pid) return
+    do {
+      check(
+        Date.now() < deadline,
+        'Watcher still stopping after 60 seconds. The stop request remains in place. To start watching again, run pr-flow start after it exits.',
+      )
+      await sleep(200)
+    } while (alive(pid))
   }
 }
 export async function stopManually() {
-  // Capture the PID before shutdown removes daemon.json and releases the lock.
-  const pid = running()
   halt()
-  await waitForExit(pid ?? running())
+  await waitForExit()
 }
 export async function startManually() {
-  if (read(stopped)) await waitForExit(running())
+  await waitForExit()
   fs.rmSync(stopped, { force: true })
   return start()
 }
@@ -80,7 +88,8 @@ export function start() {
   return child.pid
 }
 export function halt() {
-  save(stopped, true)
+  const pid = running() ?? read(stopped)?.pid
+  save(stopped, { pid })
 }
 
 export async function register(ctx, number, opt = {}, prior) {

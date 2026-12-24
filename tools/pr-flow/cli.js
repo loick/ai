@@ -36,6 +36,7 @@ import {
   start,
   startManually,
   stopManually,
+  halt,
   running,
   checkpoint,
   jobFile,
@@ -373,7 +374,7 @@ async function main() {
       await stopManually()
       return 'Stopped'
     case 'restart':
-      await stopManually()
+      halt()
       return startManually()
     case 'tick':
       await tick(true)
