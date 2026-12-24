@@ -231,7 +231,8 @@ async function parallelCorrections() {
   await assert.rejects(cli(...replace, workers[0]), /Worker changed/)
   const verify = ['next', id, '--verify', tasks.find((t) => t.key === id).claimToken]
   const before = read(jobFile(id))
-  before.budget.started = Date.now() - (config().review.max_minutes + 1) * 60000
+  await cli('config', 'set', 'review.max_minutes', '1')
+  before.budget.started = Date.now() - 2 * 60000
   save(jobFile(id), before)
   assert.deepEqual(await json(...verify), { verified: true, key: id })
   await assert.rejects(foreign(...verify), /Claim changed/)
@@ -246,6 +247,7 @@ async function parallelCorrections() {
     await assert.rejects(cli(...verify), error)
     assert.deepEqual(read(jobFile(id)), updated)
   }
+  await cli('config', 'set', 'review.max_minutes', '0')
   before.budget.started = Date.now()
   save(jobFile(id), before)
   await cli(...replace, workers[2])
