@@ -2,8 +2,8 @@
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-AGENTS_REPO="https://github.com/VoltAgent/awesome-claude-code-subagents.git"
-AGENTS_CACHE="$HOME/.claude/agents-src"
+# Preview what the next install would remove.
+[ "$1" = "--dry-run" ] && exec node "$SCRIPT_DIR/prune.mjs" --dry-run
 
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 # Env
@@ -45,37 +45,12 @@ echo "✔ Native RTK hooks configured for Claude Code and Codex"
 echo "  ↳ Restart the clients; in Codex, review/trust the RTK hook in /hooks"
 
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
-# Agents (VoltAgent/awesome-claude-code-subagents)
+# Claude Code bundled ripgrep
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
-if [ -d "$AGENTS_CACHE" ]; then
-  git -C "$AGENTS_CACHE" pull --ff-only
-else
-  git clone "$AGENTS_REPO" "$AGENTS_CACHE"
-fi
-
-# Claude Code doesn't follow directory symlinks — ensure it's a real directory
-[ -L ~/.claude/agents ] && rm ~/.claude/agents
-mkdir -p ~/.claude/agents
-
-AGENTS_LIST="$SCRIPT_DIR/agents.txt"
-while IFS= read -r agent_name || [ -n "$agent_name" ]; do
-  # Skip comments and blank lines
-  case "$agent_name" in
-    '#'*|'') continue ;;
-  esac
-  agent_file=$(find "$AGENTS_CACHE/categories" -name "${agent_name}.md" | head -1)
-  if [ -n "$agent_file" ]; then
-    cp "$agent_file" ~/.claude/agents/"${agent_name}.md"
-  else
-    echo "⚠ Agent not found: $agent_name"
-  fi
-done < "$AGENTS_LIST"
-echo "✔ Claude agents installed globally"
-
-# Claude Code bundles its own ripgrep binary to scan ~/.claude/agents/, ~/.claude/skills/,
+# Claude Code bundles its own ripgrep binary to scan ~/.claude/skills/,
 # etc. for .md files. npm installs it without execute permissions, so Claude silently finds
-# nothing. Fix it here so agents/skills/commands always load after a fresh npm install.
+# nothing. Fix it here so skills/commands always load after a fresh npm install.
 RG_BIN="$(npm root -g 2>/dev/null)/@anthropic-ai/claude-code/vendor/ripgrep/arm64-darwin/rg"
 if [ -f "$RG_BIN" ] && [ ! -x "$RG_BIN" ]; then
   chmod +x "$RG_BIN"
@@ -173,11 +148,17 @@ PLUGINS_LIST="$SCRIPT_DIR/plugins.txt"
 if [ -f "$PLUGINS_LIST" ]; then
   # Add each unique marketplace once
   grep -v '^\s*#' "$PLUGINS_LIST" | grep -v '^\s*$' | awk '{print $1}' | sort -u | while read -r source; do
-    claude plugin marketplace add "$source" 2>/dev/null || true
+    claude plugin marketplace add "$source" < /dev/null 2>/dev/null || true
+    if command -v codex > /dev/null 2>&1; then
+      codex plugin marketplace add "$source" < /dev/null || echo "⚠ Codex marketplace not added: $source"
+    fi
   done
   # Install each plugin
   grep -v '^\s*#' "$PLUGINS_LIST" | grep -v '^\s*$' | awk '{print $2}' | while read -r plugin; do
-    claude plugin install "$plugin" 2>/dev/null || true
+    claude plugin install "$plugin" < /dev/null 2>/dev/null || true
+    if command -v codex > /dev/null 2>&1; then
+      codex plugin add "$plugin" < /dev/null || echo "⚠ Codex plugin not installed: $plugin"
+    fi
   done
   # Hide ponytail's cost band above the prompt; `/ponytail band on` brings it back.
   printf off > ~/.claude/.ponytail-band
@@ -189,7 +170,7 @@ fi
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
 SETTINGS_FILE="$HOME/.claude/settings.json"
-DEFAULT_PERMISSION_MODE="default"
+DEFAULT_PERMISSION_MODE="auto"
 
 if [ ! -f "$SETTINGS_FILE" ]; then
   printf '{"permissions":{"allow":["Read"],"defaultMode":"%s"}}\n' "$DEFAULT_PERMISSION_MODE" > "$SETTINGS_FILE"
@@ -212,8 +193,25 @@ if [ "$(readlink "$legacy_style" 2>/dev/null)" = "$SCRIPT_DIR/output-styles/zero
 fi
 echo "✔ Claude settings configured"
 
+# Codex counterpart of Claude's auto mode. These keys must precede the first TOML table.
+CODEX_CONFIG="$CODEX_DIR/config.toml"
+touch "$CODEX_CONFIG"
+tmp=$(mktemp)
+{
+  printf '%s\n' 'approval_policy = "on-request"' 'approvals_reviewer = "auto_review"' 'sandbox_mode = "workspace-write"'
+  awk '/^[[:space:]]*\[/ { table = 1 } table || !/^[[:space:]]*(approval_policy|approvals_reviewer|sandbox_mode)[[:space:]]*=/' "$CODEX_CONFIG"
+} > "$tmp" && cat "$tmp" > "$CODEX_CONFIG" || { rm -f "$tmp"; exit 1; }
+rm -f "$tmp"
+echo "✔ Codex automatic approval review configured"
+
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 # MCP Servers
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
 sh "$SCRIPT_DIR/setup-mcp.sh"
+
+# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
+# Retired items
+# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
+
+node "$SCRIPT_DIR/prune.mjs" || exit 1

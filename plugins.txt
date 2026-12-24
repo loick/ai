@@ -1,5 +1,6 @@
-# Plugins to install via `claude plugin` CLI
+# Plugins to install in Claude Code and Codex
 # Format: <marketplace-source> <plugin-name>@<marketplace-name>
 # Lines starting with # are ignored
 
 DietrichGebert/ponytail ponytail@ponytail
+PostHog/ai-plugin posthog@posthog

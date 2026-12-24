@@ -1,5 +1,5 @@
 # Remote skills to install via skills CLI
-# Format: <github-repo-url> <skill-name>   (use * to install every skill in the repo)
+# Format: <github-repo-url> <skill-name>   (use * to install every skill in the repo; not with a /tree/ URL)
 # Lines starting with # are ignored
 
 https://github.com/cursor/plugins/tree/main/thermos/skills/thermo-nuclear-review thermo-nuclear-review
@@ -9,14 +9,7 @@ https://github.com/obra/superpowers systematic-debugging
 https://github.com/obra/superpowers verification-before-completion
 https://github.com/mattpocock/skills codebase-design
 https://github.com/mattpocock/skills grilling
-https://github.com/mattpocock/skills loop-me
 https://github.com/mattpocock/skills prototype
 https://github.com/mattpocock/skills research
-https://github.com/mattpocock/skills retro
-https://github.com/mattpocock/skills teach
-https://github.com/mattpocock/skills to-questionnaire
-https://github.com/mattpocock/skills wait-what
-https://github.com/mattpocock/skills writing-beats
 https://github.com/mattpocock/skills writing-for-agents
-https://github.com/mattpocock/skills writing-fragments
 https://github.com/t3dotgg/tstack council
