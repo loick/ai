@@ -266,6 +266,7 @@ async function control(key) {
           if (delivery) {
             check(p.block, 'Review publication already in progress')
             delivery.checks = 0
+            if (delivery.unsent && !delivery.id) delivery.creates = 0
             if (delivery.confirmed > 0) delivery.reconcile = true
           }
           delete p.publishing

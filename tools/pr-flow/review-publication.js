@@ -432,9 +432,20 @@ export function publicationContext(s, c, paths) {
 
 const draftDelays = [1500, 3500]
 
+function definitelyUnsent(error) {
+  return !error.uncertain && (error instanceof WriteDeferred || error.limited ||
+    error.syscall === 'spawn gh' || [401, 403, 422].includes(error.status))
+}
+
 export async function sendDraft(p, c, saveNow) {
   const draft = p.reviewDraft
   const { revision, ids, body, round, context } = draft
+  // A crash may leave only the pre-dispatch checkpoint. Wait a full interval
+  // once, then verify the journaled target before issuing another mutation.
+  if (draft.delivery?.inFlight) {
+    spaceBatches()
+    saveNow()
+  }
   const delay = (draft.delivery?.nextAt || 0) - Date.now()
   if (delay > 0) {
     if (delay > 5000) throw new WriteDeferred(draft.delivery.nextAt, 'Review batch spacing')
@@ -520,7 +531,8 @@ export async function sendDraft(p, c, saveNow) {
   const size = (delivery.size ??= c.review.batch_size)
   const endpoint = 'repos/' + p.repo + '/pulls/' + p.number + '/reviews'
   function spaceBatches() {
-    delivery.nextAt = Date.now() + c.review.batch_delay_seconds * 1000
+    delete draft.delivery.inFlight
+    draft.delivery.nextAt = Date.now() + c.review.batch_delay_seconds * 1000
   }
   if (!pending.length) {
     check(delivery.creates < 3, 'Review draft creation unconfirmed. Inspect GitHub.')
@@ -528,6 +540,7 @@ export async function sendDraft(p, c, saveNow) {
     delivery.creates++
     delivery.target = Math.min(size, comments.length)
     delivery.index = 1
+    if (delivery.target < comments.length) delivery.inFlight = true
     saveNow()
     const { event, ...create } = body
     try {
@@ -537,10 +550,9 @@ export async function sendDraft(p, c, saveNow) {
       delivery.id = String(review.id)
       saveNow()
     } catch (error) {
-      if ((error instanceof WriteDeferred || error.limited) && !error.uncertain) {
-        delivery.creates--
-        delivery.unsent = true
-      } else if (error.status === 422 || error.syscall === 'spawn gh') {
+      if (definitelyUnsent(error)) {
+        delete delivery.inFlight
+        if (error instanceof WriteDeferred || error.limited) delivery.creates--
         delivery.unsent = true
       } else if (delivery.target < comments.length) spaceBatches()
       saveNow()
@@ -614,11 +626,13 @@ export async function sendDraft(p, c, saveNow) {
     const batch = comments.slice(target, target + size)
     delivery.target = target + batch.length
     delivery.index = (delivery.index ?? 1) + 1
+    delivery.inFlight = true
     saveNow()
     try {
       await postReview(p, c, 'graphql', appendThreads(pending[0].nodeId, batch), delivery.index, batch.length)
     } catch (error) {
-      if ((error instanceof WriteDeferred || error.limited) && !error.uncertain) {
+      if (definitelyUnsent(error)) {
+        delete delivery.inFlight
         delivery.target = target
         delivery.index--
       } else spaceBatches()

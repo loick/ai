@@ -49,11 +49,13 @@ export async function postReview(p, c, endpoint, body, index, size) {
     )
       throw Error('Unexpected end of JSON or incomplete GitHub thread response')
     if (!graph) {
-      const id = String(result?.id)
+      const id = result?.id
+      const scalar = typeof id === 'string' || Number.isSafeInteger(id)
+      const expected = endpoint.match(/\/reviews\/(\d+)\/events$/)?.[1]
       const valid = operation === 'create'
-        ? /^\d+$/.test(id) && result?.state === 'PENDING'
-        : endpoint.endsWith('/' + id + '/events') && result?.state === 'COMMENTED'
-      if (!valid) throw Error('Unexpected end of JSON or incomplete GitHub review response')
+        ? result?.state === 'PENDING'
+        : String(id) === expected && result?.state === 'COMMENTED'
+      if (!scalar || !/^\d+$/.test(String(id)) || !valid) throw Error('Unexpected end of JSON or incomplete GitHub review response')
     }
     return result
   } catch (error) {

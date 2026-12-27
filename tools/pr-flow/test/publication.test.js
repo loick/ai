@@ -183,6 +183,7 @@ if(before){
  const review=pr.reviews.nodes.find(r=>String(r.fullDatabaseId)===id)
  const submission=JSON.parse(input)
  if(review?.state!=='PENDING'||submission.event!=='COMMENT'||submission.body!==review.body)process.exit(1)
+ if(pr.badSubmitId){log({id:pr.badSubmitId,state:'COMMENTED'});process.exit(0)}
  if(fs.existsSync(home+'/before-submit')){console.error('Connection reset by peer');process.exit(1)}
  review.state='COMMENTED'
  fs.appendFileSync(home+'/sent',JSON.stringify({...review.payload,...submission})+'\\n')
@@ -194,6 +195,7 @@ if(before){
  log({id:Number(id),state:review.state})
 }else if(process.argv.includes('POST')){
  const r=JSON.parse(input)
+ if(pr.deny){console.log('HTTP/2.0 '+pr.deny+' Denied\\r\\n\\r\\n{}');process.exit(1)}
  if(fs.existsSync(home+'/before-post')){console.log('HTTP/2.0 422 Invalid\\r\\n\\r\\n{}');console.error('private validation text');process.exit(1)}
  if(r.event||pr.reviews.nodes.some(r=>r.state==='PENDING'))process.exit(1)
  const id=42+pr.reviews.totalCount
@@ -1695,7 +1697,11 @@ test('85 findings survive a lost create, rejected batch, restart and lost append
   const c = config()
   c.review.batch_delay_seconds = 1
   let p = { root: home, repo: 'demo/example', number: 7, key: 'demo/example#7' }
-  const saveNow = () => save(checkpoint, p)
+  const dispatched = []
+  const saveNow = () => {
+    save(checkpoint, p)
+    if (p.reviewDraft?.delivery?.inFlight) dispatched.push(read(checkpoint))
+  }
   const run = () => sendDraft(p, c, saveNow)
   const update = changes => save(file, { ...read(file), ...changes })
   const pr = {
@@ -1734,6 +1740,30 @@ test('85 findings survive a lost create, rejected batch, restart and lost append
       fs.rmSync(job)
     }
   }
+  for (const count of [0, 1]) {
+    const small = findings.slice(0, count)
+    p = structuredClone(initial)
+    p.reviewDraft.body = payload(s, small, ['engineering'], 1, revision, false)
+    p.reviewDraft.ids = small.map(item => item.id)
+    save(file, pr)
+    save(writes, {})
+    save(home + '/disconnect', '1')
+    await assert.rejects(run(), /gh failed/)
+    fs.unlinkSync(home + '/disconnect')
+    p = read(checkpoint)
+    const delivered = read(file)
+    save(file, pr)
+    approve()
+    assert.equal(await run(), null)
+    assert.equal(read(writes).starts.length, 1)
+    assert.equal(read(file).reviews.totalCount, 0)
+    save(file, delivered)
+    assert.deepEqual((await run()).flowReviews, [revision])
+    assert.equal(read(file).reviews.totalCount, 1)
+  }
+  p = structuredClone(initial)
+  save(file, pr)
+  save(writes, {})
   const settings = home + '/config/config.yaml'
   save(settings, { watcher: { auto_start: false }, review: { batch_delay_seconds: 10 } })
   const job = jobFile(p.key)
@@ -1767,11 +1797,70 @@ test('85 findings survive a lost create, rejected batch, restart and lost append
   fs.unlinkSync(home + '/before-post')
   await assert.rejects(run(), /creation unconfirmed/)
   assert.equal(read(file).reviews.totalCount, 0)
+  // Reconciliation rechecks every anchor on the synthetic revision.
+  fake('git', `
+if (!process.argv.includes('--name-status')) console.log(
+  'diff --git a/one.js b/one.js\\n--- a/one.js\\n+++ b/one.js\\n@@ -0,0 +1,85 @@\\n' + '+line\\n'.repeat(85))
+`)
+  c.review.batch_delay_seconds = 10
+  try {
+    for (const deny of [422, 401, 403]) {
+      save(writes, {})
+      if (deny !== 422) {
+        p = structuredClone(initial)
+        save(file, { ...pr, deny })
+        await assert.rejects(run(), /GitHub review write failed/)
+      }
+      assert.equal(p.reviewDraft.delivery.unsent, true)
+      approve()
+      assert.equal(p.reviewDraft.delivery.creates, 0)
+      save(file, pr)
+      await assert.rejects(run(), /Review batch spacing/)
+      assert.equal(read(file).reviews.totalCount, 1)
+      assert.equal(p.reviewDraft.delivery.id, '42')
+    }
+  } finally {
+    fs.unlinkSync(home + '/git')
+  }
+  const restart = async () => {
+    p = dispatched.at(-1)
+    const now = Date.now()
+    const starts = read(writes).starts
+    await assert.rejects(run(), /Review batch spacing/)
+    p = read(checkpoint)
+    assert.equal(p.reviewDraft.delivery.inFlight, undefined)
+    assert.ok(p.reviewDraft.delivery.nextAt >= now + 10000)
+    assert.deepEqual(read(writes).starts, starts)
+    p.reviewDraft.delivery.nextAt = now - 1
+  }
+  await restart()
+  assert.equal(p.reviewDraft.delivery.target, 15)
+  await assert.rejects(run(), /Review batch spacing/)
+  await restart()
+  assert.equal(p.reviewDraft.delivery.target, 30)
+  assert.equal(read(file).reviewThreads.totalCount, 30)
+  const prior = structuredClone(p.reviewDraft.delivery)
+  await assert.rejects(sendDraft(p, c, () => {
+    if (p.reviewDraft.delivery.inFlight) p.root = home + '/missing-checkout'
+  }), error => error.syscall === 'spawn gh')
+  p.root = home
+  for (const key of ['target', 'index', 'nextAt', 'inFlight'])
+    assert.equal(p.reviewDraft.delivery[key], prior[key])
+  c.review.batch_delay_seconds = 1
+  save(home + '/sent', '')
   p = structuredClone(initial)
   save(file, { ...pr, invalidCreate: true })
   save(writes, {})
   await assert.rejects(run(), /unexpected end/)
   assert.equal(p.reviewDraft.delivery.lastWrite.reason, 'incomplete-response')
+  const { postReview } = await import('../review-batches.js')
+  for (const badSubmitId of ['reviews/42', [42]]) {
+    update({ badSubmitId })
+    save(writes, {})
+    const endpoint = 'repos/demo/example/pulls/7/reviews/42/events'
+    await assert.rejects(postReview(p, c, endpoint, { event: 'COMMENT', body: p.reviewDraft.body.body }, 1, 0), /unexpected end/)
+    assert.equal(p.reviewDraft.delivery.lastWrite.reason, 'incomplete-response')
+  }
   p = structuredClone(initial)
   save(file, pr)
   save(writes, {})
