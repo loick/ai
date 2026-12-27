@@ -116,6 +116,17 @@ export async function locked(name, fn, wait = 0) {
     await sleep(100)
   } while (true)
 }
+export function githubHeaders(headers) {
+  const retry = headers.match(/^retry-after: *([^\r\n]+)/im)?.[1].trim()
+  return {
+    remaining: Number(headers.match(/^x-ratelimit-remaining: *([0-9]+)/im)?.[1]),
+    reset: Number(headers.match(/^x-ratelimit-reset: *([0-9]+)/im)?.[1]),
+    status: Number(headers.match(/^HTTP\/\S+ (\d{3})/)?.[1]) || null,
+    requestId: headers.match(/^x-github-request-id: *([a-f0-9:-]{1,100}) *$/im)?.[1] ?? null,
+    retryAfter: /^\d+$/.test(retry) ? Number(retry) : Math.ceil((Date.parse(retry) - Date.now()) / 1000),
+  }
+}
+
 export function run(
   bin,
   args = [],
@@ -154,10 +165,13 @@ export function run(
       }
       if (bin === 'gh' && args.includes('--include') && out.startsWith('HTTP/')) {
         const headers = out.split(/\r?\n\r?\n/, 1)[0]
-        error.retryAfter = Number(headers.match(/^retry-after: *([0-9]+)/im)?.[1])
-        error.remaining = Number(headers.match(/^x-ratelimit-remaining: *([0-9]+)/im)?.[1])
-        error.reset = Number(headers.match(/^x-ratelimit-reset: *([0-9]+)/im)?.[1])
-        if (/^HTTP\/\S+ 429\b/.test(headers)) error.message += ' (HTTP 429)'
+        Object.assign(error, githubHeaders(headers))
+        if (error.status === 200) {
+          try {
+            const response = JSON.parse(out.slice(headers.length))
+            error.graphLimit = response.errors?.some(e => e.type === 'RATE_LIMITED')
+          } catch {}
+        }
       }
       reject(error)
     })
@@ -202,6 +216,8 @@ export const defaults = {
   review: {
     timing: 'after-publication',
     publish: true,
+    batch_size: 15,
+    batch_delay_seconds: 2,
     reduce_reviewers: true,
     minimum_severity_by_round: ['nit', 'nit', 'medium', 'medium', 'high'],
     max_corrections: 10,
@@ -273,10 +289,14 @@ export function config(repo) {
   delete c.review.max_rounds // Ignore legacy limits in existing profiles.
   for (const key of ['max_corrections', 'max_minutes'])
     check(Number.isSafeInteger(c.review[key]) && c.review[key] >= 0, 'Invalid review.' + key)
+  check(c.review.batch_delay_seconds <= 3600, 'Invalid review.batch_delay_seconds')
+  check(c.review.batch_size <= 20, 'Invalid review.batch_size')
   if (c.company !== null) safeName(c.company)
   for (const n of [
     c.review.ci_alert_seconds,
     c.review.max_chars,
+    c.review.batch_size,
+    c.review.batch_delay_seconds,
     c.concurrency.max_agents,
     c.concurrency.max_agents_per_pr,
     c.watcher.interval,

@@ -365,6 +365,8 @@ export async function processSnapshot(p, s, c, saveNow) {
     }
     delete p.reviewDraft
   }
+  check(!c.review.publish || !s.incompleteReviews?.includes(revisionId(s)),
+    'Incomplete PR Flow review. Inspect GitHub before resuming.')
   if (c.review.publish && s.flowReviews?.includes(revisionId(s))) {
     delete p.reviewCache
     if (p.validationFix?.head === s.head) delete p.validationFix
@@ -740,7 +742,7 @@ async function pollPR(key, manual) {
       p.writeWait = true
       persist(p)
     }
-    const cooling = p.writeWait && githubWriteStatus().until
+    const cooling = p.writeWait && (githubWriteStatus().until || p.reviewDraft?.delivery?.nextAt > Date.now())
     if (cooling && Date.now() - p.last < c.watcher.interval * 1000) return
     if (
       !manual &&

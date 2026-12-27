@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises'
-import { locked, read, run, save, state } from './store.js'
+import { githubHeaders, locked, read, run, save, state } from './store.js'
 
 const file = state + '/github-writes.json'
 const hour = 3600000
@@ -71,15 +71,36 @@ async function dispatch(args, options) {
   let raw
   try {
     raw = await run('gh', api ? [...args, '--include'] : args, options)
+    if (options?.reviewWrite) {
+      const headers = raw.startsWith('HTTP/') ? raw.split(/\r?\n\r?\n/, 1)[0] : ''
+      const meta = githubHeaders(headers)
+      options.reviewWrite(meta)
+      if (args[1] === 'graphql') {
+        let response
+        try { response = JSON.parse(raw.slice(headers.length)) } catch {}
+        if (response?.errors?.length)
+          throw Object.assign(Error('GraphQL mutation failed'), meta, {
+            graphLimit: response.errors.some(e => e.type === 'RATE_LIMITED'),
+          })
+      }
+    }
   } catch (error) {
-    if (!rateRejected(error.message)) throw error
+    options?.reviewWrite?.(error)
+    const limited = error.status === 429 || error.graphLimit ||
+      ((!error.status || [403, 422, 200].includes(error.status)) && rateRejected(error.message)) ||
+      (error.status === 403 && (error.remaining === 0 || error.retryAfter >= 0))
+    if (!limited) throw error
     data.failures = (data.failures || 0) + 1
     data.until = retryTime(error, data.failures, Date.now())
     data.spacing = 4000
     save(file, data)
-    if (data.failures >= 6)
-      throw Error('Repeated GitHub write limits. Inspect account activity before resuming.')
-    throw new WriteDeferred(data.until, 'GitHub rate limit')
+    const failure = data.failures >= 6
+      ? Error('Repeated GitHub write limits. Inspect account activity before resuming.')
+      : new WriteDeferred(data.until, 'GitHub rate limit')
+    failure.until = data.until
+    failure.limited = true
+    failure.uncertain = args[1] === 'graphql' && ![403, 429].includes(error.status)
+    throw failure
   }
   if (data.failures || data.spacing > 1000) {
     data.failures = 0
