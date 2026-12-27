@@ -177,7 +177,7 @@ export function payload(
         ]
       : []),
     ...(findings.length ? ['<!-- pr-flow-threads:' + hash(findings.map(f => f.id).sort().join(',')) + ' -->'] : []),
-    '<!-- pr-flow-review:' + revision + ' -->',
+    '<!-- pr-flow-review:' + (findings.length ? 'v2:' : '') + revision + ' -->',
   ].join('\n\n')
   return { commit_id: s.head, event: 'COMMENT', body, ...(comments.length ? { comments } : {}) }
 }
@@ -451,6 +451,7 @@ export async function sendDraft(p, c, saveNow) {
       check(draft.delivery, 'Incomplete review on GitHub. Inspect before resuming.')
       return waitForReview(p, draft.delivery)
     }
+    p.confirmedReview = revision
     delete p.reviewDraft
     return latest
   }
@@ -463,12 +464,9 @@ export async function sendDraft(p, c, saveNow) {
       !ids.some((id) => latest.flowFindings.includes(id)),
     'Possible partial publication or another pending review. Inspect GitHub before resuming.',
   )
-  if (!pending.length && draft.delivery?.reconcile) {
-    // Approval after the operator discarded a stale draft. Revalidate anchors
-    // and context exactly as for a rejected creation.
-    draft.delivery = { creates: 0 }
-    saveNow()
-  }
+  // An empty snapshot never proves that a dispatched review was discarded.
+  if (!pending.length && (draft.delivery?.id || (draft.delivery?.creates && !draft.delivery.unsent)))
+    return waitForReview(p, draft.delivery)
   if (
     !c.review.publish ||
     latest.conflict ||
@@ -521,24 +519,30 @@ export async function sendDraft(p, c, saveNow) {
   const comments = body.comments ?? []
   const size = (delivery.size ??= c.review.batch_size)
   const endpoint = 'repos/' + p.repo + '/pulls/' + p.number + '/reviews'
+  function spaceBatches() {
+    delivery.nextAt = Date.now() + c.review.batch_delay_seconds * 1000
+  }
   if (!pending.length) {
-    if (delivery.id || (delivery.creates && comments.length > size)) return waitForReview(p, delivery)
     check(delivery.creates < 3, 'Review draft creation unconfirmed. Inspect GitHub.')
+    delete delivery.unsent
     delivery.creates++
     delivery.target = Math.min(size, comments.length)
     delivery.index = 1
-    if (delivery.target < comments.length)
-      delivery.nextAt = Date.now() + c.review.batch_delay_seconds * 1000
     saveNow()
     const { event, ...create } = body
     try {
       if (create.comments) create.comments = comments.slice(0, delivery.target)
       const review = await postReview(p, c, endpoint, create, 1, delivery.target)
-      check(review.state === 'PENDING' && review.id, 'Review draft creation unconfirmed. Inspect GitHub.')
+      if (delivery.target < comments.length) spaceBatches()
       delivery.id = String(review.id)
       saveNow()
     } catch (error) {
-      if (error instanceof WriteDeferred || error.limited) delivery.creates--
+      if ((error instanceof WriteDeferred || error.limited) && !error.uncertain) {
+        delivery.creates--
+        delivery.unsent = true
+      } else if (error.status === 422 || error.syscall === 'spawn gh') {
+        delivery.unsent = true
+      } else if (delivery.target < comments.length) spaceBatches()
       saveNow()
       retryAfterTransport(error)
       throw error
@@ -596,12 +600,20 @@ export async function sendDraft(p, c, saveNow) {
     delete delivery.mismatch
   }
   delete delivery.commentChecks
+  const current = await snapshot(p)
+  check(
+    !current.closed && !current.conflict && !current.behind && !current.armed && !current.mergeQueue &&
+      publicationContext(current, c, draft.paths) === context &&
+      current.pendingReviews.length === 1 && current.pendingReviews[0].nodeId === pending[0].nodeId &&
+      String(current.pendingReviews[0].id) === id && current.pendingReviews[0].head === body.commit_id &&
+      current.pendingReviews[0].bodyHash === hash(body.body),
+    'PR changed during draft verification. Inspect GitHub before resuming.',
+  )
   delivery.confirmed = target
   if (target < comments.length) {
     const batch = comments.slice(target, target + size)
     delivery.target = target + batch.length
     delivery.index = (delivery.index ?? 1) + 1
-    delivery.nextAt = Date.now() + c.review.batch_delay_seconds * 1000
     saveNow()
     try {
       await postReview(p, c, 'graphql', appendThreads(pending[0].nodeId, batch), delivery.index, batch.length)
@@ -609,11 +621,12 @@ export async function sendDraft(p, c, saveNow) {
       if ((error instanceof WriteDeferred || error.limited) && !error.uncertain) {
         delivery.target = target
         delivery.index--
-      }
+      } else spaceBatches()
       saveNow()
       retryAfterTransport(error)
       throw error
     }
+    spaceBatches()
     saveNow()
     return sendDraft(p, c, saveNow)
   }
@@ -627,7 +640,6 @@ export async function sendDraft(p, c, saveNow) {
           event: body.event,
           body: body.body,
         }, delivery.index ?? 1, 0)
-        check(String(review.id) === id && review.state === 'COMMENTED', 'Review submission unconfirmed.')
         return review
       },
       async () => {

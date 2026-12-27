@@ -17,6 +17,10 @@ fs.writeFileSync(
   `#!/bin/sh
 echo "$1 $2" >> calls
 if [ "$2" = "list" ]; then echo '[]'; exit 0; fi
+if [ -f unavailable ]; then
+ printf 'HTTP/2.0 503 Unavailable\\r\\nRetry-After: 150\\r\\n\\r\\n{}'
+ exit 1
+fi
 if [ -f graph ]; then
  printf 'HTTP/2.0 200 OK\\r\\nX-RateLimit-Remaining: 0\\r\\nX-RateLimit-Reset: 4102444800\\r\\n\\r\\n{"errors":[{"type":"RATE_LIMITED"}]}'
  exit 1
@@ -115,4 +119,14 @@ test('Retry-After dates are respected and arbitrary header text is excluded', ()
   assert.equal(headers.status, 403)
   assert.ok(retryTime(headers, 1, Date.now()) >= end - 1000)
   assert.doesNotMatch(JSON.stringify(headers), /private/)
+})
+
+test('503 Retry-After pauses subsequent writes without assuming rejection', async () => {
+  save(file, {})
+  fs.writeFileSync(home + '/unavailable', '')
+  const now = Date.now()
+  await assert.rejects(write(), error => error.uncertain && !(error instanceof WriteDeferred))
+  assert.ok(githubWriteStatus().until >= now + 150000)
+  await assert.rejects(write(), WriteDeferred)
+  assert.equal(githubWriteStatus().used, 1)
 })

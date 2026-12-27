@@ -48,9 +48,16 @@ export async function postReview(p, c, endpoint, body, index, size) {
       Array.from({ length: size }, (_, i) => result?.data?.['t' + i]?.thread?.id).some((id) => !id)
     )
       throw Error('Unexpected end of JSON or incomplete GitHub thread response')
+    if (!graph) {
+      const id = String(result?.id)
+      const valid = operation === 'create'
+        ? /^\d+$/.test(id) && result?.state === 'PENDING'
+        : endpoint.endsWith('/' + id + '/events') && result?.state === 'COMMENTED'
+      if (!valid) throw Error('Unexpected end of JSON or incomplete GitHub review response')
+    }
     return result
   } catch (error) {
-    const kind = graph && error.status === 200 ? 'incomplete-response' : failureKind(error)
+    const kind = error.graphRejected ? 'graphql-rejected' : failureKind(error)
     batch.reason = error.limited ? 'rate-limit' : error instanceof WriteDeferred ? 'deferred' : kind
     batch.delayMs = Math.max(0, (error.until || 0) - Date.now())
     // Never propagate gh stderr, which can include a validation echo.
@@ -63,7 +70,7 @@ export async function postReview(p, c, endpoint, body, index, size) {
             : 'GitHub review write failed. Inspect the pending review.'
     }
     error.reviewWrite = batch
-    if (error.limited) await incident(error, 'review ' + operation, false, 1, p.key, batch.reason)
+    if (error.limited || error.graphRejected) await incident(error, 'review ' + operation, false, 1, p.key, batch.reason)
     throw error
   } finally {
     const delivery = p.reviewDraft.delivery

@@ -365,9 +365,12 @@ export async function processSnapshot(p, s, c, saveNow) {
     }
     delete p.reviewDraft
   }
-  check(!c.review.publish || !s.incompleteReviews?.includes(revisionId(s)),
+  const revision = revisionId(s)
+  const incomplete = s.incompleteReviews?.includes(revision)
+  check(!c.review.publish || !incomplete || p.confirmedReview === revision,
     'Incomplete PR Flow review. Inspect GitHub before resuming.')
-  if (c.review.publish && s.flowReviews?.includes(revisionId(s))) {
+  if (c.review.publish && (s.flowReviews?.includes(revision) || incomplete)) {
+    p.confirmedReview = revision
     delete p.reviewCache
     if (p.validationFix?.head === s.head) delete p.validationFix
     p.reviewed = s.head
@@ -735,7 +738,6 @@ async function pollPR(key, manual) {
     if (missingCheckout(p, c)) return
     if (!p.paused && p.blockKind === 'error' && /^gh failed/.test(p.block) && rateRejected(p.block)) {
       if (p.replyInProgress) p.rateReply = p.replyInProgress
-      if (p.reviewDraft?.delivery?.creates && !p.reviewDraft.delivery.id) p.reviewDraft.delivery.creates--
       p.block = null
       delete p.blockKind
       p.status = 'queued'

@@ -184,10 +184,11 @@ export async function snapshot(p, verify) {
       approvals.delete(review.author?.login || 'unknown')
       requested.add(review.author?.login || 'unknown')
     }
-    const id = review.body.match(/<!-- pr-flow-review:([a-f0-9]{64}) -->/)?.[1]
+    const [, version, id] = review.body.match(/<!-- pr-flow-review:(v2:)?([a-f0-9]{64}) -->/) || []
     if (id && mine(review) && review.state !== 'PENDING' && review.body.startsWith(marker)) {
       const digest = review.body.match(/<!-- pr-flow-threads:([a-f0-9]{64}) -->/)?.[1]
       if (digest) manifests.set(review.id, { id, digest, ids: [] })
+      else if (version || review.body.includes('pr-flow-threads:')) incompleteReviews.push(id)
       else flowReviews.push(id)
       if (review.state === 'COMMENTED' && review.body.includes('\n\nNo new verified findings.\n\n'))
         cleanFlowReviews.push(id)

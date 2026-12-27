@@ -263,10 +263,11 @@ async function control(key) {
           delete p.task
           if (!p.publishing && !p.reviewDraft?.delivery) delete p.pending
           const delivery = p.reviewDraft?.delivery
-          if (delivery?.id && delivery.target != null) {
+          if (delivery) {
             check(p.block, 'Review publication already in progress')
-            delivery.reconcile = true
-          } else if (delivery) p.reviewDraft.delivery = { creates: 0 }
+            delivery.checks = 0
+            if (delivery.confirmed > 0) delivery.reconcile = true
+          }
           delete p.publishing
           delete p.pendingPush
           delete p.replyInProgress

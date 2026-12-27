@@ -169,6 +169,7 @@ export function run(
         if (error.status === 200) {
           try {
             const response = JSON.parse(out.slice(headers.length))
+            error.graphRejected = Boolean(response.errors?.length)
             error.graphLimit = response.errors?.some(e => e.type === 'RATE_LIMITED')
           } catch {}
         }

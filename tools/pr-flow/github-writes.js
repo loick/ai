@@ -80,6 +80,7 @@ async function dispatch(args, options) {
         try { response = JSON.parse(raw.slice(headers.length)) } catch {}
         if (response?.errors?.length)
           throw Object.assign(Error('GraphQL mutation failed'), meta, {
+            graphRejected: true,
             graphLimit: response.errors.some(e => e.type === 'RATE_LIMITED'),
           })
       }
@@ -89,7 +90,15 @@ async function dispatch(args, options) {
     const limited = error.status === 429 || error.graphLimit ||
       ((!error.status || [403, 422, 200].includes(error.status)) && rateRejected(error.message)) ||
       (error.status === 403 && (error.remaining === 0 || error.retryAfter >= 0))
-    if (!limited) throw error
+    if (!limited) {
+      if ((error.status === 408 || error.status >= 500) && error.retryAfter >= 0) {
+        data.until = Date.now() + error.retryAfter * 1000
+        save(file, data)
+        error.until = data.until
+        error.uncertain = true
+      }
+      throw error
+    }
     data.failures = (data.failures || 0) + 1
     data.until = retryTime(error, data.failures, Date.now())
     data.spacing = 4000
@@ -99,7 +108,7 @@ async function dispatch(args, options) {
       : new WriteDeferred(data.until, 'GitHub rate limit')
     failure.until = data.until
     failure.limited = true
-    failure.uncertain = args[1] === 'graphql' && ![403, 429].includes(error.status)
+    failure.uncertain = ![403, 429].includes(error.status)
     throw failure
   }
   if (data.failures || data.spacing > 1000) {

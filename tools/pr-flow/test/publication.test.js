@@ -140,7 +140,13 @@ if(before){
      fs.unlinkSync(home+'/lag')
      nodes.pop()
    }
-   log({data:{node:{...review,comments:{totalCount:nodes.length,pageInfo:{hasNextPage:false},nodes}}}})
+   const start=Number(cursor||0), end=start+100
+   if(cursor && pr.moveOnPage){
+     pr.baseRefOid='changed'
+     fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
+   }
+   const pageInfo={hasNextPage:end<nodes.length,endCursor:String(end)}
+   log({data:{node:{...review,comments:{totalCount:nodes.length,pageInfo,nodes:nodes.slice(start,end)}}}})
  }
 }else if(process.argv[3]==='graphql' && input){
  const {query,variables:v}=JSON.parse(input)
@@ -148,6 +154,10 @@ if(before){
  if(!r||!query.includes('pullRequestReviewId:$review'))process.exit(1)
  if(pr.rejectAt===r.comments.length){
    console.log('HTTP/2.0 429 Too Many Requests\\r\\nRetry-After: 150\\r\\nX-GitHub-Request-Id: ABC:123\\r\\n\\r\\n{}')
+   console.error('private validation text');process.exit(1)
+ }
+ if(pr.graphReject){
+   console.log('HTTP/2.0 200 OK\\r\\n\\r\\n{"errors":[{"message":"private validation text"}]}')
    console.error('private validation text');process.exit(1)
  }
  const data={}
@@ -184,7 +194,7 @@ if(before){
  log({id:Number(id),state:review.state})
 }else if(process.argv.includes('POST')){
  const r=JSON.parse(input)
- if(fs.existsSync(home+'/before-post')){console.error('unexpected end of JSON input');process.exit(1)}
+ if(fs.existsSync(home+'/before-post')){console.log('HTTP/2.0 422 Invalid\\r\\n\\r\\n{}');console.error('private validation text');process.exit(1)}
  if(r.event||pr.reviews.nodes.some(r=>r.state==='PENDING'))process.exit(1)
  const id=42+pr.reviews.totalCount
  pr.reviews.nodes.push({id:'review-'+id,fullDatabaseId:id,commit:{oid:r.commit_id},body:r.body,author,state:'PENDING',comments:r.comments||[],payload:r})
@@ -197,7 +207,11 @@ if(before){
  }
  fs.writeFileSync(home+'/pr.json',JSON.stringify(pr))
  if(fs.existsSync(home+'/disconnect')){console.error('Connection reset by peer');process.exit(1)}
- log({id,state:'PENDING'})
+ if(pr.slowCreate) {
+   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,200)
+   fs.writeFileSync(home+'/created',String(Date.now()))
+ }
+ log({id,state:pr.invalidCreate?'COMMENTED':'PENDING'})
 }else{
  if(pr.readOffline){console.error('Connection reset by peer');process.exit(1)}
  if(pr.hideReplyOnce){
@@ -479,8 +493,9 @@ test('one review during CI, recover uncertain writes and return only open GitHub
   save(home + '/pr.json', data)
   fresh.reviewed = null
   const checkpoint = () => save(home + '/checkpoint.json', fresh)
-  await assert.rejects(processSnapshot(fresh, await snapshot(fresh), c, checkpoint), /unexpected end/)
+  await assert.rejects(processSnapshot(fresh, await snapshot(fresh), c, checkpoint), /GitHub review write failed/)
   const restored = read(home + '/checkpoint.json')
+  assert.equal(restored.reviewDraft.delivery.unsent, true)
   assert.equal(restored.reviewDraft.delivery.creates, 1)
   assert.ok(restored.reviewDraft.body.comments.length)
   fs.unlinkSync(home + '/before-post')
@@ -1702,12 +1717,77 @@ test('85 findings survive a lost create, rejected batch, restart and lost append
     context: publicationContext(s, c, ['one.js']),
   }
   const initial = structuredClone(p)
+  const approve = () => {
+    const settings = home + '/config/config.yaml'
+    save(settings, { watcher: { auto_start: false } })
+    const job = jobFile(p.key)
+    const reconcile = () => execFileSync(process.execPath, ['cli.js', 'reconcile', p.key, '--approve'], {
+      cwd: new URL('../', import.meta.url), stdio: 'pipe',
+    })
+    try {
+      persist({ ...p, block: 'Inspect draft' })
+      reconcile()
+      p = read(job)
+      assert.throws(reconcile, /already in progress/)
+    } finally {
+      fs.rmSync(settings)
+      fs.rmSync(job)
+    }
+  }
+  const settings = home + '/config/config.yaml'
+  save(settings, { watcher: { auto_start: false }, review: { batch_delay_seconds: 10 } })
+  const job = jobFile(p.key)
+  try {
+    update({ slowCreate: true })
+    persist({ ...p, seen: [], metrics: [] })
+    await tickOne(p.key, true)
+    const cooling = read(job)
+    assert.equal(cooling.writeWait, true, cooling.error)
+    assert.ok(cooling.reviewDraft.delivery.nextAt >= Number(fs.readFileSync(home + '/created')) + 10000)
+    await tickOne(p.key, true)
+    assert.deepEqual(read(job), cooling)
+    cooling.reviewDraft.delivery.nextAt = Date.now() - 1
+    save(job, cooling)
+    await tickOne(p.key, true)
+    assert.equal(read(file).reviewThreads.totalCount, 30)
+    assert.equal(read(job).reviewDraft.delivery.index, 2)
+  } finally {
+    fs.rmSync(settings)
+    fs.rmSync(job)
+  }
+  save(file, pr)
+  save(writes, {})
+  save(home + '/before-post', '1')
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await assert.rejects(run(), /GitHub review write failed/)
+    assert.equal(p.reviewDraft.delivery.creates, attempt)
+    assert.equal(p.reviewDraft.delivery.unsent, true)
+    assert.equal(p.reviewDraft.delivery.nextAt, undefined)
+  }
+  fs.unlinkSync(home + '/before-post')
+  await assert.rejects(run(), /creation unconfirmed/)
+  assert.equal(read(file).reviews.totalCount, 0)
+  p = structuredClone(initial)
+  save(file, { ...pr, invalidCreate: true })
+  save(writes, {})
+  await assert.rejects(run(), /unexpected end/)
+  assert.equal(p.reviewDraft.delivery.lastWrite.reason, 'incomplete-response')
+  p = structuredClone(initial)
+  save(file, pr)
+  save(writes, {})
   save(home + '/disconnect', '1')
   await assert.rejects(run(), /gh failed/)
   fs.unlinkSync(home + '/disconnect')
   p = read(checkpoint)
   assert.equal(read(file).reviews.nodes[0].comments.length, 15)
   assert.deepEqual((await snapshot(p)).flowReviews, [])
+  const visible = read(file)
+  save(file, pr)
+  approve()
+  assert.equal(p.reviewDraft.delivery.target, 15)
+  assert.equal(await run(), null)
+  assert.equal(read(file).reviews.totalCount, 0)
+  save(file, visible)
   update({ rejectAt: 30 })
   await assert.rejects(run(), /GitHub rate limit/)
   p = read(checkpoint)
@@ -1743,11 +1823,31 @@ test('85 findings survive a lost create, rejected batch, restart and lost append
   assert.equal(read(file).reviews.nodes[0].comments.length, 85)
   assert.equal(fs.readFileSync(home + '/sent', 'utf8').trim().split('\n').length, 1)
 
+  const completed = read(file)
+  const confirmed = p
+  p = structuredClone(resume)
+  p.reviewDraft.delivery.submitted = true
+  save(file, pr)
+  approve()
+  assert.equal(await run(), null)
+  assert.equal(p.reviewDraft.delivery.id, '42')
+  assert.equal(read(file).reviews.totalCount, 0)
+  save(file, completed)
+  assert.deepEqual((await run()).flowReviews, [revision])
+  p = confirmed
+  for (const replacement of ['', '<!-- pr-flow-threads:bad -->']) {
+    const broken = structuredClone(completed)
+    broken.reviews.nodes[0].body = broken.reviews.nodes[0].body.replace(/<!-- pr-flow-threads:.* -->/, replacement)
+    save(file, broken)
+    assert.deepEqual((await snapshot(p)).incompleteReviews, [revision])
+  }
+  save(file, completed)
   const truncated = read(file)
   truncated.reviewThreads = group(truncated.reviewThreads.nodes.slice(0, 15))
   save(file, truncated)
-  await assert.rejects(processSnapshot(p, await snapshot(p), c, saveNow), /Incomplete PR Flow/)
-  assert.equal(p.reviewed, undefined)
+  await assert.rejects(processSnapshot({ ...p, confirmedReview: null }, await snapshot(p), c, saveNow), /Incomplete PR Flow/)
+  await processSnapshot({ ...p, seen: [], metrics: [] }, await snapshot(p), c, saveNow)
+  assert.equal(read(file).reviews.totalCount, 1)
 
   p = resume
   save(file, { ...midway, loseBatch: false, partial: true })
@@ -1761,7 +1861,10 @@ test('85 findings survive a lost create, rejected batch, restart and lost append
   c.review.publish = false
   await assert.rejects(run(), /PR changed/)
   c.review.publish = true
-  p.reviewDraft.delivery.reconcile = true
+  approve()
+  assert.equal(p.reviewDraft.delivery.reconcile, true)
+  assert.equal(p.reviewDraft.delivery.confirmed, 45)
+  assert.equal(p.reviewDraft.delivery.target, 60)
   update({ partial: false })
   const recovered = await run()
   assert.deepEqual(recovered.flowFindings, initial.reviewDraft.ids)
@@ -1771,4 +1874,58 @@ test('85 findings survive a lost create, rejected batch, restart and lost append
   save(file, pr)
   assert.equal(await run(), null)
   assert.equal(read(file).reviews.totalCount, 0)
+})
+
+test('verify every page and the current base before appending, redact GraphQL rejections', async () => {
+  const { sendDraft, publicationContext, revisionId } = await import('../review-publication.js')
+  const file = home + '/pr.json'
+  const writes = state + '/github-writes.json'
+  const c = config()
+  const p = { root: home, repo: 'demo/example', number: 7, key: 'demo/example#7' }
+  const pr = {
+    id: 'pr', state: 'OPEN', author: { login: 'me' }, headRefOid: 'head', baseRefOid: 'base',
+    headRefName: 'topic', baseRefName: 'main', commits: group([]),
+    reviews: group([]), comments: group([]), reviewThreads: group([]),
+  }
+  save(file, pr)
+  save(writes, {})
+  const s = await snapshot(p)
+  const findings = Array.from({ length: 102 }, (_, i) => ({
+    ...candidate, ...decision, line: i + 1, id: hash(String(i)).slice(0, 16),
+  }))
+  const revision = revisionId(s)
+  const body = payload(s, findings, ['engineering'], 1, revision, false)
+  const delivery = { id: '42', target: 101, confirmed: 90, index: 7, quickRetries: 2, commentChecks: 2 }
+  p.reviewDraft = {
+    revision, ids: findings.map(f => f.id), paths: ['one.js'], round: 1, body, delivery,
+    context: publicationContext(s, c, ['one.js']),
+  }
+  const run = () => sendDraft(p, c, () => {})
+  const comments = structuredClone(body.comments.slice(0, 101))
+  pr.reviews = group([{ id: 'review-42', fullDatabaseId: 42, state: 'PENDING', commit: { oid: 'head' },
+    author: pr.author, body: body.body, comments }])
+  comments[100].body = 'edited'
+  save(file, pr)
+  await assert.rejects(run(), /body mismatch/)
+  comments[100].body = body.comments[100].body
+  save(file, { ...pr, moveOnPage: true })
+  await assert.rejects(run(), /PR changed during draft verification/)
+  assert.equal(read(writes).starts, undefined)
+  save(file, { ...pr, graphReject: true })
+  save(writes, { until: Date.now() + 60000 })
+  await assert.rejects(run(), /GitHub rate limit/)
+  assert.equal(delivery.nextAt, undefined)
+  assert.equal(delivery.target, 101)
+  save(writes, {})
+  await assert.rejects(run(), error => {
+    assert.match(error.message, /GitHub review write failed/)
+    assert.doesNotMatch(error.message, /private validation/)
+    return true
+  })
+  assert.equal(delivery.lastWrite.reason, 'graphql-rejected')
+  assert.equal(delivery.lastWrite.index, 8)
+  const report = files(state + '/diagnostics').map(name => read(name))
+    .find(entry => entry.reviewWrite?.reason === 'graphql-rejected')
+  assert.deepEqual(report?.reviewWrite, delivery.lastWrite)
+  assert.doesNotMatch(JSON.stringify([report, p.activity]), /private validation|Missing guard/)
 })
