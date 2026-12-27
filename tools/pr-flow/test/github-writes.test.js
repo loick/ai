@@ -10,13 +10,21 @@ process.env.PATH = home + path.delimiter + process.env.PATH
 const { writeWindow, retryTime, githubWriteStatus, WriteDeferred } =
   await import('../github-writes.js')
 const { gh } = await import('../recovery.js')
-const { read, save, state } = await import('../store.js')
+const { githubHeaders, read, save, state } = await import('../store.js')
 const file = state + '/github-writes.json'
 fs.writeFileSync(
   home + '/gh',
   `#!/bin/sh
 echo "$1 $2" >> calls
 if [ "$2" = "list" ]; then echo '[]'; exit 0; fi
+if [ -f unavailable ]; then
+ printf 'HTTP/2.0 503 Unavailable\\r\\nRetry-After: 150\\r\\n\\r\\n{}'
+ exit 1
+fi
+if [ -f graph ]; then
+ printf 'HTTP/2.0 200 OK\\r\\nX-RateLimit-Remaining: 0\\r\\nX-RateLimit-Reset: 4102444800\\r\\n\\r\\n{"errors":[{"type":"RATE_LIMITED"}]}'
+ exit 1
+fi
 if [ -f refused ]; then echo "gh: permission denied (HTTP 403)" >&2; exit 1; fi
 if [ -f limited ]; then
  printf 'HTTP/2.0 403 Forbidden\\r\\nRetry-After: 181\\r\\n\\r\\n{}'
@@ -81,4 +89,44 @@ test('reset-backoff clears only consecutive failures, preserving GitHub deadline
   assert.equal(result.used, 1)
   assert.deepEqual(read(file), { ...data, failures: 0 })
   await assert.rejects(write(), WriteDeferred)
+})
+
+test('GraphQL errors can limit writes under HTTP 200, including the sixth refusal', async () => {
+  save(file, { failures: 5 })
+  fs.writeFileSync(home + '/graph', '')
+  try {
+    await assert.rejects(write(), error => {
+      assert.match(error.message, /Repeated GitHub write limits/)
+      assert.equal(error.uncertain, true)
+      assert.equal(error.until, 4102444800000)
+      return true
+    })
+    assert.equal(githubWriteStatus().until, 4102444800000)
+    assert.equal(githubWriteStatus().used, 1)
+  } finally {
+    fs.unlinkSync(home + '/graph')
+  }
+})
+
+test('Retry-After dates are respected and arbitrary header text is excluded', () => {
+  const end = Date.now() + 240000
+  const headers = githubHeaders([
+    'HTTP/2.0 403 Forbidden',
+    'Retry-After: ' + new Date(end).toUTCString(),
+    'X-GitHub-Request-Id: ghp_private',
+    'Authorization: private',
+  ].join('\r\n'))
+  assert.equal(headers.status, 403)
+  assert.ok(retryTime(headers, 1, Date.now()) >= end - 1000)
+  assert.doesNotMatch(JSON.stringify(headers), /private/)
+})
+
+test('503 Retry-After pauses subsequent writes without assuming rejection', async () => {
+  save(file, {})
+  fs.writeFileSync(home + '/unavailable', '')
+  const now = Date.now()
+  await assert.rejects(write(), error => error.uncertain && !(error instanceof WriteDeferred))
+  assert.ok(githubWriteStatus().until >= now + 150000)
+  await assert.rejects(write(), WriteDeferred)
+  assert.equal(githubWriteStatus().used, 1)
 })

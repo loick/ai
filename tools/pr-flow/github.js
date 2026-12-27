@@ -3,7 +3,7 @@ import { git, check, files, state, hash } from './store.js'
 const comments = 'id body updatedAt author { login __typename }'
 const connection = (field, fields, before = '') =>
   `${field}(last:100${before}){totalCount pageInfo{hasPreviousPage startCursor} nodes{${fields}}}`
-const reviewComments = comments + ' pullRequestReview { state }'
+const reviewComments = comments + ' pullRequestReview { id state }'
 const discussionFields = {
   comments,
   reviews: comments + ' state fullDatabaseId commit { oid }',
@@ -166,6 +166,7 @@ export async function snapshot(p, verify) {
   for (const thread of pr.reviewThreads.nodes)
     await completeDiscussion(p, data.viewer.login, pr, thread, 'comments')
   const events = []
+  const manifests = new Map(), incompleteReviews = []
   const flowReviews = [],
     cleanFlowReviews = [],
     flowFindings = [],
@@ -183,9 +184,12 @@ export async function snapshot(p, verify) {
       approvals.delete(review.author?.login || 'unknown')
       requested.add(review.author?.login || 'unknown')
     }
-    const id = review.body.match(/<!-- pr-flow-review:([a-f0-9]{64}) -->/)?.[1]
+    const [, version, id] = review.body.match(/<!-- pr-flow-review:(v2:)?([a-f0-9]{64}) -->/) || []
     if (id && mine(review) && review.state !== 'PENDING' && review.body.startsWith(marker)) {
-      flowReviews.push(id)
+      const digest = review.body.match(/<!-- pr-flow-threads:([a-f0-9]{64}) -->/)?.[1]
+      if (digest) manifests.set(review.id, { id, digest, ids: [] })
+      else if (version || review.body.includes('pr-flow-threads:')) incompleteReviews.push(id)
+      else flowReviews.push(id)
       if (review.state === 'COMMENTED' && review.body.includes('\n\nNo new verified findings.\n\n'))
         cleanFlowReviews.push(id)
     }
@@ -197,7 +201,10 @@ export async function snapshot(p, verify) {
     const root = thread.comments.nodes[0]
     if (!root) continue
     const id = root.body.match(/<!-- pr-flow-finding:([a-f0-9]{16}) -->/)?.[1]
-    if (id && mine(root) && root.body.startsWith(marker)) flowFindings.push(id)
+    if (id && mine(root) && root.body.startsWith(marker)) {
+      flowFindings.push(id)
+      manifests.get(root.pullRequestReview?.id)?.ids.push(id)
+    }
     if (thread.comments.nodes.some(human)) continue
     reviewContext.push({
       file: thread.path,
@@ -205,6 +212,10 @@ export async function snapshot(p, verify) {
       resolved: thread.isResolved,
       body: root.body.slice(0, 1200),
     })
+  }
+  for (const { id, digest, ids } of manifests.values()) {
+    if (hash(ids.sort().join(',')) === digest) flowReviews.push(id)
+    else incompleteReviews.push(id)
   }
   function add(group, thread) {
     for (const c of group.nodes) {
@@ -274,6 +285,7 @@ export async function snapshot(p, verify) {
     approvals: [...approvals],
     requested: pr.reviewDecision === 'CHANGES_REQUESTED' ? [...requested] : [],
     flowReviews,
+    incompleteReviews,
     cleanFlowReviews,
     flowFindings,
     reviewContext,

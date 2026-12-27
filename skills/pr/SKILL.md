@@ -43,6 +43,12 @@ When the user requests parallel PRs ("en //", "en parallèle", "in parallel"), r
 
 At a checkpoint inspect any proposals for unrelated fixes. In automatic mode for the current trusted repository, check for duplicates in GitHub and Linear, confirm a reproducible cause on trunk and start a separate pr-flow-fix/ branch in an isolated worktree. Run the same review and publication flow for a draft. Link the original PR. Skip the automatic step when the original is already a corrective PR, an equivalent fix exists, the cause is uncertain or the change involves an architectural decision. Otherwise present the proposal for approval.
 
+## Large reviews
+
+PR Flow stages verified inline findings in one pending review and submits one recap after checking every thread. The defaults are 15 comments per batch and two seconds between batches. Check `review.batch_size` (1–20) and `review.batch_delay_seconds` (1–3600) in the effective configuration. These settings are independent of the diff budget. One request may carry many comments. Count pre-triage observations, retained findings and write attempts separately.
+
+If publication stalls, inspect `pr-flow status --json`, `pr-flow activity OWNER/REPO#N` and the delivery state in `pr-flow show OWNER/REPO#N` privately. Follow pr-watch for recovery. Keep the existing watcher and wait through any GitHub deadline. Never post another review, reset a limit or switch to private review to clear a publication error. Only use private review when authorized.
+
 ## Linear
 
 Use the effective repository settings. Keep a stable `--initiative` across related PRs. Check for existing tickets before creating any, including on retries after a partial failure.
