@@ -38,8 +38,7 @@ if(name==='codex'){
  if(process.env.FLOW_TEST_EVENT) {
    console.log(process.env.FLOW_TEST_EVENT)
    console.log(JSON.stringify({item:{type:'agent_message',text:'{"findings":[]}'}}))
- } else if(process.env.FLOW_TEST_NESTED) console.log(JSON.stringify({type:'turn.completed',response:{model_slug:'nested',total_cost_usd:0.01,usage:{input_tokens:13,output_tokens:2}},item:{type:'agent_message',text:'{"findings":[]}'}}))
- else console.log(JSON.stringify({model_slug:'codex-real',total_cost_usd:0,item:{type:'agent_message',text:'{"findings":[]}'}}))
+ } else console.log(JSON.stringify({model_slug:'codex-real',total_cost_usd:0,item:{type:'agent_message',text:'{"findings":[]}'}}))
 }else{
  const messages=JSON.parse(fs.readFileSync(root+'/responses.json','utf8'))
  const out=messages[Math.min(count,messages.length-1)]
@@ -356,8 +355,15 @@ test('delta Claude reviews exclude user tools and skills and record context size
 })
 
 test('nested Codex usage is attributed and mixed Claude models stay unknown', async (t) => {
-  process.env.FLOW_TEST_NESTED = '1'
-  t.after(() => delete process.env.FLOW_TEST_NESTED)
+  t.after(() => delete process.env.FLOW_TEST_EVENT)
+  process.env.FLOW_TEST_EVENT = JSON.stringify({
+    type: 'turn.completed',
+    response: {
+      model_slug: 'nested',
+      total_cost_usd: 0.01,
+      usage: { input_tokens: 13, output_tokens: 2 },
+    },
+  })
   const { metrics: [claude, codex] } = await invoke({
     result: valid, model: 'opus', modelUsage: { first: {}, second: {} },
   })
@@ -387,4 +393,36 @@ test('conflicting model identities in one Codex event stay unknown', async (t) =
   const metric = (await invoke(valid)).metrics[1]
   assert.equal(metric.incompleteModel, true)
   assert.equal(metric.reportedModel, undefined)
+})
+
+test('malformed usage cannot validate a standalone event or populate metrics', async (t) => {
+  t.after(() => delete process.env.FLOW_TEST_EVENT)
+  for (const usage of ['invalid', [], null]) {
+    process.env.FLOW_TEST_EVENT = JSON.stringify({ response: { usage } })
+    await assert.rejects(invoke(valid), /architecture.*codex.*envelope/)
+  }
+  process.env.FLOW_TEST_EVENT = JSON.stringify({ type: 'turn.completed', usage: 'invalid' })
+  assert.equal((await invoke(valid)).metrics[1].usage, undefined)
+})
+
+test('Codex usage fills missing fields without double counting or overriding zero', async (t) => {
+  t.after(() => delete process.env.FLOW_TEST_EVENT)
+  process.env.FLOW_TEST_EVENT = JSON.stringify({
+    usage: { input_tokens: 0 },
+    response: { usage: { input_tokens: 7, output_tokens: 3, cost_usd: 0.02 } },
+  })
+  const metric = (await invoke(valid)).metrics[1]
+  assert.equal(metric.usage.input_tokens, 0)
+  assert.equal(metric.usage.output_tokens, 3)
+  assert.equal(metric.cost, 0.02)
+  assert.ok(!metric.incompleteUsage)
+})
+
+test('surrounding spaces do not change the reported Codex model', async (t) => {
+  t.after(() => delete process.env.FLOW_TEST_EVENT)
+  process.env.FLOW_TEST_EVENT = JSON.stringify({
+    usage: { model: ' example ' },
+    response: { usage: { model: 'example' } },
+  })
+  assert.equal((await invoke(valid)).metrics[1].reportedModel, 'example')
 })

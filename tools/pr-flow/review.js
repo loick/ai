@@ -245,16 +245,21 @@ async function providerOutput(job, target, options, metric, structured) {
     )
     for (const line of events.split('\n')) {
       const event = envelope(line)
-      const usage = event?.usage ?? event?.response?.usage
-      if (!event?.type && !event?.item && !usage)
+      const sources = [event?.response?.usage, event?.usage].filter(
+        (value) => value && typeof value === 'object' && !Array.isArray(value),
+      )
+      if (!event?.type && !event?.item && !sources.length)
         throw new OutputError(job.name, target, 'envelope', null)
       if (event.item?.type === 'agent_message') result = event.item.text
+      // Prefer top-level counters, including zero, when both sources report the same field.
+      const usage = sources.length ? { ...sources[0], ...sources[1] } : undefined
       if (usage) metric.usage = usage
       const usd = event.total_cost_usd ?? usage?.cost_usd ?? event.response?.total_cost_usd
       if (Number.isFinite(usd) && usd >= 0) metric.cost = usd
-      for (const source of [event, event.turn, event.response, event.usage, event.response?.usage]) {
-        for (const modelId of [source?.model, source?.model_slug]) {
-          if (typeof modelId !== 'string' || !modelId.trim()) continue
+      for (const source of [event, event.turn, event.response, ...sources]) {
+        for (const value of [source?.model, source?.model_slug]) {
+          const modelId = typeof value === 'string' && value.trim()
+          if (!modelId) continue
           if (metric.reportedModel && metric.reportedModel !== modelId) metric.incompleteModel = true
           metric.reportedModel = modelId
         }

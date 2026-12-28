@@ -495,15 +495,20 @@ test('insights separates provider coverage and counts overlapping external topic
     promptChars: 100, diffChars: 50, model: 'default', usage: {input_tokens: 8, output_tokens: 2},
   }]
   metrics.push({ name: 'architecture', provider: 'codex', reviewMode: 'incremental' })
+  const time = Date.now()
+  const externalMisses = [
+    ...['cache-test', 'coverage', 'contest'].map(topic => ({ source, topic })),
+    { source: 'bot/other', topic: 'coverage' },
+  ]
   for (const number of [1, 2]) save(state + '/history/topics-' + number + '.json', {
-    repo, number, time: Date.now(), metrics,
-    externalMisses: [
-      ...['cache-test', 'coverage', 'contest'].map(topic => ({ source, topic })),
-      { source: 'bot/other', topic: 'coverage' },
-    ],
+    repo, number, time: time - 1000, metrics, externalMisses,
+  })
+  save(state + '/history/topics-1-repeat.json', {
+    repo, number: 1, time, metrics,
+    externalMisses: [...externalMisses, { source, topic: 'coverage' }],
   })
   const stats = insights({repo})
-  assert.deepEqual(stats.missTopicsBySource['bot/cubic/tests'], { occurrences: 4, prs: 2 })
+  assert.deepEqual(stats.missTopicsBySource['bot/cubic/tests'], { occurrences: 5, prs: 2 })
   assert.deepEqual(stats.missTopicsBySource['bot/cubic/freshness'], { occurrences: 2, prs: 2 })
   assert.deepEqual(stats.missTopicsBySource['bot/other/tests'], { occurrences: 2, prs: 2 })
   assert.equal(stats.coverage['codex/unknown/incremental'].runs, 2)
