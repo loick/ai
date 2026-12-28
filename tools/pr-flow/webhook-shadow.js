@@ -33,11 +33,14 @@ function reportLoss() {
   clearTimeout(trailing)
   trailing = undefined
   if (reported === dropped) return
-  reported = dropped
+  const count = dropped
   lastWarning = Date.now()
   const data = JSON.stringify({ at: lastWarning, dropped })
   warning = warning
     .then(() => fs.promises.writeFile(state + '/webhook-shadow-loss.json', data, { mode: 0o600 }))
+    .then(() => {
+      reported = count
+    })
     .catch(() => console.error('Webhook shadow observations lost (total):', dropped))
 }
 function lost(count) {
@@ -61,17 +64,25 @@ async function selectSegment(dayName, rotate) {
     name = dayName + '.part-' + String(next).padStart(8, '0') + '.jsonl'
   }
   const cutoff = date(Date.parse(dayName) - 30 * day)
-  const excess = names.length + Number(!names.includes(name)) - 32
-  for (const [index, old] of names.entries()) {
+  let excess = names.length + Number(!names.includes(name)) - 32
+  let truncated
+  for (const old of names) {
     if (old === name) continue
     const expired = old.slice(0, 10) < cutoff
-    if (!expired && index >= excess) continue
+    if (!expired && excess <= 0) break
     try {
-      if (!expired)
-        await fs.promises.writeFile(directory + '/truncated', old.slice(0, 10), { mode: 0o600 })
       await fs.promises.unlink(directory + '/' + old)
+      excess--
+      if (!expired) truncated = old.slice(0, 10)
     } catch {
       // Retry retention on the next rotation or day without blocking new measurements.
+    }
+  }
+  if (truncated) {
+    try {
+      await fs.promises.writeFile(directory + '/truncated', truncated, { mode: 0o600 })
+    } catch {
+      // The marker is advisory. Keep pruning and recording even if it is unavailable.
     }
   }
   return name
@@ -251,6 +262,9 @@ function observeRepo(repo, start) {
         key: hash(JSON.stringify([prs.get(number).session, number, topic, id])),
       })
   }
+  function expireCandidate(pr) {
+    if (pr.candidate?.expires <= Date.now()) pr.candidate = undefined
+  }
   function accept(event, body, delivery, started = generation) {
     if (body.repository?.full_name?.toLowerCase() !== repo) return
     if (deliveries.has(delivery)) return log('duplicate')
@@ -265,6 +279,7 @@ function observeRepo(repo, start) {
       if (!sha || (event !== 'status' && action !== 'completed')) return
       for (const pr of prs.values()) {
         if (pr.generation > started) continue
+        expireCandidate(pr)
         if (pr.head === sha) pr.ciSignal = Symbol()
         else if (pr.candidate?.sha === sha) pr.candidate.signal = Symbol()
         else continue
@@ -277,6 +292,7 @@ function observeRepo(repo, start) {
     if (!pr?.baseline || pr.generation > started) return
     if (event === 'pull_request') {
       if (action === 'synchronize') {
+        expireCandidate(pr)
         const sha = body.pull_request.head?.sha
         if (sha && pr.candidate?.sha !== sha) pr.candidate = { sha, expires: Date.now() + 300000 }
         point(number, 'hook', 'head', sha)
@@ -339,7 +355,7 @@ function observeRepo(repo, start) {
         }
         const ci = snapshot.ci + '/' + snapshot.ciRunning
         if (pr.baseline) {
-          if (pr.candidate?.expires < Date.now()) pr.candidate = undefined
+          expireCandidate(pr)
           if (pr.head !== snapshot.head) {
             point(number, 'poll', 'head', snapshot.head)
             pr.ciSignal = pr.candidate?.sha === snapshot.head ? pr.candidate.signal : undefined
@@ -399,6 +415,7 @@ export function webhookShadow(start = forward) {
     },
     async flush() {
       await writing
+      await warning
       reportLoss()
       await warning
     },
@@ -439,9 +456,11 @@ export function shadowInsights(since, include, now = Date.now()) {
   const pending = new Map()
   // Keep a global FIFO for expiry and one FIFO per identity for matching.
   let oldest, newest
-  function remove(item) {
+  function remove(item, previous) {
     const queue = pending.get(item.id)
-    queue.first = item.next
+    if (previous) previous.next = item.next
+    else queue.first = item.next
+    if (queue.last === item) queue.last = previous
     if (!queue.first) pending.delete(item.id)
     item.matched = true
   }
@@ -462,14 +481,27 @@ export function shadowInsights(since, include, now = Date.now()) {
   let names
   try {
     names = segments(fs.readdirSync(directory))
-    if (fs.existsSync(directory + '/truncated'))
-      summary.truncated =
-        fs.readFileSync(directory + '/truncated', 'utf8') >= date(Math.max(0, since))
   } catch {
     summary.unreadable++
     return summary
   }
   const cutoff = date(Math.max(0, since))
+  try {
+    const fd = fs.openSync(
+      directory + '/truncated',
+      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK,
+    )
+    try {
+      const buffer = Buffer.alloc(11)
+      const marker = buffer.toString('utf8', 0, fs.readSync(fd, buffer))
+      if (marker.length !== 10 || date(Date.parse(marker)) !== marker) summary.unreadable++
+      else summary.truncated = marker >= cutoff
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') summary.unreadable++
+  }
   for (const name of names) {
     if (name.slice(0, 10) < cutoff) continue
     try {
@@ -510,8 +542,14 @@ export function shadowInsights(since, include, now = Date.now()) {
           }
           oldest = oldest.later
         }
-        const other = pending.get(identity + (kind === 'hook' ? 'poll' : 'hook'))?.first
-        if (!other || Math.abs(other.at - at) > window) {
+        let other = pending.get(identity + (kind === 'hook' ? 'poll' : 'hook'))?.first
+        // A clock rollback can leave a future observation ahead of a compatible one.
+        let previous
+        while (other && Math.abs(other.at - at) > window) {
+          previous = other
+          other = other.next
+        }
+        if (!other) {
           const id = identity + kind
           const queue = pending.get(id) ?? {}
           const item = { at, kind, id, group }
@@ -524,7 +562,7 @@ export function shadowInsights(since, include, now = Date.now()) {
           newest = item
           continue
         }
-        remove(other)
+        remove(other, previous)
         const lead = kind === 'poll' ? at - other.at : other.at - at
         if (!leads.has(topic)) leads.set(topic, new Map())
         const counts = leads.get(topic)

@@ -607,3 +607,85 @@ test('clock rollback cannot pair observations outside the absolute window', () =
   assert.equal(group.pending, 1)
   assert.equal(group.medianLeadMs, null)
 })
+
+test('a broken truncation marker cannot block pruning or reading retained segments', async (t) => {
+  const now = Date.now() + 3 * 86400000
+  t.mock.timers.enable({ apis: ['Date'], now })
+  enable(true)
+  const dir = state + '/webhook-shadow'
+  const marker = dir + '/truncated'
+  fs.mkdirSync(marker, { recursive: true })
+  const base = new Date(now - 86400000).toISOString().slice(0, 10)
+  for (let i = 0; i < 34; i++) fs.writeFileSync(dir + '/' + base + '.' + i + '.jsonl', '')
+  const shadow = webhookShadow(() => () => {})
+  shadow.sync([p])
+  await shadow.flush()
+  assert.equal(fs.readdirSync(dir).filter((name) => name.endsWith('.jsonl')).length, 32)
+  assert.equal(stats().starts, 1)
+  assert.equal(stats().unreadable, 1)
+  fs.rmdirSync(marker)
+  fs.writeFileSync(marker, base + 'x')
+  assert.equal(stats().starts, 1)
+  assert.equal(stats().unreadable, 1)
+})
+
+test('flush retries an unsuccessful loss report without another drop', async (t) => {
+  enable(true)
+  t.mock.method(console, 'error', () => {})
+  const shadow = webhookShadow(() => () => {})
+  const file = state + '/webhook-shadow-loss.json'
+  fs.mkdirSync(file, { recursive: true })
+  fs.writeFileSync(state + '/webhook-shadow', '')
+  shadow.sync([p])
+  await shadow.flush()
+  assert.ok(console.error.mock.callCount())
+  fs.rmdirSync(file)
+  await shadow.flush()
+  assert.ok(JSON.parse(fs.readFileSync(file)).dropped > 0)
+})
+
+test('an expired candidate rejects late CI and a repeated synchronization renews it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  enable(true)
+  let send
+  const shadow = webhookShadow((name, accept) => {
+    send = accept
+    return () => {}
+  })
+  shadow.sync([p])
+  shadow.begin(p)(initial, raw)
+  const push = { ...header, action: 'synchronize' }
+  send('pull_request', push, '1')
+  t.mock.timers.tick(300001)
+  send('status', { ...header, sha: 'new' }, '2')
+  await shadow.flush()
+  assert.equal(stats().ciSignals, 0)
+  send('pull_request', push, '3')
+  t.mock.timers.tick(300001)
+  send('pull_request', push, '4')
+  send('status', { ...header, sha: 'new' }, '5')
+  shadow.begin(p)({ ...initial, head: 'new' }, raw)
+  shadow.begin(p)({ ...initial, head: 'new', ci: 'SUCCESS' }, raw)
+  await shadow.flush()
+  assert.equal(stats().ciSignals, 1)
+  assert.equal(stats().ciChangesWithSignal, 1)
+})
+
+test('rollback skips incompatible hooks and preserves them for a later poll', () => {
+  const now = Date.now()
+  const dir = state + '/webhook-shadow'
+  fs.mkdirSync(dir, { recursive: true })
+  const path = dir + '/' + new Date(now).toISOString().slice(0, 10) + '.jsonl'
+  function append(kind, at) {
+    fs.appendFileSync(path, JSON.stringify({ repo, topic: 'head', key: 'test', kind, at }) + '\n')
+  }
+  append('hook', now)
+  append('hook', now - 600000)
+  append('poll', now - 599000)
+  const group = shadowInsights(0, () => true, now).topics.head
+  assert.equal(group.hookFirst, 1)
+  assert.equal(group.medianLeadMs, 1000)
+  assert.equal(group.pending, 1)
+  append('poll', now)
+  assert.equal(shadowInsights(0, () => true, now).topics.head.ties, 1)
+})
