@@ -139,7 +139,7 @@ async function findThread(p, login, pr, id) {
 }
 
 export const marker = '🤖 PR Flow · '
-export async function snapshot(p, verify) {
+export async function snapshot(p, verify, observe) {
   const [owner, repo] = p.repo.split('/')
   const data = await readDiscussion(p, query, { owner, repo, number: p.number })
   const pr = check(data?.repository?.pullRequest, 'PR unavailable')
@@ -277,7 +277,7 @@ export async function snapshot(p, verify) {
       count > 0 &&
       ['PENDING', 'QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'EXPECTED'].includes(state),
   )
-  return {
+  const result = {
     nodeId: pr.id,
     pendingReview: pendingReviews.length > 0,
     pendingReviews,
@@ -309,6 +309,8 @@ export async function snapshot(p, verify) {
     threads: open.length,
     events,
   }
+  observe?.(result, pr)
+  return result
 }
 export function manualFeedback(s, event) {
   return (

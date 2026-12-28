@@ -1,3 +1,4 @@
+import { webhookShadow } from './webhook-shadow.js'
 import { identify } from './git-worktree-lock.js'
 import { refreshWorktreeLocks, syncWorktreeLocks } from './worktree-locks.js'
 import { alignMergedBranch } from './align.js'
@@ -675,8 +676,8 @@ function handleMissingCheckout(p, c) {
   return true
 }
 
-export function tickOne(key, manual = false) {
-  return withRecovery(key, () => pollPR(key, manual))
+export function tickOne(key, manual = false, shadow) {
+  return withRecovery(key, () => pollPR(key, manual, shadow))
 }
 
 function reviewPublished(p, snapshot) {
@@ -726,7 +727,7 @@ async function recoverPublication(p, s) {
   )
 }
 
-async function pollPR(key, manual) {
+async function pollPR(key, manual, shadow) {
   const release = claim(key)
   if (!release) return key
   try {
@@ -766,7 +767,9 @@ async function pollPR(key, manual) {
     const saveNow = () => persist(p)
     try {
       if (!cooling) delete p.writeWait
-      const s = await snapshot(p)
+      const observe = shadow?.begin(p)
+      const s = await snapshot(p, undefined, observe)
+      if (s.closed) observe?.(s)
       p.synced = Date.now()
       delete p.readRetry
       delete p.pollRetry
@@ -1041,6 +1044,7 @@ export async function serve() {
   let lastSync = 0
   let flushing
   const pending = new Map()
+  const shadow = webhookShadow()
   try {
     // Publish under the same lock used to discard stale daemon metadata.
     const publish = () => save(daemon, { pid: process.pid, started: startedAt(process.pid) })
@@ -1063,7 +1067,9 @@ export async function serve() {
           await discover(c)
         }
         stopProtection ??= startProtection()
-        const idle = !list().length && !pending.size
+        const active = list()
+        shadow.sync(active)
+        const idle = !active.length && !pending.size
         if (!flushing && Date.now() - lastSync >= 15000) {
           lastSync = Date.now()
           flushing = flushHistory()
@@ -1073,11 +1079,11 @@ export async function serve() {
             })
         }
         if (c.watcher.auto_stop && idle && !c.watcher.discover_untracked_prs) break
-        for (const p of list()) {
+        for (const p of active) {
           if (!pending.has(p.key)) {
             pending.set(
               p.key,
-              tickOne(p.key)
+              tickOne(p.key, false, shadow)
                 .catch(report)
                 .finally(() => pending.delete(p.key)),
             )
@@ -1089,7 +1095,9 @@ export async function serve() {
       await sleep(2000)
     }
   } finally {
+    shadow.sync([])
     await Promise.allSettled([...pending.values(), stopProtection?.()])
+    await shadow.flush()
     await flushing
     await flushHistory().catch(report)
     fs.rmSync(daemon, { force: true })
