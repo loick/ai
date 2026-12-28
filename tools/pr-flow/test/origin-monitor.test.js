@@ -164,6 +164,44 @@ test('a stalled second worker stays visible while the parent and first worker ar
   assert.equal(fs.readFileSync(log, 'utf8'), '')
 })
 
+test('a parent watch follows edits in the PR checkout and keeps an unclaimed handoff queued after removal', async () => {
+  const branch = 'handoff-test'
+  const linked = path.join(home, 'publishing checkout')
+  const p = { ...job(), branch, parentCheckout: true, status: 'waiting-for-origin' }
+  delete p.task.claimed
+  await git(root, 'worktree', 'add', '-b', branch, linked)
+  try {
+    const changed = path.join(linked, 'changed')
+    fs.writeFileSync(changed, 'work')
+    fs.utimesSync(changed, at(60) / 1000, at(60) / 1000)
+    await poll(p, 61)
+    assert.equal(originDelay(p, at(61)), undefined)
+  } finally {
+    fs.rmSync(path.join(linked, 'changed'), { force: true })
+    await git(root, 'worktree', 'remove', linked)
+  }
+  const realGit = process.env.PATH.split(path.delimiter).slice(1).join(path.delimiter)
+  fs.writeFileSync(home + '/git', `#!/bin/sh
+case " $* " in *" status "*) echo status >> "$CODEX_HOME/calls";; esac
+PATH="${realGit}" exec git "$@"
+`, { mode: 0o755 })
+  try {
+    await git(root, 'status', '--porcelain')
+    assert.equal(fs.readFileSync(log, 'utf8'), 'status\n')
+    fs.writeFileSync(log, '')
+    await poll(p, 62)
+  } finally {
+    fs.unlinkSync(home + '/git')
+  }
+  assert.match(originDelay(p, at(62)).reason, /Awaiting original session/)
+  assert.equal(originDelay(p, at(62)).alert, false)
+  assert.equal(fs.readFileSync(log, 'utf8'), '')
+  p.status = 'with-origin'
+  p.task.claimed = start
+  await poll(p, 63)
+  assert.equal(originDelay(p, at(63)).alert, true)
+})
+
 test('a session that wakes during the checkout inspection gets no reminder', async () => {
   const p = job()
   const realGit = process.env.PATH.split(path.delimiter).slice(1).join(path.delimiter)

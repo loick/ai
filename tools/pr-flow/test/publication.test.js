@@ -91,10 +91,11 @@ fake(
   'gh',
   `
 const pr=JSON.parse(fs.readFileSync(home+'/pr.json')),author={login:'me'}
-const before=process.argv.find(arg=>arg.startsWith('before='))?.slice(7)
-if(before){
- const {id,field,page,head}=pr.pages[before]
- if(!process.argv.includes('pr='+pr.id)||!process.argv.includes('id='+id)||!process.argv.some(arg=>arg.includes(field+'(last:100,before:$before)')))process.exit(1)
+const cursor=process.argv.find(arg=>arg.startsWith('cursor='))?.slice(7)
+if(cursor){
+ const {id,field,page,head}=pr.pages[cursor]
+ const args=field==='reviews'?'(first:100,after:$cursor)':'(last:100,before:$cursor)'
+ if(!process.argv.includes('pr='+pr.id)||!process.argv.includes('id='+id)||!process.argv.some(arg=>arg.includes(field+args)))process.exit(1)
  log({data:{viewer:author,revision:{...pr,headRefOid:head??pr.headRefOid},node:{[field]:page}}})
 }else if(process.argv.some(arg=>arg.includes('mergeQueue(branch:'))){
  log({data:{repository:{mergeQueue:pr.queue}}})
@@ -215,6 +216,7 @@ if(before){
  }
  log({id,state:pr.invalidCreate?'COMMENTED':'PENDING'})
 }else{
+ if(pr.pages && !process.argv.some(arg=>arg.includes('reviews(first:100){totalCount pageInfo{hasNextPage endCursor}')))process.exit(1)
  if(pr.readDenied){console.error('access denied');process.exit(1)}
  if(pr.readOffline){console.error('Connection reset by peer');process.exit(1)}
  if(pr.hideReplyOnce){
@@ -524,6 +526,21 @@ test('one review during CI, recover uncertain writes and return only open GitHub
     const draft = read(home + '/pr.json')
     assert.equal(draft.reviews.nodes[0].state, 'PENDING')
     fs.unlinkSync(home + '/before-submit')
+
+    // A verified, stale draft is a human decision, even on an older watcher blocked on a read.
+    const changedDraft = { ...draft, title: 'Updated after draft creation' }
+    save(home + '/pr.json', changedDraft)
+    save(job, { ...staged, block: 'Incomplete pagination for reviews', blockKind: 'error' })
+    await tickOne(staged.key, true)
+    const held = read(job)
+    assert.equal(held.blockKind, 'decision')
+    assert.equal(held.pollFailure, undefined)
+    assert.match(held.block, /Inspect the draft/)
+    assert.equal(held.snapshot.title, changedDraft.title)
+    assert.equal(held.reviewDraft.delivery.id, '42')
+    assert.deepEqual(read(home + '/pr.json'), changedDraft)
+    save(job, staged)
+    save(home + '/pr.json', draft)
 
     // Pending server drafts must be verified, even if a stale local line is invalid.
     for (const creates of [0, 1]) {
@@ -1016,10 +1033,14 @@ test('pagination reads three pages in order and rejects inconsistent discussions
     nodes,
     pageInfo: { hasPreviousPage: Boolean(startCursor), startCursor },
   })
+  const reviewPage = (nodes, endCursor) => ({
+    totalCount: 201, nodes, pageInfo: { hasNextPage: Boolean(endCursor), endCursor },
+  })
   const older = (id, field, page) => ({ id, field, page })
   const reviews = Array.from({ length: 201 }, (_, index) => review(index))
   reviews[0].state = 'CHANGES_REQUESTED'
-  reviews[200].state = 'APPROVED'
+  reviews[199].state = 'APPROVED'
+  reviews[200] = { ...reviews[200], author: { login: 'me' }, state: 'PENDING', fullDatabaseId: 42 }
   const thread = { id: 'old', comments: page(2, [comment('reply')], 'history') }
   const pr = {
     id: 'pr',
@@ -1029,12 +1050,12 @@ test('pagination reads three pages in order and rejects inconsistent discussions
     baseRefOid: 'base',
     commits: { nodes: [] },
     comments: page(2, [comment('new comment')], 'comments'),
-    reviews: page(201, reviews.slice(101), 'recent'),
+    reviews: reviewPage(reviews.slice(0, 100), 'first'),
     reviewThreads: page(2, [{ id: 'latest', isResolved: true, comments: group([]) }], 'threads'),
     pages: {
       comments: older('pr', 'comments', page(2, [comment('old comment')])),
-      recent: older('pr', 'reviews', page(201, reviews.slice(1, 101), 'oldest')),
-      oldest: older('pr', 'reviews', page(201, reviews.slice(0, 1))),
+      first: older('pr', 'reviews', reviewPage(reviews.slice(100, 200), 'second')),
+      second: older('pr', 'reviews', reviewPage(reviews.slice(200))),
       threads: older('pr', 'reviewThreads', page(2, [thread])),
       history: older('old', 'comments', page(2, [comment('root')])),
     },
@@ -1044,22 +1065,27 @@ test('pagination reads three pages in order and rejects inconsistent discussions
   assert.deepEqual(s.events.map((event) => event.body), [
     'old comment',
     'new comment',
-    ...reviews.map((item) => item.body),
+    ...reviews.slice(0, -1).map((item) => item.body),
     'root',
     'reply',
   ])
   assert.deepEqual(s.approvals, ['peer'])
   assert.deepEqual(s.manualThreads, ['old'])
 
-  pr.pages.oldest.head = 'moved'
+  assert.equal(s.pendingReviews[0].id, 42)
+  pr.pages.second.page.nodes = []
+  save(home + '/pr.json', pr)
+  await assert.rejects(snapshot(p), /Incomplete pagination page/)
+  pr.pages.second.page.nodes = reviews.slice(200)
+  pr.pages.second.head = 'moved'
   save(home + '/pr.json', pr)
   await assert.rejects(snapshot(p), /changed during pagination/)
-  delete pr.pages.oldest.head
-  pr.pages.recent.page.pageInfo.startCursor = 'recent'
+  delete pr.pages.second.head
+  pr.pages.first.page.pageInfo.endCursor = 'first'
   save(home + '/pr.json', pr)
   await assert.rejects(snapshot(p), /Invalid pagination cursor/)
-  pr.pages.recent.page.pageInfo.startCursor = 'oldest'
-  pr.pages.oldest.page.nodes[0] = reviews[1]
+  pr.pages.first.page.pageInfo.endCursor = 'second'
+  pr.pages.second.page.nodes[0] = reviews[1]
   save(home + '/pr.json', pr)
   await assert.rejects(snapshot(p), /Duplicate pagination result/)
 })
@@ -1070,7 +1096,7 @@ test('a lost thread resolution response can be confirmed without paging unrelate
     state: 'OPEN',
     author: { login: 'me' },
     comments: group([]),
-    reviews: { ...group([]), totalCount: 101, pageInfo: { hasPreviousPage: true } },
+    reviews: { ...group([]), totalCount: 101, pageInfo: { hasNextPage: true } },
     reviewThreads: group([{ id: 'resolved', isResolved: false, comments: group([]) }]),
     loseResolveResponse: true,
   }
