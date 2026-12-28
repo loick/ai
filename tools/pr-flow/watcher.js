@@ -761,13 +761,7 @@ async function pollPR(key, manual, shadow) {
         (p.paused || p.block || !files(state + '/requests/' + hash(key)).length) &&
         !['refreshing', 'verifying', 'queued'].includes(p.status)
       ) {
-        if (
-          p.paused ||
-          !c.watcher.webhook_shadow ||
-          c.watcher.webhook_refresh_pr !== p.number ||
-          !shadow?.due(p)
-        )
-          return
+        if (p.paused || p.block || !c.watcher.webhook_refresh || !shadow?.due(p)) return
         early = true
       }
     }

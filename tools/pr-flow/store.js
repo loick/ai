@@ -212,7 +212,7 @@ export function tokenCount(metric) {
 export const defaults = {
   company: null,
   lifecycle: { mode: 'draft' },
-  watcher: { webhook_shadow: false, webhook_refresh_pr: 0, auto_start: true, auto_resume: true, auto_stop: true, discover_untracked_prs: false, interval: 60 },
+  watcher: { webhook_shadow: false, webhook_refresh: true, auto_start: true, auto_resume: true, auto_stop: true, discover_untracked_prs: false, interval: 60 },
   concurrency: { max_agents: 5, max_agents_per_pr: 3 },
   review: {
     timing: 'after-publication',
@@ -286,14 +286,8 @@ export function config(repo) {
       apply(yaml(file))
     }
     apply(layer)
-    // PR numbers are unique only within a repository. Never inherit a pilot from a profile.
-    const pilot = layer?.watcher?.webhook_refresh_pr
-    c.watcher.webhook_refresh_pr = name.startsWith('repositories/') && pilot !== undefined ? pilot : 0
   }
-  check(
-    Number.isSafeInteger(c.watcher.webhook_refresh_pr) && c.watcher.webhook_refresh_pr >= 0,
-    'Invalid watcher.webhook_refresh_pr',
-  )
+  delete c.watcher.webhook_refresh_pr // Ignore the retired single-PR selector.
   delete c.review.max_rounds // Ignore legacy limits in existing profiles.
   for (const key of ['max_corrections', 'max_minutes'])
     check(Number.isSafeInteger(c.review[key]) && c.review[key] >= 0, 'Invalid review.' + key)
@@ -362,6 +356,7 @@ export function config(repo) {
     c.evaluation.sonnet_vs_opus,
     c.routing.allow_paid_fallback,
     c.history.enabled,
+    c.watcher.webhook_refresh,
     c.watcher.webhook_shadow,
     c.watcher.auto_start,
     c.watcher.auto_resume,
@@ -381,7 +376,7 @@ export function setConfig(key, value, repo) {
   let data = yaml(file)
   check(key !== 'review.max_rounds', 'Use review.max_corrections instead.')
   check(key !== 'linear.enabled', 'Use linear.mcp to configure Linear.')
-  check(repo || key !== 'watcher.webhook_refresh_pr', 'Use --repo for watcher.webhook_refresh_pr')
+  check(key !== 'watcher.webhook_refresh_pr', 'Use watcher.webhook_refresh instead.')
   const parts = key.split('.').map(safeName)
   let layer = parse(value)
   for (const k of parts.reverse()) layer = { [k]: layer }
