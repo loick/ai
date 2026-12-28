@@ -1,4 +1,4 @@
-import { failureKind, gh, jobLog, plainText, readWithRetry, verifiedWrite } from './recovery.js'
+import { failedJobs, failureKind, gh, jobLog, plainText, readWithRetry, verifiedWrite } from './recovery.js'
 import { git, check, files, state, hash } from './store.js'
 const comments = 'id body updatedAt author { login __typename }'
 // GitHub can count our pending review but omit it when traversing reviews backwards.
@@ -534,10 +534,9 @@ async function failureLogs(p, run, limit, budget) {
       if (!error.timedOut && !/failed to get run log/i.test(error.message)) throw error
     }
   }
-  const { jobs } = JSON.parse(await gh(p.root, 'run', 'view', id, '--json', 'jobs'))
-  const failed = jobs.filter((job) => job.conclusion === 'failure')
+  const failed = await failedJobs(p.root, id, budget)
+  if (!failed) return { logs: 'Job logs omitted (fallback budget exhausted)', jobLogs: true }
   if (!failed.length) return { logs: 'Job logs unavailable', jobLogs: true }
-  budget.deadline ??= performance.now() + 30000
   const parts = []
   const count = Math.min(failed.length, budget.requests)
   // Reserve room for the omission count even if the deadline cuts a download short.
@@ -550,7 +549,7 @@ async function failureLogs(p, run, limit, budget) {
     parts.push(label + '\n' + excerpt.slice(-(width - label.length - 1)))
   }
   const omitted = failed.length - parts.length
-  if (omitted) parts.push(omitted + ' jobs omitted')
+  if (omitted) parts.push(omitted + (omitted === 1 ? ' job omitted' : ' jobs omitted'))
   return { logs: parts.join('\n').slice(-limit), jobLogs: true }
 }
 

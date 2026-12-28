@@ -90,36 +90,68 @@ export function plainText(text) {
   return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim()
 }
 
+// All fallback metadata and log reads share a deadline. Only downloads consume a slot.
+async function fallbackRead(cwd, args, budget, download) {
+  budget.deadline ??= performance.now() + 30000
+  const remaining = () => Math.ceil(budget.deadline - performance.now())
+  return readWithRetry(download ? 'Job log' : 'Job list', async () => {
+    const timeout = remaining()
+    if (timeout <= 0 || !budget.requests) return
+    if (download) budget.requests--
+    let raw
+    try {
+      raw = await run('gh', args, { cwd, timeout, tailChars: download ? 1024 * 1024 : undefined })
+    } catch (error) {
+      if (!error.timedOut) throw error
+      budget.deadline = 0
+      return
+    }
+    if (download) return raw
+    try {
+      const { jobs } = JSON.parse(raw)
+      if (Array.isArray(jobs)) return jobs
+    } catch {}
+    throw Error('Unexpected end of JSON or malformed GitHub response')
+  }, (ms) => sleep(Math.min(ms, remaining())))
+}
+
+export async function failedJobs(cwd, id, budget) {
+  const jobs = await fallbackRead(cwd, ['run', 'view', id, '--json', 'jobs'], budget, false)
+  return jobs
+    ?.filter((job) => job.conclusion === 'failure')
+    .map((job) => ({
+      ...job,
+      windows: (job.steps ?? [])
+        .filter((step) => step.conclusion === 'failure')
+        .map((step) => [Date.parse(step.startedAt), Date.parse(step.completedAt)])
+        .filter(([start, end]) => start <= end),
+    }))
+    .sort((a, b) => Number(!a.windows.length) - Number(!b.windows.length))
+}
+
 export async function jobLog(cwd, job, budget) {
   const id = job.databaseId
   if (!Number.isSafeInteger(id) || id <= 0) throw Error('Invalid job ID')
-  const windows = (job.steps ?? [])
-    .filter((step) => step.conclusion === 'failure')
-    .map((step) => [Date.parse(step.startedAt), Date.parse(step.completedAt)])
-  if (!windows.length) return ''
+  if (!job.windows.length) return ''
   const args = [
     'api', `repos/{owner}/{repo}/actions/jobs/${id}/logs`,
     '--method', 'GET', '--allow-escape-sequences',
   ]
-  const remaining = () => Math.ceil(budget.deadline - performance.now())
-  const text = await readWithRetry('Job log', async () => {
-    const timeout = remaining()
-    if (timeout <= 0 || !budget.requests) return
-    budget.requests--
-    try {
-      return await run('gh', args, { cwd, timeout, tailChars: 1024 * 1024 })
-    } catch (error) {
-      if (!error.timedOut) throw error
-    }
-  }, (ms) => sleep(Math.min(ms, remaining())))
+  const text = await fallbackRead(cwd, args, budget, true)
   if (text === undefined) return
-  // Step metadata has second precision. Exclude both shared boundary seconds.
-  return plainText(text).split('\n').filter((line) => {
-    const stamp = line.match(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z /)
-    if (!stamp) return false
-    const time = Date.parse(stamp[0].trim())
-    return windows.some(([start, end]) => time >= start + 1000 && time < end)
-  }).join('\n')
+  const lines = []
+  for (const line of plainText(text).split('\n')) {
+    const stamp = line.match(/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) /)
+    if (!stamp) continue
+    const time = Date.parse(stamp[1])
+    const body = line.slice(stamp[0].length)
+    // Only explicit runner errors qualify in seconds shared with adjacent steps.
+    const error = body.startsWith('##[error]')
+    if (job.windows.some(([start, end]) => error
+      ? time >= start && time < end + 1000
+      : time >= start + 1000 && time < end)) lines.push(body)
+  }
+  return lines.join('\n')
 }
 
 export function gh(cwd, ...args) {

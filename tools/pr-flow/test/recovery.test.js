@@ -231,7 +231,6 @@ fi
 test('broken archives use bounded failed-step excerpts and remember fallback runs', async (t) => {
   const { ciEvidence } = await import('../github.js')
   const { enqueue } = await import('../origin.js')
-  const { jobLog } = await import('../recovery.js')
   const previous = process.env.PATH
   process.env.PATH = home + path.delimiter + previous
   t.after(() => { process.env.PATH = previous })
@@ -258,32 +257,35 @@ case "$*" in
     echo "failed to get run log: stream error: CANCEL" >&2
     exit 1;;
   "run view 42 --json jobs") cat jobs.json;;
+  "run view 43 --json jobs") cat jobs43.json;;
   "api repos/{owner}/{repo}/actions/jobs/1/logs "*)
     echo '2026-01-01T00:00:00.1234567Z prior output'
     printf '2026-01-01T00:00:02.1234567Z \\033[31munused file\\033[0m\\n'
     echo '2026-01-01T00:00:03Z ##[error]exit 1'
-    echo '2026-01-01T00:00:05Z cleanup';;
+    echo '2026-01-01T00:00:05.001Z ##[error]fast failure'
+    echo '2026-01-01T00:00:05.002Z cleanup'
+    if test -f slow; then touch arm; fi;;
   "api repos/{owner}/{repo}/actions/jobs/3/logs "*)
-    if test -f denied; then echo 'HTTP 403' >&2; exit 1; fi
+    if test -f slow; then exec sleep 2; fi
+    if test -f denied; then echo 'job rejected HTTP 403' >&2; exit 1; fi
     printf '2026-01-01T00:00:04Z '
     head -c 100000 /dev/zero | tr '\\000' x
     echo 'gate failed'
-    echo '2026-01-01T00:00:06Z cleanup';;
+    echo '2026-01-01T00:00:06Z ##[error]cleanup';;
   "api repos/{owner}/{repo}/actions/jobs/4/logs "*) exit 0;;
   "api repos/{owner}/{repo}/actions/jobs/"*) echo 'untimed output';;
   *) exit 2;;
 esac
 `, { mode: 0o700 })
   const calls = () => fs.readFileSync(home + '/fallback-calls', 'utf8')
-  const expired = { deadline: performance.now() - 1, requests: 8 }
-  assert.equal(await jobLog(home, jobs[0], expired), undefined)
-  assert.equal(expired.requests, 8)
   await enqueue(p, snapshot, { review: {} }, [], true)
   assert.deepEqual(p.task.jobLogRuns, [42])
   const [{ logs }, other] = (await ciEvidence(p, snapshot)).failures
   assert.ok(logs.length <= 8000)
   assert.match(logs, /Lint job.*unused file/s)
   assert.match(logs, /gate failed/)
+  assert.match(logs, /fast failure/)
+  assert.doesNotMatch(logs, /2026-01-01T/)
   assert.match(logs, /Empty\n.*unavailable/)
   assert.match(logs, /Unknown\n.*unavailable/)
   assert.doesNotMatch(logs, /\x1b|cleanup|prior output|untimed output/)
@@ -291,16 +293,48 @@ esac
   assert.doesNotMatch(calls(), /jobs\/2\/logs/)
   assert.equal(calls().match(/42 --log-failed/g).length, 1)
 
+  const unavailable = Array.from({ length: 8 }, (_, i) => ({ ...job(i + 10), steps: [] }))
+  const fast = { ...job(1), steps: [{ ...step, startedAt: step.completedAt }] }
+  save(home + '/jobs.json', { jobs: [...unavailable, fast] })
+  const quick = (await ciEvidence(p, snapshot)).failures[0].logs
+  assert.match(quick, /fast failure/)
+  assert.doesNotMatch(quick, /cleanup|unused file|prior output/)
+  assert.match(quick, /unavailable/)
   save(home + '/jobs.json', { jobs: [] })
   assert.match((await ciEvidence(p, snapshot)).failures[0].logs, /unavailable/)
   save(home + '/jobs.json', { jobs: Array.from({ length: 20 }, (_, i) => job(i + 10)) })
+  const both = { root: home, task: { jobLogRuns: [42, 43] } }
   const before = calls().length
-  assert.match((await ciEvidence(p, snapshot)).failures[0].logs, /12 jobs omitted/)
+  assert.match((await ciEvidence(both, snapshot)).failures[0].logs, /12 jobs omitted/)
   assert.equal(calls().slice(before).match(/\/logs/g).length, 8)
 
-  save(home + '/jobs.json', { jobs })
+  assert.doesNotMatch(calls().slice(before), /43 --json jobs/)
+  save(home + '/jobs.json', { jobs: [job(1), job(3)] })
+  save(home + '/jobs43.json', { jobs: Array.from({ length: 10 }, (_, i) => job(i + 20)) })
+  const start = calls().length
+  assert.match((await ciEvidence(both, snapshot)).failures[1].logs, /4 jobs omitted/)
+  assert.equal(calls().slice(start).match(/\/logs/g).length, 8)
+
+  // Advance near the deadline once the first job has produced its output.
+  fs.writeFileSync(home + '/slow', '')
+  const now = performance.now.bind(performance)
+  const clock = t.mock.method(performance, 'now', () => now() + (fs.existsSync(home + '/arm') ? 29500 : 0))
+  const offset = calls().length
+  try {
+    const interrupted = (await ciEvidence(both, snapshot)).failures
+    assert.match(interrupted[0].logs, /unused file.*1 job omitted/s)
+    assert.match(calls().slice(offset), /jobs\/3\/logs/)
+    assert.doesNotMatch(calls().slice(offset), /43 --json jobs/)
+  } finally {
+    clock.mock.restore()
+    fs.unlinkSync(home + '/slow')
+  }
+
   fs.writeFileSync(home + '/denied', '')
-  await assert.rejects(ciEvidence(p, snapshot), /HTTP 403/)
+  const cached = calls().length
+  await assert.rejects(ciEvidence(p, snapshot), /job rejected HTTP 403/)
+  assert.match(calls().slice(cached), /jobs\/3\/logs/)
+  assert.doesNotMatch(calls().slice(cached), /42 --log-failed/)
   const previousCalls = calls().length
   await assert.rejects(ciEvidence({ root: home }, snapshot), /failed to get run log: HTTP 403/)
   assert.doesNotMatch(calls().slice(previousCalls), /--json jobs|\/logs/)

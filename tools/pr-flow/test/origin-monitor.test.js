@@ -182,10 +182,13 @@ test('a parent watch follows edits in the PR checkout and keeps an unclaimed han
   }
   const realGit = process.env.PATH.split(path.delimiter).slice(1).join(path.delimiter)
   fs.writeFileSync(home + '/git', `#!/bin/sh
-case "$*" in *" status "*) echo status >> "$CODEX_HOME/calls";; esac
+case " $* " in *" status "*) echo status >> "$CODEX_HOME/calls";; esac
 PATH="${realGit}" exec git "$@"
 `, { mode: 0o755 })
   try {
+    await git(root, 'status', '--porcelain')
+    assert.equal(fs.readFileSync(log, 'utf8'), 'status\n')
+    fs.writeFileSync(log, '')
     await poll(p, 62)
   } finally {
     fs.unlinkSync(home + '/git')
