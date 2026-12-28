@@ -27,10 +27,18 @@ const count=fs.existsSync(log)?fs.readFileSync(log,'utf8').trim().split('\\n').l
 const flag=name==='claude'?'--json-schema':'--output-schema'
 const schema=args.includes(flag)?args[args.indexOf(flag)+1]:null
 const shape=schema?JSON.parse(name==='claude'?schema:fs.readFileSync(schema,'utf8')):null
-fs.appendFileSync(log, JSON.stringify({compact:args.includes('--strict-mcp-config')&&args.includes('--disable-slash-commands'),schema:shape?.required,strict:prompt.includes('STRICT JSON')})+'\\n')
+fs.appendFileSync(log, JSON.stringify({evidence:{
+  strictMcp:args.includes('--strict-mcp-config'),
+  disableSlash:args.includes('--disable-slash-commands'),
+  diff:prompt.includes('+change'),
+  intent:prompt.includes('PRIVATE_INTENT'),
+},schema:shape?.required,strict:prompt.includes('STRICT JSON')})+'\\n')
 if(name==='codex'){
  if(process.env.FLOW_TEST_CONFLICT)console.log(JSON.stringify({type:'turn.started',model:'other'}))
- if(process.env.FLOW_TEST_NESTED) console.log(JSON.stringify({type:'turn.completed',response:{model_slug:'nested',total_cost_usd:0.01,usage:{input_tokens:13,output_tokens:2}},item:{type:'agent_message',text:'{"findings":[]}'}}))
+ if(process.env.FLOW_TEST_EVENT) {
+   console.log(process.env.FLOW_TEST_EVENT)
+   console.log(JSON.stringify({item:{type:'agent_message',text:'{"findings":[]}'}}))
+ } else if(process.env.FLOW_TEST_NESTED) console.log(JSON.stringify({type:'turn.completed',response:{model_slug:'nested',total_cost_usd:0.01,usage:{input_tokens:13,output_tokens:2}},item:{type:'agent_message',text:'{"findings":[]}'}}))
  else console.log(JSON.stringify({model_slug:'codex-real',total_cost_usd:0,item:{type:'agent_message',text:'{"findings":[]}'}}))
 }else{
  const messages=JSON.parse(fs.readFileSync(root+'/responses.json','utf8'))
@@ -336,14 +344,15 @@ test('triage retries with a safe reason and records it without the private path'
 
 test('delta Claude reviews exclude user tools and skills and record context sizes', async () => {
   const report = await runReview(true, valid)
-  assert.equal(calls('claude')[0].compact, true)
-  assert.equal(calls('codex')[0].compact, false)
+  const expected = { diff: true, intent: true, strictMcp: false, disableSlash: false }
+  assert.deepEqual(calls('claude')[0].evidence, { ...expected, strictMcp: true, disableSlash: true })
+  assert.deepEqual(calls('codex')[0].evidence, expected)
   const metric = report.metrics[0]
   assert.equal(metric.diffChars, 7)
   assert.ok(metric.promptChars > metric.diffChars)
   assert.equal(metric.billing, 'subscription')
   await invoke(valid)
-  assert.equal(calls('claude')[0].compact, false)
+  assert.deepEqual(calls('claude')[0].evidence, expected)
 })
 
 test('nested Codex usage is attributed and mixed Claude models stay unknown', async (t) => {
@@ -356,4 +365,26 @@ test('nested Codex usage is attributed and mixed Claude models stay unknown', as
   assert.equal(codex.reportedModel, 'nested')
   assert.equal(codex.cost, 0.01)
   assert.equal(codex.usage.input_tokens, 13)
+})
+
+test('standalone response usage supplies tokens, model and cost', async (t) => {
+  t.after(() => delete process.env.FLOW_TEST_EVENT)
+  for (const field of ['model', 'model_slug']) {
+    const usage = { [field]: 'nested', input_tokens: 13, cost_usd: 0.02 }
+    process.env.FLOW_TEST_EVENT = JSON.stringify({ response: { usage } })
+    const metric = (await invoke(valid)).metrics[1]
+    assert.equal(metric.reportedModel, 'nested')
+    assert.equal(metric.cost, 0.02)
+    assert.equal(metric.usage.input_tokens, 13)
+  }
+})
+
+test('conflicting model identities in one Codex event stay unknown', async (t) => {
+  t.after(() => delete process.env.FLOW_TEST_EVENT)
+  process.env.FLOW_TEST_EVENT = JSON.stringify({
+    type: 'turn.completed', turn: { model_slug: 'first' }, response: { model_slug: 'second' },
+  })
+  const metric = (await invoke(valid)).metrics[1]
+  assert.equal(metric.incompleteModel, true)
+  assert.equal(metric.reportedModel, undefined)
 })

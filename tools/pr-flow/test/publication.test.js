@@ -1142,10 +1142,26 @@ test('the watcher retries exhausted reads on later polls and clears only a prove
     const denied = read(file)
     assert.equal(denied.status, 'needs-attention')
     assert.equal(denied.pollFailure.delay, repeated.pollFailure.delay)
+    save(file, { ...denied, pollFailure: { ...denied.pollFailure, delay: 200000 } })
+    await tickOne(p.key, true)
+    assert.equal(read(file).pollFailure.delay, 300000)
+    const settings = home + '/config/config.yaml'
+    save(settings, { watcher: { interval: 420 } })
+    try {
+      await tickOne(p.key, true)
+      assert.equal(read(file).pollFailure.delay, 420000)
+    } finally {
+      fs.rmSync(settings)
+    }
     save(home + '/pr.json', pr)
     save(file, { ...denied, last: Date.now() - waiting.pollFailure.delay })
     await tickOne(p.key)
     assert.deepEqual(read(file).pollFailure, denied.pollFailure)
+    save(file, { ...denied, last: Date.now() - denied.pollFailure.delay - 1, synced: 0 })
+    await tickOne(p.key)
+    const resumed = read(file)
+    assert.ok(resumed.synced > 0)
+    assert.equal(resumed.pollFailure, undefined)
 
     const reason = 'Review publication uncertain. Check GitHub before reconcile --approve.'
     const blocked = {

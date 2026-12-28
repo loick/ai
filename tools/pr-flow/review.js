@@ -245,24 +245,19 @@ async function providerOutput(job, target, options, metric, structured) {
     )
     for (const line of events.split('\n')) {
       const event = envelope(line)
-      if (!event?.type && !event?.item && !event?.usage)
+      const usage = event?.usage ?? event?.response?.usage
+      if (!event?.type && !event?.item && !usage)
         throw new OutputError(job.name, target, 'envelope', null)
       if (event.item?.type === 'agent_message') result = event.item.text
-      if (event.usage || event.response?.usage) metric.usage = event.usage ?? event.response.usage
-      const modelId =
-        event.model ??
-        event.response?.model ??
-        event.usage?.model ??
-        event.model_slug ??
-        event.turn?.model ??
-        event.turn?.model_slug ??
-        event.response?.model_slug ??
-        event.usage?.model_slug
-      const usd = event.total_cost_usd ?? event.usage?.cost_usd ?? event.response?.total_cost_usd
+      if (usage) metric.usage = usage
+      const usd = event.total_cost_usd ?? usage?.cost_usd ?? event.response?.total_cost_usd
       if (Number.isFinite(usd) && usd >= 0) metric.cost = usd
-      if (typeof modelId === 'string' && modelId) {
-        if (metric.reportedModel && metric.reportedModel !== modelId) metric.incompleteModel = true
-        metric.reportedModel = modelId
+      for (const source of [event, event.turn, event.response, event.usage, event.response?.usage]) {
+        for (const modelId of [source?.model, source?.model_slug]) {
+          if (typeof modelId !== 'string' || !modelId.trim()) continue
+          if (metric.reportedModel && metric.reportedModel !== modelId) metric.incompleteModel = true
+          metric.reportedModel = modelId
+        }
       }
       if (event.type === 'turn.failed') throw Error(String(event.error?.message || ''))
     }

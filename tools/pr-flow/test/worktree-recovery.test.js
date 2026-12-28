@@ -16,15 +16,16 @@ function occurrences() {
   return files(state + '/diagnostics').reduce((n, file) => n + read(file).occurrences, 0)
 }
 
-test('retry from completion, cap, reset and keep the original incidents', async (t) => {
+test('alternating failures back off from completion and reset after success', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let calls = 0
   let finish
   const stop = startProtection(async () => {
     calls++
     if (calls === 1) await new Promise((resolve) => (finish = resolve))
-    if (calls !== 5) throw Error('failed check')
+    if (calls !== 5) throw Error(calls % 2 ? 'failed check' : 'different failure')
   })
+  t.after(stop)
   t.mock.timers.tick(100000)
   assert.equal(calls, 1)
   finish()

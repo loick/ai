@@ -1004,7 +1004,6 @@ async function report(error, source = 'daemon') {
 export function startProtection(sync = syncWorktreeLocks) {
   const retries = [5000, 15000, 60000, 120000, 300000]
   let failures = 0
-  let lastMessage
   let timer
   let cancelled = false
   async function checkLocks() {
@@ -1015,8 +1014,6 @@ export function startProtection(sync = syncWorktreeLocks) {
       if (protectionError(read(banner))) fs.rmSync(banner, { force: true })
       failures = 0
     } catch (error) {
-      if (lastMessage !== error.message) failures = 0
-      lastMessage = error.message
       delay = retries[Math.min(failures++, retries.length - 1)]
       await report(error, protectionSource).catch(() => {
         console.error('PR Flow could not update the worktree protection banner')
