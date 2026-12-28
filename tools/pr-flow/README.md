@@ -127,6 +127,25 @@ The detached watcher exits after the last PR closes. Stop prevents automatic res
 
 Requests, existing work, local reviews and opt-in comparisons are prioritized in that order. Waiting tasks age. Five simultaneous model invocations globally and three per PR by default. Each PR has a single writer. These limits apply to CLI children, independently of interactive development sessions. GitHub reads and session updates do not consume slots.
 
+### Local webhook shadow mode
+
+To compare GitHub deliveries with normal polling on one repository, install the [development extension](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/using-the-github-cli-to-forward-webhooks-for-testing) once and enable observation on the machine running the watcher.
+
+```sh
+gh extension install cli/gh-webhook
+pr-flow config set watcher.webhook_shadow true --repo owner/repo
+pr-flow insights --repo owner/repo --since 7d
+pr-flow config set watcher.webhook_shadow false --repo owner/repo
+```
+
+Off by default. The daemon starts one local forwarder per enabled repository with active watches. It stops the forwarder when disabled, on shutdown or when the last watch leaves. GitHub allows one forwarding session per repository and requires webhook management access. Avoid enabling it on two machines for the same repository. The receiver listens on a random loopback port, checks the signature and limits bodies to 2 MiB. The extension takes its per-session secret as a command argument, which may be visible to local process inspectors.
+
+Webhooks only record measurements. Polling still controls every review, correction and GitHub write. Forwarder exits trigger retries after 15 seconds, doubling up to five minutes. Check `webhookShadow` in Insights. A start is only an attempt. A signed delivery confirms receipt. An initial ping can be missed. Disconnects count process or listener failures, so they cannot detect every network interruption.
+
+The first successful daemon snapshot establishes a baseline. Later snapshots compare head changes, new comments, submitted reviews, thread resolution changes and closure with GitHub deliveries by PR and object identity. Each pair counts once. Positive `medianLeadMs` means the webhook arrived first. Unmatched observations stay pending for five minutes before counting as `hookOnly` or `pollOnly`. Short-lived changes, startup, shutdown, polling delays and time-window boundaries can all produce unmatched samples. For CI, `ciChangesWithSignal` counts aggregate state changes with at least one check completion, workflow completion or status signal for the same head since the previous poll. A single signal cannot establish overall CI success.
+
+Local daily files under `webhook-shadow` in the state directory store timestamps, repository names, event categories, hashed correlation keys and counters. Payloads and secrets stay out of these files and the Git history export. Recording prunes files older than 30 days.
+
 ### Worktree protection
 
 Run `begin` from the parent checkout. When the worker finishes writing, run `create` from its linked checkout in the same session. Once tracking starts, PR Flow uses the parent for Git operations and releases the worker checkout. Orca can remove it while the PR is open. This handoff requires both checkouts to share the same Git directory for repository data. Without a verified parent, PR Flow keeps using the registration checkout and protects the linked checkout holding the PR branch. For another checkout, including a detached correction worktree, run `pr-flow protect OWNER/REPO#N` there from the original session. A client without a session environment can pass the same `--session` ID.

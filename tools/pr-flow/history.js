@@ -1,3 +1,4 @@
+import { shadowInsights } from './webhook-shadow.js'
 import { incident } from './diagnostics.js'
 import { failureKind, gh } from './recovery.js'
 import fs from 'node:fs'
@@ -623,6 +624,13 @@ export function insights({ repo, org, company, since } = {}) {
     totals[field] = Object.values(reviewers).reduce((n, r) => n + r[field], 0)
   return {
     prs: rows.length,
+    webhookShadow: shadowInsights(
+      sinceTime,
+      (name) =>
+        (!repo || name === repo.toLowerCase()) &&
+        (!org || name.startsWith(org.toLowerCase() + '/')) &&
+        (!company || companyOf(name) === company),
+    ),
     diagnostics: diagnosticSummary(
       sources,
       sinceTime,

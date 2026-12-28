@@ -212,7 +212,7 @@ export function tokenCount(metric) {
 export const defaults = {
   company: null,
   lifecycle: { mode: 'draft' },
-  watcher: { auto_start: true, auto_resume: true, auto_stop: true, discover_untracked_prs: false, interval: 60 },
+  watcher: { webhook_shadow: false, auto_start: true, auto_resume: true, auto_stop: true, discover_untracked_prs: false, interval: 60 },
   concurrency: { max_agents: 5, max_agents_per_pr: 3 },
   review: {
     timing: 'after-publication',
@@ -355,6 +355,7 @@ export function config(repo) {
     c.evaluation.sonnet_vs_opus,
     c.routing.allow_paid_fallback,
     c.history.enabled,
+    c.watcher.webhook_shadow,
     c.watcher.auto_start,
     c.watcher.auto_resume,
     c.watcher.auto_stop,
