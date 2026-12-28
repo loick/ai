@@ -245,25 +245,30 @@ async function providerOutput(job, target, options, metric, structured) {
     )
     for (const line of events.split('\n')) {
       const event = envelope(line)
-      if (!event?.type && !event?.item && !event?.usage)
+      const sources = [event?.response?.usage, event?.usage].filter(
+        (value) => value && typeof value === 'object' && !Array.isArray(value),
+      )
+      if (!event?.type && !event?.item && !sources.length)
         throw new OutputError(job.name, target, 'envelope', null)
       if (event.item?.type === 'agent_message') result = event.item.text
-      if (event.usage) metric.usage = event.usage
-      const modelId =
-        event.model ??
-        event.response?.model ??
-        event.usage?.model ??
-        event.model_slug ??
-        event.turn?.model
-      const usd = event.total_cost_usd ?? event.usage?.cost_usd
+      // Prefer top-level counters, including zero, when both sources report the same field.
+      const usage = sources.length ? { ...sources[0], ...sources[1] } : undefined
+      if (usage) metric.usage = usage
+      const usd = event.total_cost_usd ?? usage?.cost_usd ?? event.response?.total_cost_usd
       if (Number.isFinite(usd) && usd >= 0) metric.cost = usd
-      if (typeof modelId === 'string' && modelId) {
-        if (metric.reportedModel && metric.reportedModel !== modelId) metric.incompleteModel = true
-        metric.reportedModel = modelId
+      for (const source of [event, event.turn, event.response, ...sources]) {
+        for (const value of [source?.model, source?.model_slug]) {
+          const modelId = typeof value === 'string' && value.trim()
+          if (!modelId) continue
+          if (metric.reportedModel && metric.reportedModel !== modelId) metric.incompleteModel = true
+          metric.reportedModel = modelId
+        }
       }
       if (event.type === 'turn.failed') throw Error(String(event.error?.message || ''))
     }
   } else if (provider === 'claude') {
+    // Delta reviewers receive all evidence inline and never need user tools or skills.
+    if (options.compact) flags.push('--strict-mcp-config', '--disable-slash-commands')
     if (structured)
       flags.push('--json-schema', job.schemaPath ? fs.readFileSync(job.schemaPath, 'utf8') : schema)
     const response = envelope(
@@ -277,6 +282,7 @@ async function providerOutput(job, target, options, metric, structured) {
         : response.result
     const models = Object.keys(response.modelUsage || {})
     if (models.length === 1) metric.reportedModel = models[0]
+    else if (models.length > 1) metric.incompleteModel = true
     else if (typeof response.model === 'string') metric.reportedModel = response.model
     metric.usage = response.usage
     metric.cost =
@@ -322,6 +328,8 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
     for (const k of ['GH_TOKEN', 'GITHUB_TOKEN']) delete env[k]
     const metric = {
       ...target,
+      billing: c.providers[target.provider].billing,
+      promptChars: input.length,
       recordedAt: Date.now(),
       name: job.name,
       version: hash(job.instructions || job.name).slice(0, 12),
@@ -342,7 +350,7 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
         const output = await providerOutput(
           job,
           target,
-          { input: strict + input, cwd, timeout: 600000, env },
+          { input: strict + input, cwd, timeout: 600000, env, compact: ctx.incremental },
           attempt,
           structured,
         )
@@ -646,6 +654,7 @@ async function reviewPart(ctx, diff, intent, priority, jobs, parts) {
           : ctx.incremental
             ? 'incremental'
             : 'full'
+    result.metric.diffChars = diff.length
     result.metric.candidateIds = validated.map((f) => f.id)
     result.metric.count = validated.length
     result.metric.severe = validated.filter((f) => ['critical', 'high'].includes(f.severity)).length

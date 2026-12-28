@@ -744,6 +744,13 @@ async function pollPR(key, manual) {
       p.writeWait = true
       persist(p)
     }
+    if (
+      !manual &&
+      (p.pollRetry || p.blockKind === 'error') &&
+      p.pollFailure &&
+      Date.now() - p.last < p.pollFailure.delay
+    )
+      return
     const cooling = p.writeWait && (githubWriteStatus().until || p.reviewDraft?.delivery?.nextAt > Date.now())
     if (cooling && Date.now() - p.last < c.watcher.interval * 1000) return
     if (
@@ -834,10 +841,12 @@ async function pollPR(key, manual) {
         } else await processSnapshot(p, s, c, saveNow)
       }
       p.snapshot = s
+      delete p.pollFailure
       p.error = null
     } catch (e) {
       if (e.code === 'ENOENT' && missingCheckout(p, c)) return
       if (e instanceof WriteDeferred) {
+        delete p.pollFailure
         p.writeWait = true
         p.status = 'queued'
         p.error = null
@@ -849,6 +858,15 @@ async function pollPR(key, manual) {
       await incident(e, 'watcher ' + (p.status || 'poll'), false, 1, key)
       p.error = e.message
       const operation = pollOperation(e)
+      const fingerprint = hash(JSON.stringify([operation, e.message]))
+      const interval = c.watcher.interval * 1000
+      const previous = p.pollFailure
+      p.pollFailure = {
+        fingerprint,
+        delay: previous?.fingerprint === fingerprint
+          ? Math.max(interval, Math.min(300000, previous.delay * 2))
+          : interval,
+      }
       if (operation) {
         p.pollRetry = true
         p.retryOperation = operation
@@ -978,13 +996,13 @@ async function report(error, source = 'daemon') {
   await incident(error, source)
   if (source === protectionSource) {
     const current = read(banner)
-    if (current && !protectionError(current)) return
+    if (current && (!protectionError(current) || current.message === error.message)) return
   }
   save(banner, { time: Date.now(), message: error.message, source })
 }
 
 export function startProtection(sync = syncWorktreeLocks) {
-  const retries = [5000, 15000, 60000]
+  const retries = [5000, 15000, 60000, 120000, 300000]
   let failures = 0
   let timer
   let cancelled = false
