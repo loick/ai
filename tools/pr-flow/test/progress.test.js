@@ -110,6 +110,10 @@ test('after a side conversation, resume one live session wait or prioritize a cl
     assert.match(result.reason, /pr-flow wait/)
   }
   assert.equal(hook('other', 'Stop'), '')
+  const retry = JSON.parse(hook('side', 'Stop', true))
+  assert.equal(retry.decision, 'block')
+  assert.match(retry.reason, /pr-flow wait/)
+  assert.match(retry.reason, /report the interruption/i)
   assert.equal(hook('side', 'Stop', true), '')
   assert.match(hook('side', 'UserPromptSubmit'), /pr-flow wait/)
   for (const overrides of [
@@ -140,6 +144,60 @@ test('after a side conversation, resume one live session wait or prioritize a cl
   assert.equal(hook('side', 'Stop'), '')
   save(file, { ...job, session: 'queued', status: 'waiting-for-origin', task: { created: 1 } })
   assert.equal(hook('queued', 'Stop'), '')
+})
+
+test('one retry rechecks live work and expires on a new prompt or lost eligibility', () => {
+  const session = 'retry'
+  const file = state + '/prs/retry.json'
+  const job = { session, key: 'demo/app#2', status: 'reviewing' }
+  const stop = (active = false) => hook(session, 'Stop', active)
+  const daemon = state + '/daemon.json'
+  fs.rmSync(state + '/stopped.json', { force: true })
+  save(daemon, { pid: process.pid })
+  try {
+    save(file, job)
+    assert.equal(stop(true), '')
+    assert.match(stop(), /pr-flow wait/)
+    save(file, { ...job, status: 'waiting-for-origin', task: { created: 1, body: 'private' } })
+    const retry = JSON.parse(stop(true))
+    assert.equal(retry.decision, 'block')
+    assert.match(retry.reason, /pr-flow next/)
+    assert.doesNotMatch(retry.reason, /private/)
+    assert.equal(stop(true), '')
+    assert.match(stop(), /pr-flow next/)
+    assert.match(stop(true), /pr-flow next/)
+    assert.equal(stop(true), '')
+
+    save(file, job)
+    assert.match(stop(), /pr-flow wait/)
+    hook(session, 'UserPromptSubmit')
+    assert.equal(stop(true), '')
+    for (const change of [
+      { paused: true },
+      { block: 'manual' },
+      { session: 'other' },
+      { missingSince: 1 },
+      { status: 'ready-for-you' },
+      { status: 'waiting-for-reviewer' },
+    ]) {
+      assert.match(stop(), /pr-flow wait/)
+      save(file, { ...job, ...change })
+      assert.equal(stop(true), '')
+      save(file, job)
+      assert.equal(stop(true), '')
+    }
+    assert.match(stop(), /pr-flow wait/)
+    save(state + '/stopped.json', true)
+    assert.equal(stop(true), '')
+    fs.unlinkSync(state + '/stopped.json')
+    assert.match(stop(), /pr-flow wait/)
+    fs.unlinkSync(daemon)
+    assert.equal(stop(true), '')
+  } finally {
+    fs.rmSync(daemon, { force: true })
+    fs.rmSync(state + '/stopped.json', { force: true })
+    fs.rmSync(file, { force: true })
+  }
 })
 
 test('only the parent hook asks once for a held limit and respects stop and takeover', () => {
