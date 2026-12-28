@@ -1,6 +1,6 @@
 import { once } from 'node:events'
 import { request } from 'node:http'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { test, after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -609,6 +609,7 @@ test('clock rollback cannot pair observations outside the absolute window', () =
 })
 
 test('a broken truncation marker cannot block pruning or reading retained segments', async (t) => {
+  t.mock.method(console, 'error', () => {})
   const now = Date.now() + 3 * 86400000
   t.mock.timers.enable({ apis: ['Date'], now })
   enable(true)
@@ -623,7 +624,11 @@ test('a broken truncation marker cannot block pruning or reading retained segmen
   assert.equal(fs.readdirSync(dir).filter((name) => name.endsWith('.jsonl')).length, 32)
   assert.equal(stats().starts, 1)
   assert.equal(stats().unreadable, 1)
+  assert.ok(console.error.mock.callCount())
+  assert.equal(stats().truncated, true)
   fs.rmdirSync(marker)
+  await shadow.flush()
+  assert.equal(fs.readFileSync(marker, 'utf8'), base)
   fs.writeFileSync(marker, base + 'x')
   assert.equal(stats().starts, 1)
   assert.equal(stats().unreadable, 1)
@@ -688,4 +693,50 @@ test('rollback skips incompatible hooks and preserves them for a later poll', ()
   assert.equal(group.pending, 1)
   append('poll', now)
   assert.equal(shadowInsights(0, () => true, now).topics.head.ties, 1)
+})
+
+test(
+  'rotation replaces a FIFO marker without waiting for a reader',
+  { timeout: 3000 },
+  async (t) => {
+    const now = Date.now() + 5 * 86400000
+    t.mock.timers.enable({ apis: ['Date'], now })
+    enable(true)
+    const dir = state + '/webhook-shadow'
+    const marker = dir + '/truncated'
+    fs.mkdirSync(dir, { recursive: true })
+    execFileSync('mkfifo', [marker])
+    const base = new Date(now - 86400000).toISOString().slice(0, 10)
+    for (let i = 0; i < 32; i++) fs.writeFileSync(dir + '/' + base + '.' + i + '.jsonl', '')
+    const shadow = webhookShadow(() => () => {})
+    shadow.sync([p])
+    await shadow.flush()
+    assert.ok(fs.statSync(marker).isFile())
+    assert.equal(stats().truncated, true)
+    assert.equal(stats().starts, 1)
+  },
+)
+
+test('large incompatible queues after rollback preserve compatible FIFO order', () => {
+  const now = Date.now()
+  const dir = state + '/webhook-shadow'
+  fs.mkdirSync(dir, { recursive: true })
+  const path = dir + '/' + new Date(now).toISOString().slice(0, 10) + '.jsonl'
+  const line = (kind, at) => JSON.stringify({ repo, topic: 'head', key: 'test', kind, at }) + '\n'
+  const n = 20000
+  fs.writeFileSync(
+    path,
+    line('hook', now).repeat(n) +
+      line('poll', now - 900000).repeat(n) +
+      line('hook', now - 500000) +
+      line('hook', now - 510000) +
+      line('poll', now - 490000),
+  )
+  assert.equal(shadowInsights(0, () => true, now).topics.head.medianLeadMs, 10000)
+  fs.appendFileSync(path, line('poll', now).repeat(n))
+  const group = shadowInsights(0, () => true, now).topics.head
+  assert.equal(group.ties, n)
+  assert.equal(group.pollOnly, n)
+  assert.equal(group.hookOnly, 1)
+  assert.equal(group.hookFirst, 1)
 })

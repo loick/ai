@@ -18,7 +18,7 @@ const events = [
   'status',
 ]
 const day = 86400000
-let activeSegment
+let activeSegment, pendingTruncation
 const date = (time) => new Date(time).toISOString().slice(0, 10)
 
 const logName = /^\d{4}-\d{2}-\d{2}(?:\.(?:part-)?\d+)?\.jsonl$/
@@ -78,14 +78,25 @@ async function selectSegment(dayName, rotate) {
       // Retry retention on the next rotation or day without blocking new measurements.
     }
   }
-  if (truncated) {
-    try {
-      await fs.promises.writeFile(directory + '/truncated', truncated, { mode: 0o600 })
-    } catch {
-      // The marker is advisory. Keep pruning and recording even if it is unavailable.
-    }
-  }
+  if (truncated && (!pendingTruncation || pendingTruncation < truncated))
+    pendingTruncation = truncated
+  await publishTruncation()
   return name
+}
+
+// Never open the destination for writing. It may be a symlink or a named pipe.
+async function publishTruncation() {
+  if (!pendingTruncation) return
+  const path = directory + '/truncated'
+  const temp = path + '.' + randomBytes(8).toString('hex')
+  try {
+    await fs.promises.writeFile(temp, pendingTruncation, { mode: 0o600, flag: 'wx' })
+    await fs.promises.rename(temp, path)
+    pendingTruncation = undefined
+  } catch {
+    await fs.promises.unlink(temp).catch(() => {})
+    console.error('Webhook shadow history truncated through', pendingTruncation)
+  }
 }
 
 // Local observations only. Never include payloads, headers, error output or PR content.
@@ -113,9 +124,12 @@ async function drain() {
         if (e.code !== 'ENOENT') throw e
       })
       if (stat?.size >= 8 * 1024 * 1024) activeSegment = await selectSegment(dayName, true)
+      const diagnostic = pendingTruncation
+        ? JSON.stringify({ truncatedThrough: pendingTruncation }) + '\n'
+        : ''
       await fs.promises.appendFile(
         directory + '/' + activeSegment,
-        batch.map((x) => x.line).join(''),
+        diagnostic + batch.map((x) => x.line).join(''),
         {
           mode: 0o600,
         },
@@ -415,6 +429,7 @@ export function webhookShadow(start = forward) {
     },
     async flush() {
       await writing
+      await publishTruncation()
       await warning
       reportLoss()
       await warning
@@ -430,6 +445,61 @@ export function webhookShadow(start = forward) {
           record(p.repo, 'observationError')
         }
       }
+    },
+  }
+}
+
+// Only a clock rollback can leave an incompatible item at the front. In that case,
+// index millisecond FIFOs by successively doubled intervals. Each interval stores
+// the earliest arrival in it, so even repeated misses take logarithmic time.
+function rollbackIndex(first, window) {
+  const depth = Math.ceil(Math.log2(2 * window + 1))
+  const levels = Array.from({ length: depth }, () => new Map())
+  function earlier(a, b) {
+    return !b || (a && a.order < b.order) ? a : b
+  }
+  function update(at, item) {
+    for (const level of levels) {
+      if (item) level.set(at, item)
+      else level.delete(at)
+      const left = 2 * Math.floor(at / 2)
+      item = earlier(level.get(left), level.get(left + 1))
+      at = Math.floor(at / 2)
+    }
+  }
+  function add(item) {
+    const head = levels[0].get(item.at)
+    if (head) {
+      head.tail.next = item
+      head.tail = item
+    } else {
+      item.tail = item
+      update(item.at, item)
+    }
+  }
+  for (let item = first; item;) {
+    const next = item.next
+    item.next = undefined
+    add(item)
+    item = next
+  }
+  return {
+    add,
+    remove(item) {
+      if (item.next) item.next.tail = item.tail
+      update(item.at, item.next)
+      return !levels[0].size
+    },
+    find(low, high) {
+      let best
+      for (const level of levels) {
+        if (low > high) break
+        if (low % 2) best = earlier(best, level.get(low++))
+        if (!(high % 2)) best = earlier(best, level.get(high--))
+        low = Math.floor(low / 2)
+        high = Math.floor(high / 2)
+      }
+      return best
     },
   }
 }
@@ -455,13 +525,17 @@ export function shadowInsights(since, include, now = Date.now()) {
   }
   const pending = new Map()
   // Keep a global FIFO for expiry and one FIFO per identity for matching.
-  let oldest, newest
-  function remove(item, previous) {
+  let oldest,
+    newest,
+    order = 0
+  function remove(item) {
     const queue = pending.get(item.id)
-    if (previous) previous.next = item.next
-    else queue.first = item.next
-    if (queue.last === item) queue.last = previous
-    if (!queue.first) pending.delete(item.id)
+    if (queue.index) {
+      if (queue.index.remove(item)) pending.delete(item.id)
+    } else {
+      queue.first = item.next
+      if (!queue.first) pending.delete(item.id)
+    }
     item.matched = true
   }
   const leads = new Map()
@@ -513,6 +587,10 @@ export function shadowInsights(since, include, now = Date.now()) {
           summary.unreadable++
           continue
         }
+        if (typeof row?.truncatedThrough === 'string') {
+          if (row.truncatedThrough >= cutoff) summary.truncated = true
+          continue
+        }
         if (!Number.isSafeInteger(row?.at) || typeof row.repo !== 'string') {
           summary.unreadable++
           continue
@@ -542,27 +620,29 @@ export function shadowInsights(since, include, now = Date.now()) {
           }
           oldest = oldest.later
         }
-        let other = pending.get(identity + (kind === 'hook' ? 'poll' : 'hook'))?.first
-        // A clock rollback can leave a future observation ahead of a compatible one.
-        let previous
-        while (other && Math.abs(other.at - at) > window) {
-          previous = other
-          other = other.next
+        const opposite = pending.get(identity + (kind === 'hook' ? 'poll' : 'hook'))
+        if (opposite?.first && Math.abs(opposite.first.at - at) > window) {
+          opposite.index = rollbackIndex(opposite.first, window)
+          opposite.first = opposite.last = undefined
         }
+        const other = opposite?.first ?? opposite?.index?.find(at - window, at + window)
         if (!other) {
           const id = identity + kind
           const queue = pending.get(id) ?? {}
-          const item = { at, kind, id, group }
-          if (queue.last) queue.last.next = item
-          else queue.first = item
-          queue.last = item
+          const item = { at, kind, id, group, order: order++ }
+          if (queue.index) queue.index.add(item)
+          else {
+            if (queue.last) queue.last.next = item
+            else queue.first = item
+            queue.last = item
+          }
           pending.set(id, queue)
           if (oldest) newest.later = item
           else oldest = item
           newest = item
           continue
         }
-        remove(other, previous)
+        remove(other)
         const lead = kind === 'poll' ? at - other.at : other.at - at
         if (!leads.has(topic)) leads.set(topic, new Map())
         const counts = leads.get(topic)
