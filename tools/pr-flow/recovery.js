@@ -86,18 +86,40 @@ export async function readWithRetry(operation, fn, delay = sleep) {
   }
 }
 
-export async function jobLog(cwd, id) {
+export function plainText(text) {
+  return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim()
+}
+
+export async function jobLog(cwd, job, budget) {
+  const id = job.databaseId
   if (!Number.isSafeInteger(id) || id <= 0) throw Error('Invalid job ID')
+  const windows = (job.steps ?? [])
+    .filter((step) => step.conclusion === 'failure')
+    .map((step) => [Date.parse(step.startedAt), Date.parse(step.completedAt)])
+  if (!windows.length) return ''
   const args = [
     'api', `repos/{owner}/{repo}/actions/jobs/${id}/logs`,
     '--method', 'GET', '--allow-escape-sequences',
   ]
-  const text = await readWithRetry('Job log', () => run('gh', args, { cwd, tailChars: 1024 * 1024 }))
-  const logs = stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim()
-  // Unlike --log-failed, a job log includes post-job cleanup after the error.
-  const error = logs.lastIndexOf('##[error]')
-  const end = error < 0 ? -1 : logs.indexOf('\n', error)
-  return end < 0 ? logs : logs.slice(0, end)
+  const remaining = () => Math.ceil(budget.deadline - performance.now())
+  const text = await readWithRetry('Job log', async () => {
+    const timeout = remaining()
+    if (timeout <= 0 || !budget.requests) return
+    budget.requests--
+    try {
+      return await run('gh', args, { cwd, timeout, tailChars: 1024 * 1024 })
+    } catch (error) {
+      if (!error.timedOut) throw error
+    }
+  }, (ms) => sleep(Math.min(ms, remaining())))
+  if (text === undefined) return
+  // Step metadata has second precision. Exclude both shared boundary seconds.
+  return plainText(text).split('\n').filter((line) => {
+    const stamp = line.match(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z /)
+    if (!stamp) return false
+    const time = Date.parse(stamp[0].trim())
+    return windows.some(([start, end]) => time >= start + 1000 && time < end)
+  }).join('\n')
 }
 
 export function gh(cwd, ...args) {

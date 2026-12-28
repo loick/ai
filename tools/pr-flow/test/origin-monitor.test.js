@@ -180,7 +180,16 @@ test('a parent watch follows edits in the PR checkout and keeps an unclaimed han
     fs.rmSync(path.join(linked, 'changed'), { force: true })
     await git(root, 'worktree', 'remove', linked)
   }
-  await poll(p, 62)
+  const realGit = process.env.PATH.split(path.delimiter).slice(1).join(path.delimiter)
+  fs.writeFileSync(home + '/git', `#!/bin/sh
+case "$*" in *" status "*) echo status >> "$CODEX_HOME/calls";; esac
+PATH="${realGit}" exec git "$@"
+`, { mode: 0o755 })
+  try {
+    await poll(p, 62)
+  } finally {
+    fs.unlinkSync(home + '/git')
+  }
   assert.match(originDelay(p, at(62)).reason, /Awaiting original session/)
   assert.equal(originDelay(p, at(62)).alert, false)
   assert.equal(fs.readFileSync(log, 'utf8'), '')

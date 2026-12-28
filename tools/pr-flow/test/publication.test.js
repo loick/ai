@@ -216,6 +216,7 @@ if(cursor){
  }
  log({id,state:pr.invalidCreate?'COMMENTED':'PENDING'})
 }else{
+ if(pr.pages && !process.argv.some(arg=>arg.includes('reviews(first:100){totalCount pageInfo{hasNextPage endCursor}')))process.exit(1)
  if(pr.readDenied){console.error('access denied');process.exit(1)}
  if(pr.readOffline){console.error('Connection reset by peer');process.exit(1)}
  if(pr.hideReplyOnce){

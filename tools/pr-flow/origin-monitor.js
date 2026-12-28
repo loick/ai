@@ -50,6 +50,9 @@ async function checkoutState(p) {
       const target = await identify(linked, cache)
       if (target.common !== source.common) return
       root = target.root
+    } else {
+      const branch = await run('git', ['branch', '--show-current'], { cwd: root, timeout: 10000 })
+      if (branch !== p.branch) return
     }
   }
   const output = await run(

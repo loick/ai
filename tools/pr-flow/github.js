@@ -1,4 +1,4 @@
-import { failureKind, gh, jobLog, readWithRetry, verifiedWrite } from './recovery.js'
+import { failureKind, gh, jobLog, plainText, readWithRetry, verifiedWrite } from './recovery.js'
 import { git, check, files, state, hash } from './store.js'
 const comments = 'id body updatedAt author { login __typename }'
 // GitHub can count our pending review but omit it when traversing reviews backwards.
@@ -523,7 +523,7 @@ export async function resolve(p, id) {
     () => snapshot(p, async (pr, login) => (await findThread(p, login, pr, id))?.isResolved),
   )
 }
-async function failureLogs(p, run, limit) {
+async function failureLogs(p, run, limit, budget) {
   const id = String(run)
   if (!p.task?.jobLogRuns?.includes(run)) {
     try {
@@ -536,17 +536,22 @@ async function failureLogs(p, run, limit) {
   }
   const { jobs } = JSON.parse(await gh(p.root, 'run', 'view', id, '--json', 'jobs'))
   const failed = jobs.filter((job) => job.conclusion === 'failure')
-  check(failed.length, 'No failed jobs for run ' + id)
-  const width = Math.floor(limit / failed.length) - 1
-  check(width >= 2, 'Too many failed jobs for run ' + id)
+  if (!failed.length) return { logs: 'Job logs unavailable', jobLogs: true }
+  budget.deadline ??= performance.now() + 30000
   const parts = []
-  for (const job of failed) {
-    const logs = await jobLog(p.root, job.databaseId)
-    check(logs, 'Empty job log for ' + job.databaseId)
-    const label = job.name.slice(0, Math.floor(width / 4))
-    parts.push(label + '\n' + logs.slice(-(width - label.length - 1)))
+  const count = Math.min(failed.length, budget.requests)
+  // Reserve room for the omission count even if the deadline cuts a download short.
+  const width = Math.floor((limit - 40) / Math.max(1, count)) - 1
+  for (const job of failed.slice(0, count)) {
+    const logs = await jobLog(p.root, job, budget)
+    if (logs === undefined) break
+    const label = plainText(job.name).replace(/\s+/g, ' ').slice(0, Math.floor(width / 4))
+    const excerpt = logs || 'Log unavailable'
+    parts.push(label + '\n' + excerpt.slice(-(width - label.length - 1)))
   }
-  return { logs: parts.join('\n'), jobLogs: true }
+  const omitted = failed.length - parts.length
+  if (omitted) parts.push(omitted + ' jobs omitted')
+  return { logs: parts.join('\n').slice(-limit), jobLogs: true }
 }
 
 export async function ciEvidence(p, s) {
@@ -579,11 +584,12 @@ export async function ciEvidence(p, s) {
     ),
   )
   const failures = []
+  const budget = { requests: 8 }
   for (const run of failed) {
     failures.push({
       run: run.databaseId,
       workflow: run.workflowName,
-      ...(await failureLogs(p, run.databaseId, Math.floor(16000 / failed.length))),
+      ...(await failureLogs(p, run.databaseId, Math.floor(16000 / failed.length), budget)),
     })
   }
   return {
