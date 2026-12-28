@@ -227,3 +227,47 @@ fi
     process.env.PATH = previous
   }
 })
+
+test('a broken run archive falls back to bounded, plain-text logs of failed jobs only', async () => {
+  const { ciEvidence } = await import('../github.js')
+  const previous = process.env.PATH
+  process.env.PATH = home + path.delimiter + previous
+  try {
+    fs.writeFileSync(home + '/gh', `#!/bin/sh
+echo "$*" >> fallback-calls
+case "$*" in
+  "run list --commit head "*) echo '[{"databaseId":42,"conclusion":"failure"}]';;
+  "run list --commit base "*) echo '[]';;
+  "run view 42 --log-failed")
+    echo "failed to get run log: stream error: CANCEL" >&2
+    exit 1;;
+  "run view 42 --json jobs")
+    echo '{"jobs":[{"databaseId":1,"name":"Lint","conclusion":"failure"},{"databaseId":2,"conclusion":"success"},{"databaseId":3,"name":"Gate","conclusion":"failure"}]}';;
+  "api repos/{owner}/{repo}/actions/jobs/1/logs "*)
+    printf '\\033[31munused file\\033[0m\\n##[error]exit 1\\n'
+    head -c 20000 /dev/zero | tr '\\000' z;;
+  "api repos/{owner}/{repo}/actions/jobs/3/logs "*)
+    if test -f denied; then echo 'HTTP 403' >&2; exit 1; fi
+    head -c 100000 /dev/zero | tr '\\000' x
+    echo 'gate failed';;
+  *) exit 2;;
+esac
+`, { mode: 0o700 })
+    const snapshot = { head: 'head', base: 'base' }
+    const evidence = await ciEvidence({ root: home }, snapshot)
+    const [{ logs }] = evidence.failures
+    assert.ok(logs.length <= 16000)
+    assert.match(logs, /Lint.*unused file/s)
+    assert.match(logs, /gate failed$/)
+    assert.doesNotMatch(logs, /\x1b|zzzz/)
+    assert.equal(evidence.failures[0].jobLogs, true)
+    fs.writeFileSync(home + '/denied', '')
+    const task = { jobLogRuns: [42] }
+    await assert.rejects(ciEvidence({ root: home, task }, snapshot), /HTTP 403/)
+    const calls = fs.readFileSync(home + '/fallback-calls', 'utf8')
+    assert.doesNotMatch(calls, /jobs\/2\/logs/)
+    assert.equal(calls.match(/--log-failed/g).length, 1)
+  } finally {
+    process.env.PATH = previous
+  }
+})

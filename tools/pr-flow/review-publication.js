@@ -430,6 +430,14 @@ export function publicationContext(s, c, paths) {
   )
 }
 
+// A confirmed, unpublished draft needs its owner's decision when the reviewed context changes.
+export class StaleReviewDraft extends Error {
+  constructor(snapshot) {
+    super('PR changed with a pending PR Flow review. Inspect the draft on GitHub.')
+    this.snapshot = snapshot
+  }
+}
+
 const draftDelays = [1500, 3500]
 
 function definitelyUnsent(error) {
@@ -489,6 +497,8 @@ export async function sendDraft(p, c, saveNow) {
     !p.reviewDraft.paths ||
     publicationContext(latest, c, p.reviewDraft.paths) !== context
   ) {
+    if (pending.length === 1 && String(pending[0].id) === draft.delivery?.id && !draft.delivery.submitted)
+      throw new StaleReviewDraft(latest)
     check(
       !pending.length && !draft.delivery?.id,
       'PR changed with a pending PR Flow review. Inspect the draft on GitHub.',

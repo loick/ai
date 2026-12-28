@@ -1,5 +1,6 @@
 import { githubWrite, WriteDeferred } from './github-writes.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { stripVTControlCharacters } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 import fs from 'node:fs'
 import { state, save, hash, run, read, alive } from './store.js'
@@ -83,6 +84,20 @@ export async function readWithRetry(operation, fn, delay = sleep) {
   } finally {
     clear()
   }
+}
+
+export async function jobLog(cwd, id) {
+  if (!Number.isSafeInteger(id) || id <= 0) throw Error('Invalid job ID')
+  const args = [
+    'api', `repos/{owner}/{repo}/actions/jobs/${id}/logs`,
+    '--method', 'GET', '--allow-escape-sequences',
+  ]
+  const text = await readWithRetry('Job log', () => run('gh', args, { cwd, tailChars: 1024 * 1024 }))
+  const logs = stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim()
+  // Unlike --log-failed, a job log includes post-job cleanup after the error.
+  const error = logs.lastIndexOf('##[error]')
+  const end = error < 0 ? -1 : logs.indexOf('\n', error)
+  return end < 0 ? logs : logs.slice(0, end)
 }
 
 export function gh(cwd, ...args) {

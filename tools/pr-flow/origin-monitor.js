@@ -5,6 +5,7 @@ import { claim, read, run, state } from './store.js'
 import { delegationPrompt, limitPrompt, pendingLimit, recordLimit } from './progress.js'
 import { ordered } from './origin.js'
 import { manualFeedback } from './github.js'
+import { identify, linkedBranch } from './git-worktree-lock.js'
 
 const minute = 60_000
 const reminder =
@@ -39,20 +40,32 @@ function sessionState(session) {
 }
 
 async function checkoutState(p) {
+  let root = p.root
+  if (p.parentCheckout) {
+    // The durable polling checkout may be on a sibling PR. Read activity from the registered branch.
+    const cache = new Map()
+    const source = await identify(root, cache)
+    const linked = await linkedBranch(root, p.branch, cache, source)
+    if (linked) {
+      const target = await identify(linked, cache)
+      if (target.common !== source.common) return
+      root = target.root
+    }
+  }
   const output = await run(
     'git',
     ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--branch', '--no-renames'],
-    { cwd: p.root, raw: true, timeout: 10000 },
+    { cwd: root, raw: true, timeout: 10000 },
   )
   const [branch, ...changes] = output.split('\0')
   if (branch.split('...')[0] !== '## ' + p.branch) return
   let time = 0
   for (const entry of changes) {
     if (!entry) continue
-    const stat = fs.lstatSync(path.join(p.root, entry.slice(3)), { throwIfNoEntry: false })
+    const stat = fs.lstatSync(path.join(root, entry.slice(3)), { throwIfNoEntry: false })
     if (stat) time = Math.max(time, stat.mtimeMs)
   }
-  return time
+  return { root, time }
 }
 
 // The T3 CLI exposes app thread IDs. Resolve the exact Codex binding read-only,
@@ -114,9 +127,9 @@ function eligible(p) {
 
 export function originDelay(p, now = Date.now()) {
   if (!eligible(p) || !p.task.monitor) return
-  const { since, reason } = p.task.monitor
+  const { since, reason, awaitingCheckout } = p.task.monitor
   const minutes = Math.floor((now - since) / minute)
-  if (minutes >= 15) return { minutes, reason, alert: minutes >= 60 }
+  if (minutes >= 15) return { minutes, reason, alert: minutes >= 60 && !awaitingCheckout }
 }
 
 // Called only by the daemon under the PR lock. Never wait for nextTask's session lock.
@@ -134,7 +147,7 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
   const workerEdit = worker ? await checkoutState(p) : undefined
   if (worker) {
     task.monitor = {
-      since: Math.max(since, workerEdit || 0),
+      since: Math.max(since, workerEdit?.time || 0),
       reason: workerEdit === undefined ? 'Worktree branch changed' : 'Worker activity unconfirmed',
     }
     if (workerEdit === undefined || now - task.monitor.since < 15 * minute) return
@@ -154,11 +167,16 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     if (!worker) monitor.since = Math.max(since, session.time)
     if (!queued && now - monitor.since < 15 * minute) return
     const sendingLimit = dispatching.has(p.session)
-    const edited = workerEdit ?? await checkoutState(p)
-    if (edited === undefined) {
-      monitor.reason = 'Worktree branch changed'
+    const checkout = workerEdit ?? await checkoutState(p)
+    if (!checkout) {
+      // A publishing checkout is disposable. Before a claim there is no stalled worker.
+      if (queued && p.parentCheckout) {
+        monitor.awaitingCheckout = true
+        monitor.reason = 'Awaiting original session · PR checkout not active'
+      } else monitor.reason = 'Worktree branch changed'
       return
     }
+    const edited = checkout.time
     if (!worker) monitor.since = Math.max(since, edited, session.time)
     const elapsed = now - Math.max(monitor.since, session.time)
     if (!session.idle) {
@@ -186,7 +204,7 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     if (binding !== undefined) {
       monitor.reason = 'Waiting for idle T3 thread'
       if ((!queued || edited > session.time) && elapsed < 30 * minute) return
-      if (!(await idleThread(binding, p.worker ? undefined : p))) return
+      if (!(await idleThread(binding, p.worker ? undefined : { branch: p.branch, root: checkout.root }))) return
     } else {
       monitor.reason = 'Automatic reminder after 30m idle'
       if (elapsed < 30 * minute) return
@@ -211,7 +229,7 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
           await run('t3', ['thread', 'send', binding.thread_id, reminder], { timeout: 15000 })
         } else {
           await run('codex', ['queue', '--thread', p.session, '--message', reminder, '--resume'], {
-            cwd: p.root,
+            cwd: checkout.root,
             timeout: 15000,
           })
         }

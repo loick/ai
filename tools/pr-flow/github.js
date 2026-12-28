@@ -1,8 +1,14 @@
-import { gh, readWithRetry, verifiedWrite } from './recovery.js'
+import { failureKind, gh, jobLog, readWithRetry, verifiedWrite } from './recovery.js'
 import { git, check, files, state, hash } from './store.js'
 const comments = 'id body updatedAt author { login __typename }'
-const connection = (field, fields, before = '') =>
-  `${field}(last:100${before}){totalCount pageInfo{hasPreviousPage startCursor} nodes{${fields}}}`
+// GitHub can count our pending review but omit it when traversing reviews backwards.
+function connection(field, fields, nextPage = false) {
+  const forwards = field === 'reviews'
+  const size = forwards ? 'first:100' : 'last:100'
+  const cursor = nextPage ? (forwards ? ',after:$cursor' : ',before:$cursor') : ''
+  const pageInfo = forwards ? 'hasNextPage endCursor' : 'hasPreviousPage startCursor'
+  return `${field}(${size}${cursor}){totalCount pageInfo{${pageInfo}} nodes{${fields}}}`
+}
 const reviewComments = comments + ' pullRequestReview { id state }'
 const discussionFields = {
   comments,
@@ -91,36 +97,39 @@ async function completeDiscussion(p, login, pr, owner, field) {
   let info = group.pageInfo
   const cursors = new Set()
   const type = owner === pr ? 'PullRequest' : 'PullRequestReviewThread'
-  while (info?.hasPreviousPage) {
-    const before = info.startCursor
+  const forwards = field === 'reviews'
+  const more = forwards ? 'hasNextPage' : 'hasPreviousPage'
+  while (info?.[more]) {
+    const cursor = forwards ? info.endCursor : info.startCursor
     check(
-      before && !cursors.has(before) && group.nodes.length < group.totalCount,
+      cursor && !cursors.has(cursor) && group.nodes.length < group.totalCount,
       'Invalid pagination cursor',
     )
-    cursors.add(before)
-    const page = `query($pr:ID!,$id:ID!,$before:String!){
+    cursors.add(cursor)
+    const page = `query($pr:ID!,$id:ID!,$cursor:String!){
       viewer{login}
       revision:node(id:$pr){...on PullRequest{state headRefOid baseRefOid}}
       node(id:$id){...on ${type}{
-        ${connection(field, owner === pr ? discussionFields[field] : reviewComments, ',before:$before')}
+        ${connection(field, owner === pr ? discussionFields[field] : reviewComments, true)}
       }}
     }`
-    const data = await readDiscussion(p, page, { pr: pr.id, id: owner.id, before })
-    const prior = data.node?.[field]
+    const data = await readDiscussion(p, page, { pr: pr.id, id: owner.id, cursor })
+    const next = data.node?.[field]
     check(
       data.viewer?.login === login &&
         data.revision?.state === 'OPEN' &&
         data.revision.headRefOid === pr.headRefOid &&
         data.revision.baseRefOid === pr.baseRefOid &&
-        prior?.totalCount === group.totalCount,
+        next?.totalCount === group.totalCount,
       'PR changed during pagination',
     )
     check(
-      prior.nodes?.length && typeof prior.pageInfo?.hasPreviousPage === 'boolean',
+      next.nodes?.length && typeof next.pageInfo?.[more] === 'boolean',
       'Incomplete pagination page',
     )
-    group.nodes.unshift(...prior.nodes)
-    info = prior.pageInfo
+    if (forwards) group.nodes.push(...next.nodes)
+    else group.nodes.unshift(...next.nodes)
+    info = next.pageInfo
   }
   check(group.nodes.length === group.totalCount, 'Incomplete pagination for ' + field.toLowerCase())
   if (cursors.size)
@@ -514,6 +523,32 @@ export async function resolve(p, id) {
     () => snapshot(p, async (pr, login) => (await findThread(p, login, pr, id))?.isResolved),
   )
 }
+async function failureLogs(p, run, limit) {
+  const id = String(run)
+  if (!p.task?.jobLogRuns?.includes(run)) {
+    try {
+      const logs = await gh(p.root, 'run', 'view', id, '--log-failed')
+      if (logs) return { logs: logs.slice(-limit) }
+    } catch (error) {
+      if (failureKind(error) === 'request-rejected') throw error
+      if (!error.timedOut && !/failed to get run log/i.test(error.message)) throw error
+    }
+  }
+  const { jobs } = JSON.parse(await gh(p.root, 'run', 'view', id, '--json', 'jobs'))
+  const failed = jobs.filter((job) => job.conclusion === 'failure')
+  check(failed.length, 'No failed jobs for run ' + id)
+  const width = Math.floor(limit / failed.length) - 1
+  check(width >= 2, 'Too many failed jobs for run ' + id)
+  const parts = []
+  for (const job of failed) {
+    const logs = await jobLog(p.root, job.databaseId)
+    check(logs, 'Empty job log for ' + job.databaseId)
+    const label = job.name.slice(0, Math.floor(width / 4))
+    parts.push(label + '\n' + logs.slice(-(width - label.length - 1)))
+  }
+  return { logs: parts.join('\n'), jobLogs: true }
+}
+
 export async function ciEvidence(p, s) {
   const runs = JSON.parse(
     await gh(
@@ -545,11 +580,10 @@ export async function ciEvidence(p, s) {
   )
   const failures = []
   for (const run of failed) {
-    const logs = await gh(p.root, 'run', 'view', String(run.databaseId), '--log-failed')
     failures.push({
       run: run.databaseId,
       workflow: run.workflowName,
-      logs: logs.slice(-Math.floor(16000 / failed.length)),
+      ...(await failureLogs(p, run.databaseId, Math.floor(16000 / failed.length))),
     })
   }
   return {

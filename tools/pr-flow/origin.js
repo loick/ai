@@ -118,6 +118,8 @@ export async function enqueue(p, s, c, events, failed) {
     integration,
     created: Date.now(),
     failed,
+    // Repeated claims should not download the same broken archive again.
+    jobLogRuns: evidence?.failures?.filter((f) => f.jobLogs).map((f) => f.run),
     events,
     answers: [],
     requests: [...p.requests],

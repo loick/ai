@@ -6,7 +6,7 @@ import { githubWriteStatus, rateRejected, WriteDeferred } from './github-writes.
 import { monitorOrigin } from './origin-monitor.js'
 import { incident } from './diagnostics.js'
 import { failureKind, gh, pollOperation, withRecovery } from './recovery.js'
-import { sendDraft, publishReview, reviewPolicy, revisionId } from './review-publication.js'
+import { sendDraft, publishReview, reviewPolicy, revisionId, StaleReviewDraft } from './review-publication.js'
 import { progress, originSession, summarize } from './progress.js'
 import fs from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
@@ -822,6 +822,11 @@ async function pollPR(key, manual, shadow) {
         progress(p, c, 'Left merge queue · diagnosis required')
       }
       reportComments(p, c, s)
+      // Only a new, fully validated snapshot can clear this older read failure.
+      if (p.blockKind === 'error' && p.block === 'Incomplete pagination for reviews') {
+        delete p.blockKind
+        p.block = null
+      }
       if (!cooling && (await recoverPublication(p, s))) {
         p.block = null
         delete p.blockKind
@@ -858,26 +863,33 @@ async function pollPR(key, manual, shadow) {
         saveNow()
         return
       }
-      await incident(e, 'watcher ' + (p.status || 'poll'), false, 1, key)
-      p.error = e.message
-      const operation = pollOperation(e)
-      const fingerprint = hash(JSON.stringify([operation, e.message]))
-      const interval = c.watcher.interval * 1000
-      const previous = p.pollFailure
-      p.pollFailure = {
-        fingerprint,
-        delay: previous?.fingerprint === fingerprint
-          ? Math.max(interval, Math.min(300000, previous.delay * 2))
-          : interval,
-      }
-      if (operation) {
-        p.pollRetry = true
-        p.retryOperation = operation
+      if (e instanceof StaleReviewDraft) {
+        delete p.pollFailure
+        p.snapshot = e.snapshot
+        p.error = null
+        stop(p, e.message, 'decision')
       } else {
-        delete p.retryOperation
-        delete p.readRetry
-        delete p.pollRetry
-        stop(p, e.message, 'error')
+        await incident(e, 'watcher ' + (p.status || 'poll'), false, 1, key)
+        p.error = e.message
+        const operation = pollOperation(e)
+        const fingerprint = hash(JSON.stringify([operation, e.message]))
+        const interval = c.watcher.interval * 1000
+        const previous = p.pollFailure
+        p.pollFailure = {
+          fingerprint,
+          delay: previous?.fingerprint === fingerprint
+            ? Math.max(interval, Math.min(300000, previous.delay * 2))
+            : interval,
+        }
+        if (operation) {
+          p.pollRetry = true
+          p.retryOperation = operation
+        } else {
+          delete p.retryOperation
+          delete p.readRetry
+          delete p.pollRetry
+          stop(p, e.message, 'error')
+        }
       }
     }
     if (!manual && !p.error && running() === process.pid && (p.task || p.limitNotice)) {
