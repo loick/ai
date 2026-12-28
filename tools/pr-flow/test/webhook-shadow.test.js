@@ -69,8 +69,13 @@ test('opt-in per repo, one forwarder, retry delay and shutdown on disable or las
   t.mock.timers.tick(15000)
   shadow.sync(active)
   assert.equal(starts, 3)
+  t.mock.timers.tick(300000)
+  fail()
+  t.mock.timers.tick(15000)
+  shadow.sync(active)
+  assert.equal(starts, 4)
   await shadow.flush()
-  assert.equal(stats().disconnects, 2)
+  assert.equal(stats().disconnects, 3)
   enable(false)
   shadow.sync(active)
   assert.equal(stops, 1)
@@ -176,7 +181,7 @@ test('loopback accepts signed events only and shuts down its forwarder', async (
     `#!/usr/bin/env node
 const fs=require('node:fs'),args=process.argv.slice(2)
 function publish(file, text) {
- const path = process.env.PR_FLOW_HOME+'/'+file
+ const path = process.env.PR_FLOW_HOME+'/'+file+(args[3]==='org/other'?'2':'')
  fs.writeFileSync(path+'.tmp',text)
  fs.renameSync(path+'.tmp',path)
 }
@@ -190,7 +195,13 @@ setInterval(()=>{},1000)
     for (let i = 0; i < 100 && !fs.existsSync(home + '/' + file); i++) await sleep(20)
     return fs.readFileSync(home + '/' + file, 'utf8')
   }
-  shadow.sync([p])
+  const other = { ...p, repo: 'org/other' }
+  const sibling = { ...p, number: 44 }
+  setConfig('watcher.webhook_shadow', 'true', other.repo)
+  shadow.sync([p, sibling, other])
+  shadow.begin(p)(initial, raw)
+  const args2 = JSON.parse(await until('args2'))
+  const url2 = args2[args2.indexOf('--url') + 1]
   const args = JSON.parse(await until('args'))
   assert.deepEqual(args.slice(0, 4), ['webhook', 'forward', '--repo', repo])
   const url = args[args.indexOf('--url') + 1]
@@ -207,9 +218,11 @@ setInterval(()=>{},1000)
         'x-github-event': 'ping',
       },
     })
+  assert.notEqual(new URL(url).pathname, new URL(url2).pathname)
+  assert.equal((await fetch(new URL(new URL(url2).pathname, url), { method: 'POST' })).status, 404)
   const stalled = []
   for (let i = 0; i < 4; i++) {
-    const req = request(url, {
+    const req = request(i % 2 ? url : url2, {
       method: 'POST',
       headers: {
         Expect: '100-continue',
@@ -235,6 +248,28 @@ setInterval(()=>{},1000)
   await shadow.flush()
   assert.equal(stats().pings, 1)
   assert.equal(stats().deliveries, 1)
+  assert.equal(stats().capacityRejections, 1)
+  const push = JSON.stringify({ ...header, action: 'synchronize' })
+  const late = request(url, {
+    method: 'POST',
+    headers: {
+      Expect: '100-continue',
+      'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(push).digest('hex'),
+      'x-github-delivery': 'late',
+      'x-github-event': 'pull_request',
+    },
+  })
+  late.flushHeaders()
+  await once(late, 'continue')
+  shadow.sync([sibling, other])
+  shadow.sync([p, sibling, other])
+  shadow.begin(p)(initial, raw)
+  late.end(push)
+  const [response] = await once(late, 'response')
+  response.resume()
+  assert.equal(response.statusCode, 204)
+  await shadow.flush()
+  assert.equal(stats().topics.head, undefined)
   shadow.sync([])
   assert.equal(await until('stopped'), 'yes')
   await assert.rejects(fetch(url))
@@ -337,6 +372,7 @@ console.log(fs.readFileSync(home+'/response','utf8'))
       if (missing) {
         for (let i = 0; i < 150 && !stats().disconnects; i++) await sleep(20)
         assert.equal(stats().disconnects, 1)
+        checkDisconnect('exit', 1)
       }
       respond('old')
       persist(job)
@@ -375,16 +411,32 @@ test('CI signals survive an in-flight read and a confirmed push, and are consume
   send('status', { ...header, sha: 'old' }, '2')
   finish(initial, raw)
   shadow.begin(p)(next, raw)
+  await shadow.flush()
+  assert.equal(stats().ciChangesWithSignal, 1)
   shadow.begin(p)(initial, raw)
+  await shadow.flush()
+  assert.equal(stats().ciChangesWithSignal, 1)
+  const intermediate = shadow.begin(p)
   send('pull_request', { ...header, action: 'synchronize' }, '3')
   send('status', { ...header, sha: 'new' }, '4')
+  intermediate({ ...initial, head: 'middle' }, raw)
   shadow.begin(p)({ ...next, head: 'new' }, raw)
   shadow.begin(p)({ ...initial, head: 'new' }, raw)
   await shadow.flush()
   const s = stats()
+  assert.equal(s.observationErrors, 0)
   assert.equal(s.ciChanges, 5)
   assert.equal(s.ciSignals, 2)
   assert.equal(s.ciChangesWithSignal, 2)
+  send('status', { ...header, sha: 'new' }, '5')
+  const changed = shadow.begin(p)
+  send('status', { ...header, sha: 'new' }, '6')
+  changed({ ...next, head: 'new' }, raw)
+  shadow.begin(p)({ ...initial, head: 'new' }, raw)
+  shadow.begin(p)({ ...next, head: 'new' }, raw)
+  await shadow.flush()
+  assert.equal(stats().ciChangesWithSignal, 4)
+  assert.equal(stats().ciChanges, 8)
 })
 
 test('restarting a watch invalidates outstanding reads and unmatched observations', async () => {
@@ -426,8 +478,8 @@ for (const crash of [true, false])
       home + '/extension.cjs',
       `
     const fs=require('node:fs'), home=process.env.PR_FLOW_HOME
-    process.on('SIGTERM',()=>{fs.writeFileSync(home+'/done',''); process.exit()})
-    fs.writeFileSync(home+'/ready','')
+    process.on('SIGTERM',()=>{fs.writeFileSync(home+'/done',''); ${crash ? 'process.exit()' : ''}})
+    fs.writeFileSync(home+'/ready',String(process.pid))
     setInterval(()=>{},1000)
   `,
     )
@@ -452,6 +504,17 @@ for (const crash of [true, false])
     await waitFor('ready')
     if (crash) daemon.kill('SIGKILL')
     await waitFor('done')
+    const pid = Number(fs.readFileSync(home + '/ready', 'utf8'))
+    for (let i = 0; i < 150; i++) {
+      try {
+        process.kill(pid, 0)
+      } catch (error) {
+        assert.equal(error.code, 'ESRCH')
+        return
+      }
+      await sleep(20)
+    }
+    assert.fail('extension survived shutdown')
   })
 
 test('failed writes report losses independently and recover across rotation', async () => {
@@ -462,15 +525,85 @@ test('failed writes report losses independently and recover across rotation', as
   fs.writeFileSync(dir, '')
   shadow.sync([p])
   await shadow.flush()
-  assert.equal(JSON.parse(fs.readFileSync(state + '/webhook-shadow-loss.json')).dropped, 1)
+  shadow.begin(p)(initial, raw)
+  shadow.begin(p)(initial, raw)
+  await shadow.flush()
+  assert.equal(JSON.parse(fs.readFileSync(state + '/webhook-shadow-loss.json')).dropped, 3)
   fs.unlinkSync(dir)
   shadow.begin(p)(initial, raw)
   await shadow.flush()
   const path = dir + '/' + fs.readdirSync(dir)[0]
+  const inode = fs.statSync(path).ino
   fs.truncateSync(path, 8 * 1024 * 1024)
   shadow.begin(p)(initial, raw)
   await shadow.flush()
+  assert.equal(fs.statSync(path).ino, inode)
   assert.equal(fs.readdirSync(dir).length, 2)
   assert.equal(stats().snapshots, 2)
   assert.equal(stats().unreadable, 1)
+})
+
+function checkDisconnect(category, code) {
+  const dir = state + '/webhook-shadow'
+  const rows = fs.readdirSync(dir).flatMap((name) =>
+    fs
+      .readFileSync(dir + '/' + name, 'utf8')
+      .trim()
+      .split('\n')
+      .map(JSON.parse),
+  )
+  const row = rows.find((x) => x.kind === 'disconnect')
+  assert.equal(row.category, category)
+  assert.equal(row.code, code)
+  assert.ok(Math.abs(row.retryAt - row.at - 15000) < 1000)
+}
+
+test('missing executable records a spawn failure and retry', async (t) => {
+  enable(true)
+  const original = process.env.PATH
+  process.env.PATH = home
+  const shadow = webhookShadow()
+  t.after(() => {
+    shadow.sync([])
+    process.env.PATH = original
+  })
+  shadow.sync([p])
+  for (let i = 0; i < 150 && !stats().disconnects; i++) await sleep(20)
+  checkDisconnect('spawn')
+})
+
+test('retention failures leave current observations intact and history truncation visible', async (t) => {
+  const now = Date.now() + 86400000
+  t.mock.timers.enable({ apis: ['Date'], now })
+  enable(true)
+  const dir = state + '/webhook-shadow'
+  fs.mkdirSync(dir, { recursive: true })
+  fs.mkdirSync(dir + '/2000-01-01.jsonl')
+  const base = new Date(now - 86400000).toISOString().slice(0, 10)
+  for (let i = 0; i < 33; i++) fs.writeFileSync(dir + '/' + base + '.' + i + '.jsonl', '')
+  const shadow = webhookShadow(() => () => {})
+  shadow.sync([p])
+  await shadow.flush()
+  assert.equal(stats().starts, 1)
+  assert.equal(stats().truncated, true)
+  assert.ok(fs.readdirSync(dir).length <= 34)
+})
+
+test('clock rollback cannot pair observations outside the absolute window', () => {
+  const now = Date.now()
+  const dir = state + '/webhook-shadow'
+  fs.mkdirSync(dir, { recursive: true })
+  const row = { repo, topic: 'head', key: 'test' }
+  const rows = [
+    { ...row, at: now, kind: 'hook' },
+    { ...row, at: now - 600000, kind: 'poll' },
+  ]
+  fs.writeFileSync(
+    dir + '/' + new Date(now).toISOString().slice(0, 10) + '.jsonl',
+    rows.map((x) => JSON.stringify(x)).join('\n'),
+  )
+  const group = shadowInsights(0, () => true, now).topics.head
+  assert.equal(group.pollOnly, 1)
+  assert.equal(group.pending, 1)
+  assert.equal(group.medianLeadMs, null)
 })

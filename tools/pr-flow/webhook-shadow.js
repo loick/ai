@@ -18,27 +18,63 @@ const events = [
   'status',
 ]
 const day = 86400000
-let lastCleanup
+let activeSegment
 const date = (time) => new Date(time).toISOString().slice(0, 10)
 
-const logName = /^\d{4}-\d{2}-\d{2}(?:\.\d+)?\.jsonl$/
+const logName = /^\d{4}-\d{2}-\d{2}(?:\.(?:part-)?\d+)?\.jsonl$/
 const queue = []
 let writing,
-  warning,
+  warning = Promise.resolve(),
+  trailing,
   dropped = 0,
+  reported = 0,
   lastWarning = -Infinity
+function reportLoss() {
+  clearTimeout(trailing)
+  trailing = undefined
+  if (reported === dropped) return
+  reported = dropped
+  lastWarning = Date.now()
+  const data = JSON.stringify({ at: lastWarning, dropped })
+  warning = warning
+    .then(() => fs.promises.writeFile(state + '/webhook-shadow-loss.json', data, { mode: 0o600 }))
+    .catch(() => console.error('Webhook shadow observations lost (total):', dropped))
+}
 function lost(count) {
   dropped += count
-  if (Date.now() - lastWarning >= 60000) {
-    lastWarning = Date.now()
-    warning = fs.promises
-      .writeFile(
-        state + '/webhook-shadow-loss.json',
-        JSON.stringify({ at: lastWarning, dropped }),
-        { mode: 0o600 },
-      )
-      .catch(() => console.error('Webhook shadow observations lost (total):', dropped))
+  const delay = lastWarning + 60000 - Date.now()
+  if (delay <= 0) reportLoss()
+  else trailing ??= setTimeout(reportLoss, Math.min(delay, 60000)).unref()
+}
+
+// Never rename a listed segment while Insights may still be opening it.
+// Legacy timestamp segments precede the daily file, then numbered parts follow.
+function segments(names) {
+  return names.filter((name) => logName.test(name)).sort()
+}
+async function selectSegment(dayName, rotate) {
+  const names = segments(await fs.promises.readdir(directory))
+  const latest = names.filter((name) => name.startsWith(dayName)).at(-1)
+  let name = latest ?? dayName + '.jsonl'
+  if (rotate) {
+    const next = Number(latest?.match(/part-(\d+)/)?.[1] ?? 0) + 1
+    name = dayName + '.part-' + String(next).padStart(8, '0') + '.jsonl'
   }
+  const cutoff = date(Date.parse(dayName) - 30 * day)
+  const excess = names.length + Number(!names.includes(name)) - 32
+  for (const [index, old] of names.entries()) {
+    if (old === name) continue
+    const expired = old.slice(0, 10) < cutoff
+    if (!expired && index >= excess) continue
+    try {
+      if (!expired)
+        await fs.promises.writeFile(directory + '/truncated', old.slice(0, 10), { mode: 0o600 })
+      await fs.promises.unlink(directory + '/' + old)
+    } catch {
+      // Retry retention on the next rotation or day without blocking new measurements.
+    }
+  }
+  return name
 }
 
 // Local observations only. Never include payloads, headers, error output or PR content.
@@ -60,23 +96,19 @@ async function drain() {
     const batch = queue.splice(0, size)
     try {
       await fs.promises.mkdir(directory, { recursive: true })
-      const base = directory + '/' + dayName
-      const path = base + '.jsonl'
-      if (lastCleanup !== dayName) {
-        const cutoff = date(Date.parse(dayName) - 30 * day)
-        for (const name of await fs.promises.readdir(directory))
-          if (logName.test(name) && name.slice(0, 10) < cutoff)
-            await fs.promises.rm(directory + '/' + name, { force: true })
-        lastCleanup = dayName
-      }
+      if (!activeSegment?.startsWith(dayName)) activeSegment = await selectSegment(dayName, false)
+      const path = directory + '/' + activeSegment
       const stat = await fs.promises.stat(path).catch((e) => {
         if (e.code !== 'ENOENT') throw e
       })
-      if (stat?.size >= 8 * 1024 * 1024)
-        await fs.promises.rename(path, base + '.' + Date.now() + '.jsonl')
-      await fs.promises.appendFile(path, batch.map((x) => x.line).join(''), {
-        mode: 0o600,
-      })
+      if (stat?.size >= 8 * 1024 * 1024) activeSegment = await selectSegment(dayName, true)
+      await fs.promises.appendFile(
+        directory + '/' + activeSegment,
+        batch.map((x) => x.line).join(''),
+        {
+          mode: 0o600,
+        },
+      )
     } catch {
       lost(size)
     }
@@ -110,21 +142,24 @@ function* lines(path, summary) {
 }
 
 let reading = 0
-function receive(secret, accept) {
+function receive(repo, path, secret, accept, generation) {
   return createServer({ requestTimeout: 10000 }, async (req, res) => {
-    if (reading >= 4) return res.writeHead(503, { Connection: 'close' }).end()
+    if (req.method !== 'POST' || req.url !== path) return res.writeHead(404).end()
+    const signature = req.headers['x-hub-signature-256']
+    const event = req.headers['x-github-event']
+    const delivery = req.headers['x-github-delivery']
+    if (!delivery || !/^sha256=[a-f0-9]{64}$/.test(signature || '')) return res.writeHead(403).end()
+    const limit = 2 ** 21
+    const length = Number(req.headers['content-length'] ?? limit)
+    if (length > limit) return res.writeHead(413, { Connection: 'close' }).end()
+    if (reading >= 4) {
+      record(repo, 'capacityRejection')
+      return res.writeHead(503, { Connection: 'close' }).end()
+    }
+    const started = generation()
     reading++
     const deadline = setTimeout(() => req.destroy(), 10000)
     try {
-      if (req.method !== 'POST' || req.url !== '/events') return res.writeHead(404).end()
-      const signature = req.headers['x-hub-signature-256']
-      const event = req.headers['x-github-event']
-      const delivery = req.headers['x-github-delivery']
-      if (!delivery || !/^sha256=[a-f0-9]{64}$/.test(signature || ''))
-        return res.writeHead(403).end()
-      const limit = 2 ** 21
-      const length = Number(req.headers['content-length'] ?? limit)
-      if (length > limit) return res.writeHead(413, { Connection: 'close' }).end()
       const buffer = Buffer.allocUnsafe(length)
       let size = 0
       for await (const chunk of req) {
@@ -135,7 +170,7 @@ function receive(secret, accept) {
       const mac = createHmac('sha256', secret).update(raw).digest()
       if (!timingSafeEqual(mac, Buffer.from(signature.slice(7), 'hex')))
         return res.writeHead(403).end()
-      accept(event, JSON.parse(raw), delivery)
+      accept(event, JSON.parse(raw), delivery, started)
       res.writeHead(204).end()
     } catch {
       res.writeHead(400).end()
@@ -146,9 +181,10 @@ function receive(secret, accept) {
   })
 }
 
-function forward(repo, accept, failed) {
+function forward(repo, accept, failed, generation) {
   const secret = randomBytes(32).toString('hex')
-  const server = receive(secret, accept)
+  const path = '/events/' + randomBytes(16).toString('hex')
+  const server = receive(repo, path, secret, accept, generation)
   let child
   let stopped = false
   function stop() {
@@ -166,28 +202,33 @@ function forward(repo, accept, failed) {
   server.on('error', () => disconnect({ category: 'listener' }))
   server.listen(0, '127.0.0.1', () => {
     if (stopped) return server.close()
-    const url = 'http://127.0.0.1:' + server.address().port + '/events'
+    const url = 'http://127.0.0.1:' + server.address().port + path
     try {
       child = fork(new URL('./webhook-forward.js', import.meta.url), {
         detached: true,
         stdio: 'ignore',
         execArgv: [],
       })
-      child.once('error', () => disconnect({ category: 'spawn' }))
+      child.on('error', () => disconnect({ category: 'spawn' }))
       child.once('exit', () => disconnect({ category: 'supervisor' }))
       child.once('message', disconnect)
-      child.send([
-        'webhook',
-        'forward',
-        '--repo',
-        repo,
-        '--events',
-        events.join(','),
-        '--secret',
-        secret,
-        '--url',
-        url,
-      ])
+      child.send(
+        [
+          'webhook',
+          'forward',
+          '--repo',
+          repo,
+          '--events',
+          events.join(','),
+          '--secret',
+          secret,
+          '--url',
+          url,
+        ],
+        (error) => {
+          if (error) disconnect({ category: 'spawn' })
+        },
+      )
     } catch {
       disconnect({ category: 'spawn' })
     }
@@ -198,7 +239,8 @@ function forward(repo, accept, failed) {
 function observeRepo(repo, start) {
   const prs = new Map()
   const deliveries = new Set()
-  let stop,
+  let generation = 0,
+    stop,
     failures = 0,
     retryAt = 0
   const log = (kind, fields) => record(repo, kind, fields)
@@ -209,7 +251,7 @@ function observeRepo(repo, start) {
         key: hash(JSON.stringify([prs.get(number).session, number, topic, id])),
       })
   }
-  function accept(event, body, delivery) {
+  function accept(event, body, delivery, started = generation) {
     if (body.repository?.full_name?.toLowerCase() !== repo) return
     if (deliveries.has(delivery)) return log('duplicate')
     deliveries.add(delivery)
@@ -222,6 +264,7 @@ function observeRepo(repo, start) {
       const sha = event === 'status' ? body.sha : body[event]?.head_sha
       if (!sha || (event !== 'status' && action !== 'completed')) return
       for (const pr of prs.values()) {
+        if (pr.generation > started) continue
         if (pr.head === sha) pr.ciSignal = Symbol()
         else if (pr.candidate?.sha === sha) pr.candidate.signal = Symbol()
         else continue
@@ -231,11 +274,11 @@ function observeRepo(repo, start) {
     }
     const number = body.pull_request?.number ?? body.issue?.number
     const pr = prs.get(number)
-    if (!pr?.baseline) return
+    if (!pr?.baseline || pr.generation > started) return
     if (event === 'pull_request') {
       if (action === 'synchronize') {
         const sha = body.pull_request.head?.sha
-        if (sha && pr.candidate?.sha !== sha) pr.candidate = { sha }
+        if (sha && pr.candidate?.sha !== sha) pr.candidate = { sha, expires: Date.now() + 300000 }
         point(number, 'hook', 'head', sha)
       }
       if (action === 'closed') point(number, 'hook', 'closed', body.pull_request.head?.sha)
@@ -252,16 +295,22 @@ function observeRepo(repo, start) {
     sync(numbers) {
       for (const n of prs.keys()) if (!numbers.has(n)) prs.delete(n)
       for (const n of numbers)
-        if (!prs.has(n)) prs.set(n, { session: randomBytes(16).toString('hex') })
+        if (!prs.has(n))
+          prs.set(n, { generation: ++generation, session: randomBytes(16).toString('hex') })
       if (stop || Date.now() < retryAt) return
       log('start')
       const started = Date.now()
-      stop = start(repo, accept, (reason = {}) => {
-        if (Date.now() - started >= 300000) failures = 0
-        stop = undefined
-        retryAt = Date.now() + Math.min(300000, 15000 * 2 ** failures++)
-        log('disconnect', { ...reason, retryAt })
-      })
+      stop = start(
+        repo,
+        accept,
+        (reason = {}) => {
+          if (Date.now() - started >= 300000) failures = 0
+          stop = undefined
+          retryAt = Date.now() + Math.min(300000, 15000 * 2 ** failures++)
+          log('disconnect', { ...reason, retryAt })
+        },
+        () => generation,
+      )
     },
     close() {
       prs.clear()
@@ -290,13 +339,14 @@ function observeRepo(repo, start) {
         }
         const ci = snapshot.ci + '/' + snapshot.ciRunning
         if (pr.baseline) {
+          if (pr.candidate?.expires < Date.now()) pr.candidate = undefined
           if (pr.head !== snapshot.head) {
             point(number, 'poll', 'head', snapshot.head)
             pr.ciSignal = pr.candidate?.sha === snapshot.head ? pr.candidate.signal : undefined
-            pr.candidate = undefined
+            if (pr.candidate?.sha === snapshot.head) pr.candidate = undefined
           } else if (pr.ci !== ci) {
             log('ciChange', { signaled: !!pr.ciSignal })
-            pr.ciSignal = undefined
+            if (!before || before === pr.ciSignal) pr.ciSignal = undefined
           } else if (before === pr.ciSignal) pr.ciSignal = undefined
           for (const id of comments) if (!pr.comments.has(id)) point(number, 'poll', 'comment', id)
           for (const id of reviews) if (!pr.reviews.has(id)) point(number, 'poll', 'review', id)
@@ -349,6 +399,7 @@ export function webhookShadow(start = forward) {
     },
     async flush() {
       await writing
+      reportLoss()
       await warning
     },
     begin(p) {
@@ -371,6 +422,8 @@ export function shadowInsights(since, include, now = Date.now()) {
   const window = 300000
   const summary = {
     starts: 0,
+    capacityRejections: 0,
+    truncated: false,
     deliveries: 0,
     disconnects: 0,
     pings: 0,
@@ -395,6 +448,7 @@ export function shadowInsights(since, include, now = Date.now()) {
   const leads = new Map()
   const counters = {
     start: 'starts',
+    capacityRejection: 'capacityRejections',
     delivery: 'deliveries',
     disconnect: 'disconnects',
     ping: 'pings',
@@ -407,17 +461,17 @@ export function shadowInsights(since, include, now = Date.now()) {
   if (!fs.existsSync(directory)) return summary
   let names
   try {
-    names = fs.readdirSync(directory).sort((a, b) => {
-      const order = (name) => name.replace(/^(....-..-..)\.jsonl$/, '$1.z')
-      return order(a).localeCompare(order(b))
-    })
+    names = segments(fs.readdirSync(directory))
+    if (fs.existsSync(directory + '/truncated'))
+      summary.truncated =
+        fs.readFileSync(directory + '/truncated', 'utf8') >= date(Math.max(0, since))
   } catch {
     summary.unreadable++
     return summary
   }
   const cutoff = date(Math.max(0, since))
   for (const name of names) {
-    if (!logName.test(name) || name.slice(0, 10) < cutoff) continue
+    if (name.slice(0, 10) < cutoff) continue
     try {
       for (const line of lines(directory + '/' + name, summary)) {
         let row
@@ -427,7 +481,7 @@ export function shadowInsights(since, include, now = Date.now()) {
           summary.unreadable++
           continue
         }
-        if (!Number.isFinite(row?.at) || typeof row.repo !== 'string') {
+        if (!Number.isSafeInteger(row?.at) || typeof row.repo !== 'string') {
           summary.unreadable++
           continue
         }
@@ -448,7 +502,7 @@ export function shadowInsights(since, include, now = Date.now()) {
           pending: 0,
           medianLeadMs: null,
         })
-        const id = repo + '/' + key
+        const identity = repo + '/' + topic + '/' + key + '/'
         while (oldest && (oldest.matched || at - oldest.at > window)) {
           if (!oldest.matched) {
             oldest.group[oldest.kind + 'Only']++
@@ -456,9 +510,10 @@ export function shadowInsights(since, include, now = Date.now()) {
           }
           oldest = oldest.later
         }
-        const queue = pending.get(id) ?? {}
-        const other = queue.first
-        if (!other || other.kind === kind) {
+        const other = pending.get(identity + (kind === 'hook' ? 'poll' : 'hook'))?.first
+        if (!other || Math.abs(other.at - at) > window) {
+          const id = identity + kind
+          const queue = pending.get(id) ?? {}
           const item = { at, kind, id, group }
           if (queue.last) queue.last.next = item
           else queue.first = item
@@ -471,8 +526,9 @@ export function shadowInsights(since, include, now = Date.now()) {
         }
         remove(other)
         const lead = kind === 'poll' ? at - other.at : other.at - at
-        if (!leads.has(topic)) leads.set(topic, [])
-        leads.get(topic).push(lead)
+        if (!leads.has(topic)) leads.set(topic, new Map())
+        const counts = leads.get(topic)
+        counts.set(lead, (counts.get(lead) ?? 0) + 1)
         group[lead > 0 ? 'hookFirst' : lead < 0 ? 'pollFirst' : 'ties']++
       }
     } catch {
@@ -481,11 +537,19 @@ export function shadowInsights(since, include, now = Date.now()) {
   }
   for (let item = oldest; item; item = item.later)
     if (!item.matched) item.group[now - item.at < window ? 'pending' : item.kind + 'Only']++
-  for (const [topic, times] of leads) {
-    times.sort((a, b) => a - b)
-    const mid = Math.floor(times.length / 2)
-    summary.topics[topic].medianLeadMs =
-      (times[mid] + times[Math.floor((times.length - 1) / 2)]) / 2
+  for (const [topic, counts] of leads) {
+    const group = summary.topics[topic]
+    const n = group.hookFirst + group.ties + group.pollFirst
+    let total = 0,
+      lower
+    for (const lead of [...counts.keys()].sort((a, b) => a - b)) {
+      total += counts.get(lead)
+      if (total >= n / 2) lower ??= lead
+      if (total > n / 2) {
+        group.medianLeadMs = (lower + lead) / 2
+        break
+      }
+    }
   }
   return summary
 }
