@@ -215,6 +215,7 @@ if(before){
  }
  log({id,state:pr.invalidCreate?'COMMENTED':'PENDING'})
 }else{
+ if(pr.readDenied){console.error('access denied');process.exit(1)}
  if(pr.readOffline){console.error('Connection reset by peer');process.exit(1)}
  if(pr.hideReplyOnce){
    delete pr.hideReplyOnce
@@ -1116,6 +1117,10 @@ test('the watcher retries exhausted reads on later polls and clears only a prove
     const waiting = read(file)
     assert.equal(waiting.pollRetry, true)
     assert.equal(waiting.retryOperation, 'GraphQL PR snapshot')
+    await tickOne(p.key, true)
+    const repeated = read(file)
+    assert.equal(repeated.pollFailure.delay, waiting.pollFailure.delay * 2)
+    save(file, { ...repeated, last: Date.now() - waiting.pollFailure.delay })
     assert.equal(waiting.block, null)
     assert.equal(waiting.status, 'queued')
 
@@ -1128,7 +1133,19 @@ test('the watcher retries exhausted reads on later polls and clears only a prove
     const recovered = read(file)
     assert.equal(recovered.pollRetry, undefined)
     assert.equal(recovered.retryOperation, undefined)
+    assert.equal(recovered.pollFailure, undefined)
     assert.equal(recovered.status, 'ready-for-you')
+
+    save(home + '/pr.json', { ...pr, readDenied: true })
+    await tickOne(p.key, true)
+    await tickOne(p.key, true)
+    const denied = read(file)
+    assert.equal(denied.status, 'needs-attention')
+    assert.equal(denied.pollFailure.delay, repeated.pollFailure.delay)
+    save(home + '/pr.json', pr)
+    save(file, { ...denied, last: Date.now() - waiting.pollFailure.delay })
+    await tickOne(p.key)
+    assert.deepEqual(read(file).pollFailure, denied.pollFailure)
 
     const reason = 'Review publication uncertain. Check GitHub before reconcile --approve.'
     const blocked = {

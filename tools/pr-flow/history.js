@@ -366,6 +366,15 @@ function diagnosticSummary(sources, sinceTime, scope) {
   }
 }
 
+// Tags can overlap. Match whole words in explicit external miss labels only.
+const missTopics = {
+  tests: /^(tests?|coverage|fixtures?)$/,
+  observability: /^(diagnostics?|telemetry|observability|reporting|logging)$/,
+  freshness: /^(cache|stale|refresh|invalidation)$/,
+  recovery: /^(retry|retries|rollback|recovery|offline|timeout)$/,
+  validation: /^validation$/,
+}
+
 export function insights({ repo, org, company, since } = {}) {
   const days = Number(since?.replace(/d$/, '') || 36500)
   check(days > 0, 'Expected --since 30d')
@@ -427,6 +436,8 @@ export function insights({ repo, org, company, since } = {}) {
     comparisons = []
   const reviewModes = Object.create(null),
     evaluation = Object.create(null)
+  const coverage = {}
+  const missTopicsBySource = {}
   const reviewReasons = {},
     deferrals = {}
   for (const row of rows) {
@@ -436,7 +447,17 @@ export function insights({ repo, org, company, since } = {}) {
       if (run.deferred) deferrals[run.deferred] = (deferrals[run.deferred] || 0) + 1
     }
     comparisons.push(...(row.comparisons || []).filter((pair) => !(pair.recordedAt < sinceTime)))
+    const tagged = new Set()
     for (const { source, topic } of row.externalMisses || []) {
+      const words = String(topic).toLowerCase().split(/[^a-z0-9]+/)
+      for (const [category, pattern] of Object.entries(missTopics)) {
+        if (!words.some((word) => pattern.test(word))) continue
+        const tag = source + '/' + category
+        const group = (missTopicsBySource[tag] ??= { occurrences: 0, prs: 0 })
+        group.occurrences++
+        if (!tagged.has(tag)) group.prs++
+        tagged.add(tag)
+      }
       const key = 'miss:' + topic
       misses[key] = (misses[key] || 0) + 1
       const label = source + '/' + topic
@@ -503,6 +524,23 @@ export function insights({ repo, org, company, since } = {}) {
           : m.usage?.cached_input_tokens) || 0
       const tokens = tokenCount(m)
       t.tokens += tokens ?? 0
+      const bucket = [m.provider, m.billing || 'unknown', m.reviewMode || 'other'].join('/')
+      const sample = (coverage[bucket] ??= {
+        runs: 0, modelKnown: 0, costKnown: 0, usageKnown: 0, tokens: 0,
+        measuredPrompts: 0, promptChars: 0, diffChars: 0,
+      })
+      sample.runs++
+      if (m.reportedModel && !m.incompleteModel) sample.modelKnown++
+      if (knownCost && !m.incompleteCost) sample.costKnown++
+      if (tokens !== null && !m.incompleteUsage) {
+        sample.usageKnown++
+        sample.tokens += tokens
+      }
+      if (Number.isFinite(m.promptChars) && Number.isFinite(m.diffChars)) {
+        sample.measuredPrompts++
+        sample.promptChars += m.promptChars
+        sample.diffChars += m.diffChars
+      }
       if (m.evaluation) evaluation[m.evaluation] = (evaluation[m.evaluation] || 0) + 1
       if (m.reviewMode) {
         const mode = (reviewModes[m.reviewMode] ??= {
@@ -595,6 +633,7 @@ export function insights({ repo, org, company, since } = {}) {
     totals,
     openPRs: rows.filter((r) => r.open).length,
     reviewModes,
+    coverage,
     evaluation,
     reviewReasons,
     deferrals,
@@ -602,6 +641,7 @@ export function insights({ repo, org, company, since } = {}) {
     comparisons,
     misses,
     missesBySource,
+    missTopicsBySource,
     recommendations,
   }
 }

@@ -28,7 +28,7 @@ test('retry from completion, cap, reset and keep the original incidents', async 
   t.mock.timers.tick(100000)
   assert.equal(calls, 1)
   finish()
-  for (const [index, delay] of [5, 15, 60, 60, 60, 5].entries()) {
+  for (const [index, delay] of [5, 15, 60, 120, 60, 5].entries()) {
     await new Promise(setImmediate)
     if (index === 4) assert.equal(read(banner), null)
     else assert.equal(read(banner).source, 'worktree-locks')
@@ -41,6 +41,16 @@ test('retry from completion, cap, reset and keep the original incidents', async 
   t.mock.timers.tick(100000)
   assert.equal(calls, 7)
   assert.equal(occurrences(), 6)
+})
+
+test('the same protection failure keeps the original banner timestamp', async () => {
+  const prior = { source: 'worktree-locks', time: 123, message: 'unavailable' }
+  save(banner, prior)
+  await startProtection(async () => {
+    throw Error(prior.message)
+  })()
+  assert.deepEqual(read(banner), prior)
+  assert.equal(occurrences(), 1)
 })
 
 test('first successful pass clears persisted worktree banners only', async () => {
@@ -102,7 +112,7 @@ test('persistent banner removal failures back off to the retry cap', async (t) =
     calls++
   })
   t.after(stop)
-  for (const [index, delay] of [5, 15, 60, 60].entries()) {
+  for (const [index, delay] of [5, 15, 60, 120, 300, 300].entries()) {
     await new Promise(setImmediate)
     t.mock.timers.tick(delay * 1000 - 1)
     assert.equal(calls, index + 1)
@@ -110,8 +120,8 @@ test('persistent banner removal failures back off to the retry cap', async (t) =
     assert.equal(calls, index + 2)
   }
   await stop()
-  assert.equal(removalAttempts, 5)
-  assert.equal(occurrences(), 5)
+  assert.equal(removalAttempts, 7)
+  assert.equal(occurrences(), 7)
 })
 
 test('a daemon stop request ends retries even after the marker is removed', async (t) => {

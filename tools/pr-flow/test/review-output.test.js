@@ -27,10 +27,11 @@ const count=fs.existsSync(log)?fs.readFileSync(log,'utf8').trim().split('\\n').l
 const flag=name==='claude'?'--json-schema':'--output-schema'
 const schema=args.includes(flag)?args[args.indexOf(flag)+1]:null
 const shape=schema?JSON.parse(name==='claude'?schema:fs.readFileSync(schema,'utf8')):null
-fs.appendFileSync(log, JSON.stringify({schema:shape?.required,strict:prompt.includes('STRICT JSON')})+'\\n')
+fs.appendFileSync(log, JSON.stringify({compact:args.includes('--strict-mcp-config')&&args.includes('--disable-slash-commands'),schema:shape?.required,strict:prompt.includes('STRICT JSON')})+'\\n')
 if(name==='codex'){
  if(process.env.FLOW_TEST_CONFLICT)console.log(JSON.stringify({type:'turn.started',model:'other'}))
- console.log(JSON.stringify({model_slug:'codex-real',total_cost_usd:0,item:{type:'agent_message',text:'{"findings":[]}'}}))
+ if(process.env.FLOW_TEST_NESTED) console.log(JSON.stringify({type:'turn.completed',response:{model_slug:'nested',total_cost_usd:0.01,usage:{input_tokens:13,output_tokens:2}},item:{type:'agent_message',text:'{"findings":[]}'}}))
+ else console.log(JSON.stringify({model_slug:'codex-real',total_cost_usd:0,item:{type:'agent_message',text:'{"findings":[]}'}}))
 }else{
  const messages=JSON.parse(fs.readFileSync(root+'/responses.json','utf8'))
  const out=messages[Math.min(count,messages.length-1)]
@@ -41,6 +42,9 @@ if(name==='codex'){
   )
 }
 function invoke(...responses) {
+  return runReview(false, ...responses)
+}
+function runReview(incremental, ...responses) {
   for (const name of ['claude', 'codex']) fs.rmSync(path.join(home, name + '.log'), { force: true })
   fs.writeFileSync(home + '/responses.json', JSON.stringify(responses))
   const c = structuredClone(defaults)
@@ -50,7 +54,7 @@ function invoke(...responses) {
     engineering: { provider: 'claude', model: 'test-opus' },
     architecture: { provider: 'codex' },
   }
-  return review({ key: 'fixture', c }, '+change', 'PRIVATE_INTENT')
+  return review({ key: 'fixture', c, incremental }, '+change', 'PRIVATE_INTENT')
 }
 const calls = (name) =>
   fs
@@ -328,4 +332,28 @@ test('triage retries with a safe reason and records it without the private path'
   assert.equal(genericEntry.recovered, true)
   assert.equal(Object.hasOwn(genericEntry, 'reason'), false)
   assert.doesNotMatch(JSON.stringify(genericEntry), /private-validator-marker/)
+})
+
+test('delta Claude reviews exclude user tools and skills and record context sizes', async () => {
+  const report = await runReview(true, valid)
+  assert.equal(calls('claude')[0].compact, true)
+  assert.equal(calls('codex')[0].compact, false)
+  const metric = report.metrics[0]
+  assert.equal(metric.diffChars, 7)
+  assert.ok(metric.promptChars > metric.diffChars)
+  assert.equal(metric.billing, 'subscription')
+  await invoke(valid)
+  assert.equal(calls('claude')[0].compact, false)
+})
+
+test('nested Codex usage is attributed and mixed Claude models stay unknown', async (t) => {
+  process.env.FLOW_TEST_NESTED = '1'
+  t.after(() => delete process.env.FLOW_TEST_NESTED)
+  const { metrics: [claude, codex] } = await invoke({
+    result: valid, model: 'opus', modelUsage: { first: {}, second: {} },
+  })
+  assert.equal(claude.reportedModel, undefined)
+  assert.equal(codex.reportedModel, 'nested')
+  assert.equal(codex.cost, 0.01)
+  assert.equal(codex.usage.input_tokens, 13)
 })
