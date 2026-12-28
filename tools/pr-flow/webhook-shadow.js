@@ -270,11 +270,16 @@ function observeRepo(repo, start) {
     retryAt = 0
   const log = (kind, fields) => record(repo, kind, fields)
   function point(number, kind, topic, id) {
-    if (id)
-      log(kind, {
-        topic,
-        key: hash(JSON.stringify([prs.get(number).session, number, topic, id])),
-      })
+    if (!id) return
+    const pr = prs.get(number)
+    if (pr.pilot) {
+      if (kind === 'hook') pr.pending = true
+      return
+    }
+    log(kind, {
+      topic,
+      key: hash(JSON.stringify([pr.session, number, topic, id])),
+    })
   }
   function expireCandidate(pr) {
     if (pr.candidate?.expires <= Date.now()) pr.candidate = undefined
@@ -297,13 +302,14 @@ function observeRepo(repo, start) {
         if (pr.head === sha) pr.ciSignal = Symbol()
         else if (pr.candidate?.sha === sha) pr.candidate.signal = Symbol()
         else continue
-        log('ciSignal')
+        if (pr.pilot) pr.pending = true
+        else log('ciSignal')
       }
       return
     }
     const number = body.pull_request?.number ?? body.issue?.number
     const pr = prs.get(number)
-    if (!pr?.baseline || pr.generation > started) return
+    if (!(pr?.pilot || pr?.baseline) || pr.generation > started) return
     if (event === 'pull_request') {
       if (action === 'synchronize') {
         expireCandidate(pr)
@@ -322,11 +328,16 @@ function observeRepo(repo, start) {
     }
   }
   return {
-    sync(numbers) {
-      for (const n of prs.keys()) if (!numbers.has(n)) prs.delete(n)
-      for (const n of numbers)
-        if (!prs.has(n))
-          prs.set(n, { generation: ++generation, session: randomBytes(16).toString('hex') })
+    sync(heads, pilot) {
+      for (const n of prs.keys()) if (!heads.has(n)) prs.delete(n)
+      for (const [n, head] of heads)
+        if (prs.get(n)?.pilot !== (n === pilot))
+          prs.set(n, {
+            pilot: n === pilot,
+            head: n === pilot ? head : undefined,
+            generation: ++generation,
+            session: randomBytes(16).toString('hex'),
+          })
       if (stop || Date.now() < retryAt) return
       log('start')
       const started = Date.now()
@@ -346,15 +357,30 @@ function observeRepo(repo, start) {
       prs.clear()
       stop?.()
     },
-    begin(number) {
+    due(number) {
+      const pr = prs.get(number)
+      return !!pr?.pending && Date.now() >= (pr.nextEarly ?? 0)
+    },
+    begin(number, early) {
       const pr = prs.get(number)
       if (!pr) return
+      // Consume before the read so deliveries during it can request another snapshot.
+      pr.pending = false
+      if (early) {
+        pr.nextEarly = Date.now() + 5000
+        log('earlyRead')
+      }
       // Token identity distinguishes signals arriving during this read, even in the same millisecond.
       const before = pr.ciSignal
       return (snapshot, raw) => {
         if (pr !== prs.get(number)) return
         if (snapshot.closed) {
           if (pr.baseline) point(number, 'poll', 'closed', snapshot.head)
+          return
+        }
+        if (pr.pilot) {
+          pr.head = snapshot.head
+          if (pr.candidate?.sha === snapshot.head) pr.candidate = undefined
           return
         }
         const comments = new Set()
@@ -406,17 +432,18 @@ export function webhookShadow(start = forward) {
       for (const p of active) {
         if (p.paused || typeof p.repo !== 'string') continue
         const repo = p.repo.toLowerCase()
-        if (!wanted.has(repo)) wanted.set(repo, new Set())
-        wanted.get(repo).add(p.number)
+        if (!wanted.has(repo)) wanted.set(repo, new Map())
+        wanted.get(repo).set(p.number, p.snapshot?.head)
       }
-      for (const [repo, numbers] of wanted) {
+      for (const [repo, heads] of wanted) {
         try {
-          if (!config(repo).watcher.webhook_shadow) {
+          const watcher = config(repo).watcher
+          if (!watcher.webhook_shadow) {
             wanted.delete(repo)
             continue
           }
           if (!repos.has(repo)) repos.set(repo, observeRepo(repo, start))
-          repos.get(repo).sync(numbers)
+          repos.get(repo).sync(heads, watcher.webhook_refresh_pr)
         } catch {
           wanted.delete(repo)
         }
@@ -434,9 +461,12 @@ export function webhookShadow(start = forward) {
       reportLoss()
       await warning
     },
-    begin(p) {
+    due(p) {
+      return repos.get(p.repo.toLowerCase())?.due(p.number)
+    },
+    begin(p, early = false) {
       if (typeof p.repo !== 'string') return
-      const finish = repos.get(p.repo.toLowerCase())?.begin(p.number)
+      const finish = repos.get(p.repo.toLowerCase())?.begin(p.number, early)
       if (!finish) return
       return (snapshot, raw) => {
         try {
@@ -509,6 +539,7 @@ export function shadowInsights(since, include, now = Date.now()) {
   const window = 300000
   const summary = {
     starts: 0,
+    earlyReads: 0,
     capacityRejections: 0,
     truncated: false,
     deliveries: 0,
@@ -541,6 +572,7 @@ export function shadowInsights(since, include, now = Date.now()) {
   const leads = new Map()
   const counters = {
     start: 'starts',
+    earlyRead: 'earlyReads',
     capacityRejection: 'capacityRejections',
     delivery: 'deliveries',
     disconnect: 'disconnects',

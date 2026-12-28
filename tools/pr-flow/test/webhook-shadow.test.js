@@ -171,6 +171,7 @@ test('loopback accepts signed events only and shuts down its forwarder', async (
   enable(true)
   const old = process.env.PATH
   process.env.PATH = home + ':' + old
+  setConfig('watcher.webhook_refresh_pr', '42', repo)
   const shadow = webhookShadow()
   t.after(() => {
     shadow.sync([])
@@ -270,7 +271,23 @@ setInterval(()=>{},1000)
   assert.equal(response.statusCode, 204)
   await shadow.flush()
   assert.equal(stats().topics.head, undefined)
+  assert.equal(shadow.due(p), false)
+  const deliver = (key) =>
+    fetch(url, {
+      method: 'POST',
+      body: push,
+      headers: {
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', key).update(push).digest('hex'),
+        'x-github-delivery': 'push',
+        'x-github-event': 'pull_request',
+      },
+    })
+  assert.equal((await deliver('bad')).status, 403)
+  assert.equal(shadow.due(p), false)
+  assert.equal((await deliver(secret)).status, 204)
+  assert.equal(shadow.due(p), true)
   shadow.sync([])
+  await shadow.flush()
   assert.equal(await until('stopped'), 'yes')
   await assert.rejects(fetch(url))
 })
@@ -304,15 +321,75 @@ test('a late hook matches a poll, a stale one does not, and invalid lines are is
   assert.equal(s.unreadable, 1)
 })
 
-for (const missing of [true, false])
+test('pilot is repository-only and requires a PR number or zero', () => {
+  const name = 'watcher.webhook_refresh_pr'
+  assert.throws(() => setConfig(name, '42'), /--repo/)
+  for (const value of ['-1', '1.2', 'true', 'null', '"42"'])
+    assert.throws(() => setConfig(name, value, repo), /Invalid watcher/)
+  assert.equal(setConfig(name, '42', repo).watcher.webhook_refresh_pr, 42)
+  assert.equal(setConfig(name, '0', repo).watcher.webhook_refresh_pr, 0)
+})
+
+test('pilot isolates passive samples and retains deliveries during a read', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  enable(true)
+  setConfig('watcher.webhook_refresh_pr', '42', repo)
+  let send
+  const shadow = webhookShadow((name, accept) => {
+    send = accept
+    return () => {}
+  })
+  const sibling = { ...p, number: 43 }
+  shadow.sync([{ ...p, snapshot: initial }, sibling])
+  shadow.begin(sibling)(initial, raw)
+  send('status', { ...header, sha: 'stale' }, 'stale')
+  assert.equal(shadow.due(p), false)
+  send('status', { ...header, sha: 'old' }, 'ci')
+  assert.equal(shadow.due(p), true)
+  assert.equal(shadow.due(sibling), false)
+  const finish = shadow.begin(p, true)
+  send('status', { ...header, sha: 'old' }, 'ci')
+  assert.equal(shadow.due(p), false)
+  send(
+    'pull_request_review',
+    { ...header, action: 'submitted', review: { node_id: 'r' } },
+    'review',
+  )
+  finish(initial, raw)
+  assert.equal(shadow.due(p), false)
+  t.mock.timers.tick(5000)
+  assert.equal(shadow.due(p), true)
+  shadow.sync([{ ...p, paused: true }, sibling])
+  shadow.sync([p, sibling])
+  assert.equal(shadow.due(p), false)
+  send('pull_request', { ...header, action: 'synchronize' }, 'fresh')
+  assert.equal(shadow.due(p), true)
+  setConfig('watcher.webhook_refresh_pr', '0', repo)
+  shadow.sync([p, sibling])
+  assert.equal(shadow.due(p), false)
+  shadow.sync([])
+  await shadow.flush()
+  assert.equal(stats().snapshots, 1)
+  assert.equal(stats().ciSignals, 1)
+  assert.deepEqual(stats().topics, {})
+})
+
+for (const [missing, pilot] of [
+  [true, false],
+  [false, false],
+  [false, true],
+])
   test(
     missing
       ? 'a missing extension cannot stop polling'
-      : 'a webhook never advances the polling deadline or changes the tracked job',
+      : pilot
+        ? 'pilot coalesces bursts and respects retry, pause and cooldown before reading GitHub'
+        : 'shadow mode never advances the polling deadline or changes the tracked job',
     async (t) => {
       const { tickOne, persist, jobFile } = await import('../watcher.js')
       const { read, save } = await import('../store.js')
       enable(true)
+      if (pilot) setConfig('watcher.webhook_refresh_pr', '42', repo)
       const old = process.env.PATH
       process.env.PATH = home + ':' + old
       t.after(() => {
@@ -381,6 +458,34 @@ console.log(fs.readFileSync(home+'/response','utf8'))
       assert.equal(before.snapshot.head, 'old')
       respond('new')
       if (!missing) send('pull_request', { ...header, action: 'synchronize' }, 'notification')
+      if (pilot) {
+        send('status', { ...header, sha: 'new' }, 'candidate')
+        for (const wait of [
+          { paused: true },
+          { pollRetry: true },
+          { readRetry: true },
+          { writeWait: true, reviewDraft: { delivery: { nextAt: Date.now() + 60000 } } },
+        ]) {
+          save(file, { ...before, ...wait })
+          await tickOne(key, false, observer)
+          assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'x')
+        }
+        save(file, before)
+        respond('authoritative')
+        await tickOne(key, false, observer)
+        assert.equal(read(file).snapshot.head, 'authoritative')
+        assert.equal(observer.due(p), false)
+        await tickOne(key, false, observer)
+        assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'xx')
+        await observer.flush()
+        assert.equal(stats().earlyReads, 1)
+        save(file, { ...read(file), last: 0 })
+        await tickOne(key, false, observer)
+        assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'xxx')
+        await observer.flush()
+        assert.equal(stats().earlyReads, 1)
+        return
+      }
       await tickOne(key, false, observer)
       assert.deepEqual(read(file), before)
       assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'x')
