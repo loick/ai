@@ -767,8 +767,9 @@ async function pollPR(key, manual, shadow) {
     const saveNow = () => persist(p)
     try {
       if (!cooling) delete p.writeWait
-      const s = await snapshot(p, undefined, shadow && ((result, raw) => shadow.poll(p, result, raw)))
-      if (s.closed) shadow?.poll(p, s)
+      const observe = shadow?.begin(p)
+      const s = await snapshot(p, undefined, observe)
+      if (s.closed) observe?.(s)
       p.synced = Date.now()
       delete p.readRetry
       delete p.pollRetry
@@ -1096,6 +1097,7 @@ export async function serve() {
   } finally {
     shadow.sync([])
     await Promise.allSettled([...pending.values(), stopProtection?.()])
+    await shadow.flush()
     await flushing
     await flushHistory().catch(report)
     fs.rmSync(daemon, { force: true })

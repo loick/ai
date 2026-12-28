@@ -1,3 +1,6 @@
+import { once } from 'node:events'
+import { request } from 'node:http'
+import { spawn } from 'node:child_process'
 import { test, after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -15,7 +18,11 @@ const repo = 'org/repo'
 const p = { repo, number: 42 }
 const pr = { number: p.number, head: { sha: 'new' } }
 const header = { repository: { full_name: repo }, pull_request: pr }
-const raw = { comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes: [] } }
+const raw = {
+  comments: { nodes: [] },
+  reviews: { nodes: [] },
+  reviewThreads: { nodes: [] },
+}
 const initial = { head: 'old', ci: 'PENDING', ciRunning: true }
 const enable = (flag) => setConfig('watcher.webhook_shadow', String(flag), repo)
 const stats = () => insights({ repo }).webhookShadow
@@ -24,14 +31,16 @@ beforeEach(() => {
   fs.mkdirSync(home)
 })
 
-test('opt-in per repo, one forwarder, retry delay and shutdown on disable or last unwatch', (t) => {
+test('opt-in per repo, one forwarder, retry delay and shutdown on disable or last unwatch', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   let starts = 0,
     stops = 0,
-    fail
+    fail,
+    send
   const shadow = webhookShadow((name, accept, onFail) => {
     assert.equal(name, repo)
     starts++
+    send = accept
     fail = onFail
     return () => stops++
   })
@@ -44,6 +53,7 @@ test('opt-in per repo, one forwarder, retry delay and shutdown on disable or las
   shadow.sync(active)
   shadow.sync(active)
   assert.equal(starts, 1)
+  send('ping', header, 'one')
   fail()
   t.mock.timers.tick(14999)
   shadow.sync(active)
@@ -51,7 +61,16 @@ test('opt-in per repo, one forwarder, retry delay and shutdown on disable or las
   t.mock.timers.tick(1)
   shadow.sync(active)
   assert.equal(starts, 2)
-  assert.equal(stats().disconnects, 1)
+  send('ping', header, 'two')
+  fail()
+  t.mock.timers.tick(15000)
+  shadow.sync(active)
+  assert.equal(starts, 2)
+  t.mock.timers.tick(15000)
+  shadow.sync(active)
+  assert.equal(starts, 3)
+  await shadow.flush()
+  assert.equal(stats().disconnects, 2)
   enable(false)
   shadow.sync(active)
   assert.equal(stops, 1)
@@ -59,9 +78,10 @@ test('opt-in per repo, one forwarder, retry delay and shutdown on disable or las
   shadow.sync(active)
   shadow.sync([])
   assert.equal(stops, 2)
+  await shadow.flush()
 })
 
-test('match both arrival orders, deduplicate deliveries, isolate CI signals and scope local data', (t) => {
+test('match both arrival orders, deduplicate deliveries, isolate CI signals and scope local data', async (t) => {
   const now = Date.now()
   t.mock.timers.enable({ apis: ['Date'], now })
   enable(true)
@@ -71,14 +91,20 @@ test('match both arrival orders, deduplicate deliveries, isolate CI signals and 
     return () => {}
   })
   shadow.sync([p])
-  shadow.poll(p, initial, {
+  shadow.begin(p)(initial, {
     ...raw,
-    reviewThreads: { nodes: [{ id: 'thread', isResolved: false, comments: { nodes: [] } }] },
+    reviewThreads: {
+      nodes: [{ id: 'thread', isResolved: false, comments: { nodes: [] } }],
+    },
   })
   const push = { ...header, action: 'synchronize' }
   send('pull_request', push, 'delivery1')
   send('pull_request', push, 'delivery1')
-  send('pull_request', { ...push, pull_request: { number: 88 } }, 'ignore')
+  send(
+    'pull_request',
+    { ...push, pull_request: { number: 88, head: { sha: 'outside' } } },
+    'ignore',
+  )
   send('pull_request', { ...push, repository: { full_name: 'org/other' } }, 'other')
   send('check_run', { ...header, action: 'completed', check_run: { head_sha: 'old' } }, 'ci')
   send('status', { ...header, sha: 'unrelated' }, 'stale')
@@ -87,10 +113,12 @@ test('match both arrival orders, deduplicate deliveries, isolate CI signals and 
     ...raw,
     comments: { nodes: [{ id: 'private-id', body: 'private-text' }] },
     reviews: { nodes: [{ id: 'review1', state: 'COMMENTED' }] },
-    reviewThreads: { nodes: [{ id: 'thread', isResolved: true, comments: { nodes: [] } }] },
+    reviewThreads: {
+      nodes: [{ id: 'thread', isResolved: true, comments: { nodes: [] } }],
+    },
   }
-  shadow.poll(p, { ...initial, ci: 'SUCCESS', ciRunning: false }, updated)
-  shadow.poll(p, { ...initial, head: 'new' }, updated)
+  shadow.begin(p)({ ...initial, ci: 'SUCCESS', ciRunning: false }, updated)
+  shadow.begin(p)({ ...initial, head: 'new' }, updated)
   t.mock.timers.tick(100)
   send(
     'issue_comment',
@@ -112,6 +140,7 @@ test('match both arrival orders, deduplicate deliveries, isolate CI signals and 
     { ...header, action: 'created', comment: { node_id: 'unseen' } },
     'delivery4',
   )
+  await shadow.flush()
   const s = stats()
   assert.equal(s.snapshots, 3)
   assert.equal(s.duplicates, 1)
@@ -146,8 +175,13 @@ test('loopback accepts signed events only and shuts down its forwarder', async (
     home + '/gh',
     `#!/usr/bin/env node
 const fs=require('node:fs'),args=process.argv.slice(2)
-fs.writeFileSync(process.env.PR_FLOW_HOME+'/args',JSON.stringify(args))
-process.on('SIGTERM',()=>{fs.writeFileSync(process.env.PR_FLOW_HOME+'/stopped','yes');process.exit()})
+function publish(file, text) {
+ const path = process.env.PR_FLOW_HOME+'/'+file
+ fs.writeFileSync(path+'.tmp',text)
+ fs.renameSync(path+'.tmp',path)
+}
+process.on('SIGTERM',()=>{publish('stopped','yes');process.exit()})
+publish('args',JSON.stringify(args))
 setInterval(()=>{},1000)
 `,
     { mode: 0o700 },
@@ -173,8 +207,32 @@ setInterval(()=>{},1000)
         'x-github-event': 'ping',
       },
     })
+  const stalled = []
+  for (let i = 0; i < 4; i++) {
+    const req = request(url, {
+      method: 'POST',
+      headers: {
+        Expect: '100-continue',
+        'x-hub-signature-256': 'sha256=' + '0'.repeat(64),
+        'x-github-delivery': 'stalled',
+      },
+    })
+    stalled.push(req)
+    req.flushHeaders()
+    await once(req, 'continue')
+  }
+  assert.equal((await post(secret)).status, 503)
+  await Promise.all(
+    stalled.map(async (req) => {
+      req.end(body)
+      const [response] = await once(req, 'response')
+      response.resume()
+      assert.equal(response.statusCode, 403)
+    }),
+  )
   assert.equal((await post('incorrect')).status, 403)
   assert.equal((await post(secret)).status, 204)
+  await shadow.flush()
   assert.equal(stats().pings, 1)
   assert.equal(stats().deliveries, 1)
   shadow.sync([])
@@ -182,7 +240,7 @@ setInterval(()=>{},1000)
   await assert.rejects(fetch(url))
 })
 
-test('a late hook matches a poll, a stale one does not, and invalid lines are isolated', (t) => {
+test('a late hook matches a poll, a stale one does not, and invalid lines are isolated', async (t) => {
   const now = Date.now()
   t.mock.timers.enable({ apis: ['Date'], now })
   enable(true)
@@ -192,13 +250,14 @@ test('a late hook matches a poll, a stale one does not, and invalid lines are is
     return () => {}
   })
   shadow.sync([p])
-  shadow.poll(p, initial, raw)
-  shadow.poll(p, { ...initial, head: 'new' }, raw)
+  shadow.begin(p)(initial, raw)
+  shadow.begin(p)({ ...initial, head: 'new' }, raw)
   t.mock.timers.tick(300001)
   send('pull_request', { ...header, action: 'synchronize' }, 'late')
-  shadow.poll(p, { closed: 'MERGED', head: 'new' })
+  shadow.begin(p)({ closed: 'MERGED', head: 'new' })
   t.mock.timers.tick(1000)
   send('pull_request', { ...header, action: 'closed' }, 'closed')
+  await shadow.flush()
   fs.appendFileSync(
     state + '/webhook-shadow/' + new Date(now).toISOString().slice(0, 10) + '.jsonl',
     '{bad\n',
@@ -210,94 +269,208 @@ test('a late hook matches a poll, a stale one does not, and invalid lines are is
   assert.equal(s.unreadable, 1)
 })
 
-test('a missing extension cannot stop polling', async (t) => {
-  enable(true)
-  const old = process.env.PATH
-  process.env.PATH = home
-  const shadow = webhookShadow()
-  t.after(() => {
-    shadow.sync([])
-    process.env.PATH = old
-  })
-  shadow.sync([p])
-  for (let i = 0; i < 100 && !stats().disconnects; i++) await sleep(20)
-  assert.equal(stats().disconnects, 1)
-  shadow.poll(p, initial, raw)
-  shadow.poll(p, { ...initial, head: 'new' }, raw)
-  assert.equal(stats().topics.head.pending, 1)
-})
-
-test('a webhook never advances the polling deadline or changes the tracked job', async (t) => {
-  const { tickOne, persist, jobFile } = await import('../watcher.js')
-  const { read, save } = await import('../store.js')
-  enable(true)
-  const old = process.env.PATH
-  process.env.PATH = home + ':' + old
-  t.after(() => {
-    process.env.PATH = old
-  })
-  fs.writeFileSync(
-    home + '/gh',
-    `#!/usr/bin/env node
+for (const missing of [true, false])
+  test(
+    missing
+      ? 'a missing extension cannot stop polling'
+      : 'a webhook never advances the polling deadline or changes the tracked job',
+    async (t) => {
+      const { tickOne, persist, jobFile } = await import('../watcher.js')
+      const { read, save } = await import('../store.js')
+      enable(true)
+      const old = process.env.PATH
+      process.env.PATH = home + ':' + old
+      t.after(() => {
+        process.env.PATH = old
+      })
+      fs.writeFileSync(
+        home + '/gh',
+        `#!/usr/bin/env node
 const fs=require('node:fs'),home=process.env.PR_FLOW_HOME
+if(process.argv[2]==='webhook')process.exit(1)
 fs.appendFileSync(home+'/calls','x')
 console.log(fs.readFileSync(home+'/response','utf8'))
 `,
-    { mode: 0o700 },
-  )
-  const key = repo + '#42',
-    file = jobFile(key)
-  const job = {
-    ...p,
-    key,
-    root: home,
-    status: 'needs-attention',
-    block: 'manual',
-    seen: [],
-    requests: [],
-    findings: [],
-  }
-  const group = { nodes: [], totalCount: 0 }
-  const respond = (headRefOid) =>
-    save(home + '/response', {
-      data: {
-        viewer: { login: 'me' },
-        repository: {
-          pullRequest: {
-            state: 'OPEN',
-            author: { login: 'me' },
-            headRefOid,
-            baseRefOid: 'base',
-            headRefName: 'topic',
-            baseRefName: 'main',
-            comments: group,
-            reviews: group,
-            reviewThreads: group,
-            commits: group,
+        { mode: 0o700 },
+      )
+      const key = repo + '#42',
+        file = jobFile(key)
+      const job = {
+        ...p,
+        key,
+        root: home,
+        status: 'needs-attention',
+        block: 'manual',
+        seen: [],
+        requests: [],
+        findings: [],
+      }
+      const group = { nodes: [], totalCount: 0 }
+      const respond = (headRefOid) =>
+        save(home + '/response', {
+          data: {
+            viewer: { login: 'me' },
+            repository: {
+              pullRequest: {
+                state: 'OPEN',
+                author: { login: 'me' },
+                headRefOid,
+                baseRefOid: 'base',
+                headRefName: 'topic',
+                baseRefName: 'main',
+                comments: group,
+                reviews: group,
+                reviewThreads: group,
+                commits: group,
+              },
+            },
           },
-        },
-      },
-    })
+        })
+      let send
+      const shadow = webhookShadow((name, accept) => {
+        send = accept
+        return () => {}
+      })
+      const observer = missing ? webhookShadow() : shadow
+      t.after(() => observer.sync([]))
+      observer.sync([job])
+      if (missing) {
+        for (let i = 0; i < 150 && !stats().disconnects; i++) await sleep(20)
+        assert.equal(stats().disconnects, 1)
+      }
+      respond('old')
+      persist(job)
+      await tickOne(key, false, observer)
+      const before = read(file)
+      assert.equal(before.snapshot.head, 'old')
+      respond('new')
+      if (!missing) send('pull_request', { ...header, action: 'synchronize' }, 'notification')
+      await tickOne(key, false, observer)
+      assert.deepEqual(read(file), before)
+      assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'x')
+      save(file, { ...before, last: 0 })
+      await tickOne(key, false, observer)
+      assert.equal(read(file).snapshot.head, 'new')
+      assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'xx')
+      await observer.flush()
+      assert.equal(stats().topics.head.hookFirst, missing ? 0 : 1)
+      shadow.sync([])
+    },
+  )
+
+test('CI signals survive an in-flight read and a confirmed push, and are consumed once', async () => {
+  enable(true)
   let send
   const shadow = webhookShadow((name, accept) => {
     send = accept
     return () => {}
   })
-  shadow.sync([job])
-  respond('old')
-  persist(job)
-  await tickOne(key, false, shadow)
-  const before = read(file)
-  assert.equal(before.snapshot.head, 'old')
-  respond('new')
-  send('pull_request', { ...header, action: 'synchronize' }, 'notification')
-  await tickOne(key, false, shadow)
-  assert.deepEqual(read(file), before)
-  assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'x')
-  save(file, { ...before, last: 0 })
-  await tickOne(key, false, shadow)
-  assert.equal(read(file).snapshot.head, 'new')
-  assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'xx')
-  assert.equal(stats().topics.head.hookFirst, 1)
+  shadow.sync([p])
+  const next = { ...initial, ci: 'SUCCESS' }
+  shadow.begin(p)(initial, raw)
+  shadow.begin(p)(next, raw)
+  send('status', { ...header, sha: 'unrelated' }, '1')
+  shadow.begin(p)(initial, raw)
+  const finish = shadow.begin(p)
+  send('status', { ...header, sha: 'old' }, '2')
+  finish(initial, raw)
+  shadow.begin(p)(next, raw)
+  shadow.begin(p)(initial, raw)
+  send('pull_request', { ...header, action: 'synchronize' }, '3')
+  send('status', { ...header, sha: 'new' }, '4')
+  shadow.begin(p)({ ...next, head: 'new' }, raw)
+  shadow.begin(p)({ ...initial, head: 'new' }, raw)
+  await shadow.flush()
+  const s = stats()
+  assert.equal(s.ciChanges, 5)
+  assert.equal(s.ciSignals, 2)
+  assert.equal(s.ciChangesWithSignal, 2)
+})
+
+test('restarting a watch invalidates outstanding reads and unmatched observations', async () => {
+  enable(true)
+  let send
+  const shadow = webhookShadow((name, accept) => {
+    send = accept
+    return () => {}
+  })
+  shadow.sync([p])
+  shadow.begin(p)(initial, raw)
+  send('pull_request', { ...header, action: 'synchronize' }, '1')
+  const stale = shadow.begin(p)
   shadow.sync([])
+  shadow.sync([p])
+  stale(initial, raw)
+  shadow.begin(p)(initial, raw)
+  stale({ closed: true, head: 'old' })
+  shadow.begin(p)({ ...initial, head: 'new' }, raw)
+  await shadow.flush()
+  const s = stats()
+  assert.equal(s.snapshots, 3)
+  assert.equal(s.topics.closed, undefined)
+  assert.equal(s.topics.head.pending, 2)
+})
+
+for (const crash of [true, false])
+  test('extension stops after ' + (crash ? 'daemon crash' : 'wrapper exit'), async (t) => {
+    enable(true)
+    fs.writeFileSync(
+      home + '/gh',
+      `#!/bin/sh
+  node "$PR_FLOW_HOME/extension.cjs" &
+  ${crash ? 'wait' : 'while [ ! -f "$PR_FLOW_HOME/ready" ]; do sleep 0.02; done'}
+  `,
+      { mode: 0o700 },
+    )
+    fs.writeFileSync(
+      home + '/extension.cjs',
+      `
+    const fs=require('node:fs'), home=process.env.PR_FLOW_HOME
+    process.on('SIGTERM',()=>{fs.writeFileSync(home+'/done',''); process.exit()})
+    fs.writeFileSync(home+'/ready','')
+    setInterval(()=>{},1000)
+  `,
+    )
+    const daemon = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `
+    import {webhookShadow} from '${new URL('../webhook-shadow.js', import.meta.url)}'
+    webhookShadow().sync([${JSON.stringify(p)}])
+    setInterval(()=>{},1000)
+  `,
+      ],
+      { env: { ...process.env, PATH: home + ':' + process.env.PATH } },
+    )
+    t.after(() => daemon.kill())
+    async function waitFor(name) {
+      for (let i = 0; i < 200 && !fs.existsSync(home + '/' + name); i++) await sleep(20)
+      assert.ok(fs.existsSync(home + '/' + name), name)
+    }
+    await waitFor('ready')
+    if (crash) daemon.kill('SIGKILL')
+    await waitFor('done')
+  })
+
+test('failed writes report losses independently and recover across rotation', async () => {
+  enable(true)
+  const shadow = webhookShadow(() => () => {})
+  const dir = state + '/webhook-shadow'
+  fs.mkdirSync(state, { recursive: true })
+  fs.writeFileSync(dir, '')
+  shadow.sync([p])
+  await shadow.flush()
+  assert.equal(JSON.parse(fs.readFileSync(state + '/webhook-shadow-loss.json')).dropped, 1)
+  fs.unlinkSync(dir)
+  shadow.begin(p)(initial, raw)
+  await shadow.flush()
+  const path = dir + '/' + fs.readdirSync(dir)[0]
+  fs.truncateSync(path, 8 * 1024 * 1024)
+  shadow.begin(p)(initial, raw)
+  await shadow.flush()
+  assert.equal(fs.readdirSync(dir).length, 2)
+  assert.equal(stats().snapshots, 2)
+  assert.equal(stats().unreadable, 1)
 })
