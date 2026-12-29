@@ -293,6 +293,8 @@ for (const phase of [
   'idle',
   'busy drain',
   'unverified isolation',
+  'transient isolation failure',
+  'manual daemon',
   'warning write failure',
   'interrupted controller',
 ]) {
@@ -330,7 +332,11 @@ for (const phase of [
         const phase = process.env.SCENARIO
         const bin = process.argv[1]
         if (phase === 'history error reporting' && bin === 'git') process.exit(1)
-        process.on('SIGTERM', () => {})
+        process.on('SIGTERM', () => {
+          if (phase !== 'PR discovery') return
+          fs.writeFileSync(home + '/cleaned', '')
+          process.exit(0)
+        })
         if (phase === 'PR discovery') {
           require('child_process').spawn(process.execPath, ['-e',
             "process.on('SIGTERM', () => {}); require('fs').writeFileSync(process.env.PR_FLOW_HOME + '/descendant', String(process.pid)); setTimeout(() => {}, 15000)"
@@ -351,10 +357,12 @@ for (const phase of [
           rename(src, dest)
         }
       }
-      if (phase === 'unverified isolation') {
+      if (phase === 'unverified isolation' || phase === 'transient isolation failure') {
         const inspect = cp.spawnSync
         cp.spawnSync = (bin, args, options) => {
           if (!args.includes('pgid=')) return inspect(bin, args, options)
+          if (phase === 'transient isolation failure' && fs.existsSync(home + '/unverified'))
+            return inspect(bin, args, options)
           fs.writeFileSync(home + '/unverified', '')
           return { stdout: process.pid + ' S', status: 0 }
         }
@@ -372,11 +380,13 @@ for (const phase of [
       env,
       detached: true,
       timeout: 15000,
-      stdio: 'ignore',
+      stdio: phase === 'manual daemon' ? 'ignore' : ['ignore', 'ignore', 'ignore', 'ipc'],
     })
+    if (watcher.connected) watcher.send({ detachedWatcher: watcher.pid }, () => watcher.disconnect())
     const exited = once(watcher, 'exit')
     await ready(watcher.pid)
-    const graceful = ['idle', 'busy drain', 'unverified isolation'].includes(phase)
+    const unsafe = ['manual daemon', 'unverified isolation'].includes(phase)
+    const graceful = unsafe || ['idle', 'busy drain'].includes(phase)
     const restart = phase === 'PR discovery'
     const marker =
       home + (['acme/demo#42', 'history error reporting'].includes(phase) ? '/blocked-gh' : '/blocked-git')
@@ -396,9 +406,14 @@ for (const phase of [
       assert.ok(fs.existsSync(warning))
     }
     const result = command(restart ? 'restart' : 'stop')
-    if (phase === 'busy drain' || phase === 'unverified isolation') {
-      const signal = phase === 'busy drain' ? '/draining' : '/unverified'
-      await until(() => fs.existsSync(home + signal))
+    if (phase === 'busy drain' || unsafe) {
+      if (unsafe) {
+        let diagnostic = ''
+        result.child.stderr.on('data', (data) => {
+          diagnostic += data
+        })
+        await until(() => diagnostic.includes('Cannot verify watcher isolation'))
+      } else await until(() => fs.existsSync(home + '/draining'))
       assert.equal(JSON.parse(fs.readFileSync(daemon)).pid, watcher.pid)
       fs.writeFileSync(home + '/finish', '')
     }
@@ -408,13 +423,18 @@ for (const phase of [
     else assert.equal(stdout.trim(), 'Stopped')
     assert.ok(!fs.existsSync(warning))
     if (graceful) {
-      assert.equal(stderr, '')
+      if (unsafe) assert.match(stderr, /Cannot verify watcher isolation/)
+      else assert.equal(stderr, '')
       assert.equal(code, 0)
       assert.ok(!fs.existsSync(daemon))
     } else {
       assert.equal(signal, 'SIGKILL')
+      if (restart) assert.ok(fs.existsSync(home + '/cleaned'))
+      if (phase === 'transient isolation failure') assert.ok(fs.existsSync(home + '/unverified'))
       if (phase === 'warning write failure') {
         assert.match(stderr, /Pending work unknown.*pr-flow status/)
+        assert.ok(!fs.existsSync(daemon))
+        assert.equal((await command('stop')).stderr, '')
       } else {
         assert.ok(stderr.includes(discovery ? 'PR discovery' : phase), stderr)
         assert.match(stderr, /interrupted after 45 seconds.*pr-flow status/)
@@ -432,5 +452,50 @@ for (const phase of [
         })
       }
     }
+  })
+}
+
+test('never accept PID 1 or zero as isolated even with a matching session', async () => {
+  await exec(process.execPath, [
+    '--input-type=module',
+    '-e',
+    `
+    import { isolatedWatcher } from '${new URL('../watcher.js', import.meta.url)}'
+    import cp from 'node:child_process'
+    import { syncBuiltinESMExports } from 'node:module'
+    cp.spawnSync = () => ({ status: 0, stdout: process.pid + ' Ss' })
+    syncBuiltinESMExports()
+    for (const pid of [0, 1]) {
+      Object.defineProperty(process, 'pid', { value: pid, configurable: true })
+      if (isolatedWatcher()) throw Error('unsafe PID')
+    }
+  `,
+  ])
+})
+
+for (const failure of ['error', 'timeout']) {
+  test('retain malformed warning when stderr delivery fails with ' + failure, async (t) => {
+    const { home, stopped, run, daemon } = fixture(t)
+    const warning = home + '/state/watcher-interrupted.json'
+    fs.writeFileSync(warning, JSON.stringify({ pending: 'not an array' }))
+    fs.writeFileSync(stopped, 'true')
+    const preload = mockSleep(`
+      const write = fs.write
+      fs.write = (fd, ...args) => {
+        if (fd !== 2) return write(fd, ...args)
+        if ('${failure}' === 'error') args.at(-1)(Error('broken pipe'))
+      }
+      const later = global.setTimeout
+      global.setTimeout = (fn, ms, ...args) => later(fn, ms > 50000 ? 1 : ms, ...args)
+    `)
+    await assert.rejects(run('restart', preload), { code: 1 })
+    assert.ok(fs.existsSync(warning))
+    assert.ok(fs.existsSync(stopped))
+    assert.ok(!fs.existsSync(daemon))
+    const { stderr } = await exec(process.execPath, [cli, 'stop'], {
+      env: { ...process.env, PR_FLOW_HOME: home },
+    })
+    assert.match(stderr, /Pending work unknown.*pr-flow status/)
+    assert.ok(!fs.existsSync(warning))
   })
 }

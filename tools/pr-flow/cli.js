@@ -35,6 +35,7 @@ import {
   persist,
   start,
   controlWatcher,
+  WarningDeliveryError,
   running,
   checkpoint,
   jobFile,
@@ -506,6 +507,8 @@ try {
   if (output !== undefined)
     console.log(typeof output === 'string' ? output : JSON.stringify(output, null, 2))
 } catch (e) {
+  // stderr itself failed or stalled. Keep the warning for the next controller.
+  if (e instanceof WarningDeliveryError) process.exit(1)
   if (
     e.code ||
     e instanceof SyntaxError ||

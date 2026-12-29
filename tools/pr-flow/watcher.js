@@ -123,6 +123,39 @@ export function halt(deadline = Infinity) {
   return null
 }
 
+// A queued console write can be lost when a controller exits. Acknowledge the
+// warning only after the entire message reaches stderr, including partial writes.
+export class WarningDeliveryError extends Error {}
+function warn(message, deadline) {
+  const data = Buffer.from(message + '\n')
+  return new Promise((resolve, reject) => {
+    const fail = () => reject(new WarningDeliveryError('Could not deliver watcher warning'))
+    const timer = setTimeout(fail, remaining(deadline))
+    function send(offset) {
+      fs.write(2, data, offset, data.length - offset, null, (error, written) => {
+        if (!error && written && offset + written < data.length) return send(offset + written)
+        clearTimeout(timer)
+        if (error || !written) fail()
+        else resolve()
+      })
+    }
+    send(0)
+  })
+}
+
+async function consumeWarning(deadline) {
+  const warning = read(interrupted)
+  if (!warning && !read(daemon)) return
+  const work = warning?.pending
+  const detail = Array.isArray(work) && work.length && work.every((item) => typeof item === 'string' && item.trim())
+    ? 'Watcher interrupted after 45 seconds. Pending: ' + work.join(', ')
+    : 'Watcher exited without completing shutdown. Pending work unknown'
+  await warn(detail + '. Check pr-flow status and verify any unfinished writes on GitHub.', deadline)
+  remaining(deadline)
+  fs.rmSync(daemon, { force: true })
+  fs.rmSync(interrupted, { force: true })
+}
+
 export async function controlWatcher(command) {
   const deadline = Date.now() + 60000
   let requestStop = command !== 'start'
@@ -142,18 +175,7 @@ export async function controlWatcher(command) {
       if (!pid) {
         // A controller may have been interrupted before observing the old exit.
         // Consume its warning under the lifecycle lock, before any new launch.
-        if (read(stopped)) {
-          const warning = read(interrupted)
-          const stale = read(daemon)
-          if (warning || stale) {
-            const detail = warning
-              ? 'Watcher interrupted after 45 seconds. Pending: ' + warning.pending.join(', ')
-              : 'Watcher exited without completing shutdown. Pending work unknown'
-            console.error(detail + '. Check pr-flow status and verify any unfinished writes on GitHub.')
-            fs.rmSync(daemon, { force: true })
-            fs.rmSync(interrupted, { force: true })
-          }
-        }
+        if (read(stopped)) await consumeWarning(deadline)
         if (command === 'stop') return 'Stopped'
         fs.rmSync(stopped, { force: true })
         return start(deadline)
@@ -161,8 +183,13 @@ export async function controlWatcher(command) {
     } finally {
       release()
     }
+    let warned = false
     do {
       await sleep(Math.min(200, remaining(deadline)))
+      if (!warned && read(daemon)?.isolationFailed) {
+        await warn('Cannot verify watcher isolation. Waiting for pending work to finish.', deadline)
+        warned = true
+      }
     } while (alive(pid))
   }
 }
@@ -174,8 +201,11 @@ export function start(deadline = Infinity) {
   }
   const child = spawn(process.execPath, [process.argv[1], 'daemon'], {
     detached: true,
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     cwd: state,
+  })
+  child.send({ detachedWatcher: child.pid }, () => {
+    if (child.connected) child.disconnect()
   })
   child.unref()
   return child.pid
@@ -1099,7 +1129,9 @@ export function startProtection(sync = syncWorktreeLocks) {
 
 // A detached watcher leads its own session. Check both identifiers on the
 // live process, never a saved PID or an inherited environment variable.
-function isolatedWatcher() {
+export function isolatedWatcher() {
+  // kill(-1, ...) broadcasts to every permitted process.
+  if (process.pid <= 1) return false
   const { stdout, status: code } = spawnSync('/bin/ps', ['-p', String(process.pid), '-o', 'pgid=', '-o', 'stat='], {
     encoding: 'utf8',
     timeout: 1000,
@@ -1111,6 +1143,14 @@ function isolatedWatcher() {
 export async function serve() {
   const release = claim('daemon')
   if (!release) return
+  // Session leadership alone does not establish that the launcher dedicated
+  // this group to us. Only start() sends the new child's PID over private IPC.
+  let dedicated = false
+  if (process.connected) {
+    process.once('message', (message) => {
+      dedicated = message?.detachedWatcher === process.pid
+    })
+  }
   let stopProtection
   let lastDiscovery = 0
   let lastSync = 0
@@ -1140,25 +1180,41 @@ export async function serve() {
   const watchdog = setInterval(() => {
     if (!read(stopped)) return
     clearInterval(watchdog)
-    expiry = setTimeout(() => {
-      // If isolation cannot be verified, keep the daemon lock and drain normally.
-      if (!isolatedWatcher()) return
-      const work = [...pending.keys()]
-      if (phase) work.push(phase)
-      if (stopProtection) work.push('worktree protection')
-      if (historyPhase) work.push(historyPhase)
-      try {
-        save(interrupted, { pid: process.pid, pending: work })
-        fs.rmSync(daemon, { force: true })
-      } finally {
-        // Run owned index-lock cleanup before killing the entire group, including
-        // writers that ignore SIGTERM or outlive their parent. Retain the daemon
-        // lock until death so a replacement cannot race this escalation.
-        process.once('exit', () => process.kill(-process.pid, 'SIGKILL'))
-        process.exit(1)
-      }
-    }, 45000)
+    expiry = setTimeout(escalate, 45000)
   }, 1000)
+  let attempts = 0
+  function escalate() {
+    if (!dedicated || !isolatedWatcher()) {
+      if (dedicated && ++attempts < 3) {
+        expiry = setTimeout(escalate, 500)
+        return
+      }
+      try {
+        const current = read(daemon)
+        if (current?.pid === process.pid) save(daemon, { ...current, isolationFailed: true })
+      } catch {
+        // A failed diagnostic must not exit the watcher while writers are active.
+      }
+      return
+    }
+    const work = [...pending.keys()]
+    if (phase) work.push(phase)
+    if (stopProtection) work.push('worktree protection')
+    if (historyPhase) work.push(historyPhase)
+    try {
+      save(interrupted, { pid: process.pid, pending: work })
+      fs.rmSync(daemon, { force: true })
+    } finally {
+      // Give Git time to release locks. Freeze JS during this terminal window
+      // so no completion can start new work or release the daemon lock.
+      process.on('SIGTERM', () => {})
+      process.kill(-process.pid, 'SIGTERM')
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000)
+      // Release owned alignment locks before stopping resistant descendants.
+      process.once('exit', () => process.kill(-process.pid, 'SIGKILL'))
+      process.exit(1)
+    }
+  }
   try {
     // Publish under the same lock used to discard stale daemon metadata.
     const publish = () => save(daemon, { pid: process.pid, started: startedAt(process.pid) })
