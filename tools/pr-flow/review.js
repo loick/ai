@@ -76,6 +76,14 @@ function custom(name) {
   const meta = parse(m[1])
   return { instructions: m[2], paths: meta.triggers?.paths, tier: meta.capability }
 }
+export function localReviewPolicy(c, author) {
+  const { reviewers, max_chars } = c.review
+  const instructions = Object.entries(reviewers)
+    .filter(([, activation]) => activation !== 'disabled')
+    .map(([name]) => custom(name) || specialists[name]?.[1] || engineering)
+  return hash(JSON.stringify([reviewers, instructions, max_chars, c.routing, c.providers, author]))
+}
+
 function matches(pattern, file) {
   const escaped = pattern
     .split('**')

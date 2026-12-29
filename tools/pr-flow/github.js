@@ -630,7 +630,7 @@ export function ready(p, s) {
     s.base !== p.reviewBase
   )
     return false
-  return s.ci === 'SUCCESS' || (s.ci === 'NONE' && s.draft === true)
+  return s.ci === 'SUCCESS' || (s.ci === 'NONE' && (s.draft === true || p.mode === 'ready'))
 }
 export async function advance(p, s) {
   if (!ready(p, s)) return 'waiting'

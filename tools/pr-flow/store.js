@@ -189,14 +189,33 @@ export function repoName(repo) {
   check(typeof repo === 'string' && repo.split('/').length === 2, 'Use OWNER/REPO')
   return repo.split('/').map(safeName).join('/').toLowerCase()
 }
-export async function current(cwd = process.cwd()) {
-  const root = await git(cwd, 'rev-parse', '--show-toplevel')
-  const remote = await git(root, 'remote', 'get-url', 'origin')
+function githubRepo(remote) {
   const m = remote.match(
     /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+?)(?:\.git)?$/i,
   )
-  return { root, repo: repoName(check(m, 'Expected a github.com origin')[1]) }
+  return repoName(check(m, 'Expected a github.com origin')[1])
 }
+export async function current(cwd = process.cwd()) {
+  const root = await git(cwd, 'rev-parse', '--show-toplevel')
+  return { root, repo: githubRepo(await git(root, 'remote', 'get-url', 'origin')) }
+}
+
+export async function checkPush(root, repo) {
+  // Git expands pushInsteadOf here. Preserve whitespace and empty destinations.
+  const urls = await run('git', ['remote', 'get-url', '--push', '--all', 'origin'], {
+    cwd: root, raw: true,
+  })
+  const destinations = urls.replace(/\n$/, '').split('\n')
+  check(destinations.length === 1, 'One push destination required')
+  check(githubRepo(destinations[0]) === repoName(repo), 'Push destination differs from ' + repo)
+}
+export function pushRef(root, sha, ref, lease) {
+  // Bare object IDs in push refspecs can resolve to a branch with the same name.
+  check(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha), 'Expected a full commit ID')
+  const options = lease ? ['--force-with-lease=' + ref + ':' + lease] : []
+  return git(root, 'push', '--recurse-submodules=no', '--no-follow-tags', ...options, 'origin', sha + '^{commit}:' + ref)
+}
+
 export function tokenCount(metric) {
   const u = metric.usage
   if (!Number.isFinite(u?.input_tokens) || !Number.isFinite(u?.output_tokens)) return null

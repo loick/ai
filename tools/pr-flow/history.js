@@ -14,6 +14,9 @@ import {
   locked,
   hash,
   check,
+  current,
+  checkPush,
+  pushRef,
   git,
 } from './store.js'
 import { readMemory, writeMemory, migrateMemory } from './memory.js'
@@ -163,44 +166,58 @@ export function archive(p, c, closed) {
   if (c.history.storage === 'git') save(state + '/export/' + id + '.json', row)
 }
 const archiveSubject = 'Update PR review history'
+// Validate and integrate the same objects the remote receives.
+const archiveGit = (dir, ...args) => git(dir, '--no-replace-objects', ...args)
+
+async function checkArchive(dir, tip, head) {
+  const range = tip + '..' + head
+  const reason = 'Archive has unrelated commits. Inspect before syncing.'
+  const subjects = await archiveGit(dir, 'log', '--format=%s', range)
+  check(subjects.split('\n').every((subject) => subject === archiveSubject), reason)
+  // Search every outgoing commit, including reverted files and both sides of renames.
+  const unrelated = await archiveGit(
+    dir, 'log', '-1', '--format=%H', '--full-history', '-m', '--no-renames', range, '--', '.',
+    ...['memory', 'history', 'diagnostics', 'config'].map((name) => ':(exclude)' + name + '/**'),
+  )
+  check(!unrelated, reason)
+}
 
 async function refreshArchive(dir, branch) {
-  check(!(await git(dir, 'status', '--porcelain')), 'Archive clone must be clean')
-  check((await git(dir, 'symbolic-ref', 'HEAD')) === branch, 'Archive branch changed')
-  await git(dir, 'fetch', 'origin', branch)
-  const tip = await git(dir, 'rev-parse', 'FETCH_HEAD')
-  const head = await git(dir, 'rev-parse', 'HEAD')
+  check(!(await archiveGit(dir, 'status', '--porcelain')), 'Archive clone must be clean')
+  check((await archiveGit(dir, 'symbolic-ref', 'HEAD')) === branch, 'Archive branch changed')
+  await archiveGit(dir, 'fetch', 'origin', branch)
+  const tip = await archiveGit(dir, 'rev-parse', 'FETCH_HEAD')
+  const head = await archiveGit(dir, 'rev-parse', 'HEAD')
   if (head === tip) return tip
-  const base = await git(dir, 'merge-base', head, tip)
+  const base = await archiveGit(dir, 'merge-base', head, tip)
   if (base === head) {
-    await git(dir, 'merge', '--ff-only', tip)
-  } else if (base !== tip) {
-    const local = await git(dir, 'log', '--format=%s', tip + '..HEAD')
-    check(
-      local.split('\n').every((subject) => subject === archiveSubject),
-      'Archive has unrelated commits. Inspect before rebasing.',
-    )
-    const gitDir = await git(dir, 'rev-parse', '--absolute-git-dir')
+    await archiveGit(dir, 'merge', '--ff-only', tip)
+  } else {
+    await checkArchive(dir, tip, head)
+    if (base === tip) return tip
+    const gitDir = await archiveGit(dir, 'rev-parse', '--absolute-git-dir')
     const rebasing = () =>
       ['rebase-merge', 'rebase-apply'].some((name) => fs.existsSync(path.join(gitDir, name)))
     check(!rebasing(), 'Archive rebase already in progress')
     try {
-      await git(dir, 'rebase', '--no-autostash', '--no-update-refs', tip)
+      await archiveGit(dir, 'rebase', '--no-autostash', '--no-update-refs', tip)
     } catch (error) {
       // Only abort a rebase started by this sync.
-      if (rebasing()) await git(dir, 'rebase', '--abort')
+      if (rebasing()) await archiveGit(dir, 'rebase', '--abort')
       throw error
     }
   }
   return tip
 }
 
-async function pushArchive(dir, branch, tip) {
+async function pushArchive(dir, branch, tip, repo) {
   for (let attempt = 1; ; attempt++) {
     const head = await git(dir, 'rev-parse', 'HEAD')
     if (head === tip) return
+    await checkArchive(dir, tip, head)
+    await checkPush(dir, repo)
     try {
-      await git(dir, 'push', 'origin', 'HEAD:' + branch)
+      await pushRef(dir, head, branch)
       return
     } catch (error) {
       // A lost response can hide a successful push. Only retry after remote progress.
@@ -221,17 +238,10 @@ export async function sync(includeConfig, migrate = false) {
     fs.realpathSync(dir) === (await git(dir, 'rev-parse', '--show-toplevel')),
     'Use a dedicated clone',
   )
-  const remote = await git(dir, 'remote', 'get-url', '--push', 'origin')
+  const { repo } = await current(dir)
+  await checkPush(dir, repo)
   check(
-    (await git(dir, 'remote', 'get-url', '--push', '--all', 'origin')).split('\n').length === 1,
-    'One push destination required',
-  )
-  const match = check(
-    remote.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/),
-    'Use github\.com origin',
-  )
-  check(
-    (await gh(dir, 'repo', 'view', match[1], '--json', 'visibility', '--jq', '.visibility')) ===
+    (await gh(dir, 'repo', 'view', repo, '--json', 'visibility', '--jq', '.visibility')) ===
       'PRIVATE',
     'Private repository required',
   )
@@ -290,7 +300,7 @@ export async function sync(includeConfig, migrate = false) {
     )
     await git(dir, 'commit', '-m', archiveSubject)
   }
-  await pushArchive(dir, branch, tip)
+  await pushArchive(dir, branch, tip, repo)
   for (const f of entries) fs.unlinkSync(f)
   for (const [file, report] of reports)
     if (JSON.stringify(read(file)) === JSON.stringify(report)) fs.unlinkSync(file)

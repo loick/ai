@@ -77,7 +77,11 @@ review:
   ci_alert_seconds: 1800
 ```
 
-Set timing to before-publication to require a clean local review before creation. Set wait_for_ci to false to allow corrections while checks run. The two options are independent. Restart an already-running watcher after updating the CLI.
+Before publishing or pushing corrections and restacks, PR Flow checks Git's expanded push URLs. Origin must have exactly one push destination for the authorized github.com repository.
+
+Local review reuse, incremental review, publication and watcher registration require a matching review policy. Changes to reviewer activation, custom instructions, diff limits, author or provider routing require a fresh full review. Previous records without a policy signature also need a fresh review.
+
+Set timing to before-publication to require a clean local review before creation. Set wait_for_ci to false to allow corrections while checks run. The two options are independent. In ready mode a non-draft PR with no checks can reach ready-for-you after the CI startup grace period. Auto-merge still requires successful checks. Restart an already-running watcher after updating the CLI.
 
 ## Follow work before publication
 
@@ -129,27 +133,27 @@ Requests, existing work, local reviews and opt-in comparisons are prioritized in
 
 ### Local webhook refreshes
 
-The watcher uses signed GitHub events by default for all watched PRs. Install the [development extension](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/using-the-github-cli-to-forward-webhooks-for-testing) once on the watcher machine.
+The watcher uses GitHub events by default for all watched PRs. Install the [development extension](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/using-the-github-cli-to-forward-webhooks-for-testing) once on the watcher machine.
 
 ```sh
 gh extension install cli/gh-webhook
 pr-flow insights --repo owner/repo --since 7d
 ```
 
-The daemon starts one local forwarder per enabled repository with active watches. It stops the forwarder when disabled, on shutdown or when the last watch leaves. GitHub allows one forwarding session per repository and requires webhook management access. Use one trusted machine per repository. The extension passes its per-session secret as a command argument that local process inspectors may see. On shared machines and every other machine watching the same repository, disable both flags before starting the watcher.
+The daemon starts one local forwarder per enabled repository with active watches. It stops the forwarder when disabled, on shutdown or when the last watch leaves. GitHub allows one forwarding session per repository and requires webhook management access. Use one trusted machine per repository. On every other machine watching the same repository, disable both flags before starting the watcher.
 
 ```sh
 pr-flow config set watcher.webhook_refresh false --repo owner/repo
 pr-flow config set watcher.webhook_shadow false --repo owner/repo
 ```
 
-The receiver listens on a random loopback port, checks the signature and limits bodies to 2 MiB. It checks a random session path before reserving one of four body reads shared across all repositories. Insights counts requests refused at that limit as `capacityRejections`. These requests have not been authenticated.
+PR Flow trusts the installed gh-webhook extension and its authenticated connection to github.com. It reads event bodies up to 2 MiB through a private stdout pipe per repository. Partial frames expire after 15 seconds and share an 8 MiB buffer budget. Insights counts capacity rejections and observer failures without storing events. This opens no local HTTP listener and passes no signing secret on the command line. The pipe carries no delivery headers, so PR Flow infers event types from payload fields and treats consecutive identical events within five seconds as duplicates.
 
 Matching events request a fresh GitHub snapshot on the next eligible watcher loop. Bursts coalesce, with at least five seconds between early reads per PR. Pauses, blocks, retries and cooldowns still apply. Only snapshots drive reviews, corrections and writes. Normal polling continues every 60 seconds by default, including when forwarding is unavailable. Insights counts early read attempts in `webhookShadow.earlyReads`.
 
 Omit `--repo owner/repo` to change global defaults. Repository overrides still apply. On upgrade, the watcher ignores the old `watcher.webhook_refresh_pr` selector. Either value of `watcher.webhook_shadow` allows refreshes by default. If you previously set `watcher.webhook_shadow false` for polling alone, also set `watcher.webhook_refresh false`. For passive measurements, turn refresh off and shadow mode on.
 
-Forwarder exits trigger retries after 15 seconds, doubling up to five minutes. Five minutes of uptime resets the delay. Disconnect records include the failure category, retry time and available exit code or signal. Check `webhookShadow` in Insights. A start is only an attempt. A signed delivery confirms receipt. An initial ping can be missed. Disconnects count process or listener failures, so they cannot detect every network interruption.
+Forwarder exits trigger retries after 15 seconds, doubling up to five minutes. Five minutes of uptime resets the delay. Disconnect records include the failure category, retry time and available exit code or signal. Check `webhookShadow` in Insights. A start is only an attempt. A delivery confirms receipt. An initial ping can be missed. Disconnects count process or pipe failures, so they cannot detect every network interruption.
 
 In passive mode, the first successful daemon snapshot establishes a baseline. Later snapshots compare head changes, new comments, submitted reviews, thread resolution changes and closure with GitHub deliveries by PR and object identity. Each pair counts once. Positive `medianLeadMs` means the webhook arrived first. Unmatched observations stay pending for five minutes before counting as `hookOnly` or `pollOnly`. Short-lived changes, startup, shutdown, polling delays and time-window boundaries can all produce unmatched samples. For CI, `ciChangesWithSignal` counts aggregate state changes with at least one check completion, workflow completion or status signal for the same head since the previous poll. A head change starts a fresh CI baseline. The latest synchronized head remains a candidate for five minutes. Its completion can signal the first subsequent same-head change once polling confirms that head. Signals received during an unchanged poll remain eligible for the next poll. A single signal cannot establish overall CI success.
 
@@ -289,7 +293,7 @@ Optionally run `pr-flow config set company stockline --repo stocklineapp/website
 
 Legacy files remain readable. Stop older watchers on all machines and wait for shutdown. Run `pr-flow migrate-history` once per machine, then `pr-flow start`. Migration verifies reconstructed timelines before removing legacy files. In Git mode this also synchronizes pending exports and commits and pushes the migration to the configured private clone. Keep the clone clean. Git retains prior versions.
 
-For Git archival configure history.storage as git and history.directory as the absolute root of a clean, dedicated private GitHub clone with a tracking branch. Alternatively initialize once with `pr-flow init --storage git --directory PATH`. The watcher batches changes automatically in Git mode. Use a branch tracking the same branch on origin. Sync rebases diverged PR Flow archive commits and verifies the remote after a failed push. It makes at most three push attempts per sync, retrying only when the remote has advanced. Conflicts abort the rebase and retain pending exports for inspection. Use `pr-flow sync` for an immediate exchange, including existing tracked PRs. Local and Git history retain intent, observed discussions, findings, decisions and state changes after closure in memory/. Only the comments seen during polling can be retained. Stop the previous watcher before taking over on another host. Run `pr-flow sync`, inspect `pr-flow show OWNER/REPO#N`, then explicitly run `pr-flow watch N` from the source checkout. Registration reuses intent and decisions for the same branch and checks GitHub again. It never imports pending commands or permission to merge. Insights reads both local and cloned history. The optional --config also exports personal YAML and Markdown. Inspect them for sensitive information first. On a new machine review and copy the exported settings before use. Configuration is never automatically trusted or imported.
+For Git archival configure history.storage as git and history.directory as the absolute root of a clean, dedicated private GitHub clone with a tracking branch. Alternatively initialize once with `pr-flow init --storage git --directory PATH`. The watcher batches changes automatically in Git mode. Use a branch tracking the same branch on origin. Sync requires a single push destination matching the private origin. It refuses local commits outside the archive directories or without the standard archive commit subject, even on a fast-forward push. Sync rebases diverged PR Flow archive commits and verifies the remote after a failed push. It makes at most three push attempts per sync, retrying only when the remote has advanced. Conflicts abort the rebase and retain pending exports for inspection. Use `pr-flow sync` for an immediate exchange, including existing tracked PRs. Local and Git history retain intent, observed discussions, findings, decisions and state changes after closure in memory/. Only the comments seen during polling can be retained. Stop the previous watcher before taking over on another host. Run `pr-flow sync`, inspect `pr-flow show OWNER/REPO#N`, then explicitly run `pr-flow watch N` from the source checkout. Registration reuses intent and decisions for the same branch and checks GitHub again. It never imports pending commands or permission to merge. Insights reads both local and cloned history. The optional --config also exports personal YAML and Markdown. Inspect them for sensitive information first. On a new machine review and copy the exported settings before use. Configuration is never automatically trusted or imported.
 
 ## Technical diagnostics and recovery
 

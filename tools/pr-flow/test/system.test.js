@@ -342,10 +342,12 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await cli('config', 'set', 'review.publish', 'false')
   await cli('config', 'set', 'review.timing', 'before-publication')
   await assert.rejects(cli('create', '--title', 'Blocked'), /Run review/)
+  await json('review', '--intent', 'Change value', '--strategy', 'economy')
+  await assert.rejects(cli('create', '--title', 'Stale routing'), /Run review/)
   const report = await json('review', '--intent', 'Change value')
   assert.equal(report.head, head)
   assert.equal((await json('status', '--json')).development[0].status, 'ready-to-publish')
-  assert.equal(report.metrics.length, 1)
+  assert.equal(report.metrics.length, 2)
   await git(root, 'config', 'remote.origin.pushurl', remote)
   await cli('config', 'set', 'linear.mcp', 'true', '--repo', 'Acme/Demo')
   assert.equal(config('acme/demo').linear.mcp, true)
@@ -367,6 +369,21 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await assert.rejects(foreign('bind', key, '--worker', 'intruder'), /Unknown PR/)
   assert.equal(await git(remote, 'branch', '--list', 'topic'), '')
   assert.doesNotMatch(fs.readFileSync(temp + '/calls', 'utf8'), /pr create/)
+  await assert.rejects(cli(...create, 'worker-a'), /github.com origin/)
+  await git(root, 'config', '--add', 'remote.origin.pushurl', 'git@github.com:acme/demo')
+  await assert.rejects(cli(...create, 'worker-a'), /One push destination/)
+  await git(root, 'config', '--unset-all', 'remote.origin.pushurl')
+  assert.equal(await git(remote, 'branch', '--list', 'topic'), '')
+  // Keep Git's remote inspection real and redirect only the network transport.
+  const real = await run('which', ['git'])
+  fs.mkdirSync(temp + '/transport')
+  fs.writeFileSync(temp + '/transport/git', `#!/bin/sh
+case "$1" in
+  push|fetch|ls-remote) exec "${real}" -c "url.${remote}.insteadOf=https://github.com/acme/demo.git" "$@" ;;
+  *) exec "${real}" "$@" ;;
+esac
+`, { mode: 0o700 })
+  process.env.PATH = temp + ':' + temp + '/transport:' + process.env.PATH
   assert.match(await cli(...create, 'worker-a'), /pull\/42/)
   assert.equal((await json('show', key)).worker, 'worker-a')
   await cli('watch', '42')
@@ -390,7 +407,6 @@ test('real local Git with fake GitHub and agents, from review through archival',
   await cli('request', key, 'please inspect')
   assert.equal((await json('show', key)).status, 'takeover')
   await cli('resume', key)
-  await git(root, 'config', 'remote.origin.url', remote)
   await git(root, 'switch', 'main')
   base = await commit('const value = 4')
   await git(root, 'switch', 'topic')
@@ -422,7 +438,11 @@ test('real local Git with fake GitHub and agents, from review through archival',
   assert.equal(await git(remote, 'rev-parse', 'topic'), head)
   await assert.rejects(cli('done', key, base, 'wrong commit'))
   const correction = await commit('const value = 2')
+  await git(root, 'config', 'remote.origin.pushurl', 'git@github.com:another/demo')
+  await assert.rejects(cli('done', key, correction, 'Adjust value'), /Push destination differs/)
+  await git(root, 'config', '--unset', 'remote.origin.pushurl')
   const claimed = read(jobFile(key))
+  assert.equal(claimed.pendingPush, undefined)
   const realGit = await run('which', ['git'])
   mock(
     'git',
@@ -716,21 +736,11 @@ process.exit(result.status ?? 1)
   const merged = await git(root, 'commit-tree', tree, '-p', base, '-m', 'squash')
   pr.mergeCommit = { oid: merged }
   await git(root, 'push', 'origin', merged + ':refs/heads/main')
+  await git(root, 'config', 'remote.origin.url', remote)
   assert.match(await archived(), /repository unavailable/)
-  // Present the local bare fixture as the registered GitHub repository.
-  mock(
-    'git',
-    `
-if(args.join(' ')==='remote get-url origin') console.log('https://github.com/acme/demo.git')
-else process.exit(require('node:child_process').spawnSync(${JSON.stringify(realGit)},args,{stdio:'inherit'}).status ?? 1)
-`,
-  )
-  try {
-    assert.match(await archived(), /Aligned local branch with origin\/main/)
-    assert.equal(await git(root, 'rev-parse', 'HEAD'), merged)
-  } finally {
-    fs.unlinkSync(temp + '/git')
-  }
+  await git(root, 'config', 'remote.origin.url', 'https://github.com/acme/demo.git')
+  assert.match(await archived(), /Aligned local branch with origin\/main/)
+  assert.equal(await git(root, 'rev-parse', 'HEAD'), merged)
   assert.equal(insights({ org: 'acme' }).prs, 1)
   assert.equal(insights({ org: 'other' }).prs, 0)
   assert.doesNotMatch(
@@ -1025,6 +1035,19 @@ test('CI policy applies on every revision and never times out into a push', asyn
   const snapshot = { head: 'a', ci: 'NONE' }
   assert.ok(awaitingCI(p, snapshot, policy, 0))
   assert.equal(awaitingCI(p, snapshot, policy, 60000), false)
+  const { processSnapshot } = await import('../watcher.js')
+  const job = { mode: 'ready', seen: [], requests: [], findings: [], reviewed: 'a', reviewBase: 'b' }
+  const clean = { ...snapshot, draft: false, base: 'b', events: [], clean: true }
+  const calls = fs.readFileSync(temp + '/calls', 'utf8')
+  await processSnapshot(job, clean, defaults)
+  assert.equal(job.status, 'waiting-for-ci')
+  job.ciWait.since -= policy.ci_start_grace_seconds * 1000
+  await processSnapshot(job, clean, defaults)
+  assert.equal(job.status, 'ready-for-you')
+  job.mode = 'auto-merge'
+  await processSnapshot(job, clean, defaults)
+  assert.equal(job.status, 'waiting')
+  assert.equal(fs.readFileSync(temp + '/calls', 'utf8'), calls)
   snapshot.head = 'b'
   assert.ok(awaitingCI(p, snapshot, policy, 60001))
   snapshot.ci = 'PENDING'
@@ -1033,6 +1056,49 @@ test('CI policy applies on every revision and never times out into a push', asyn
   assert.equal(awaitingCI(p, snapshot, { ...policy, wait_for_ci: false }), false)
   snapshot.ci = 'FAILURE'
   assert.equal(awaitingCI(p, snapshot, policy), false)
+})
+test('custom reviewer changes invalidate local reuse, incremental review and watch registration', async () => {
+  const { localReview } = await import('../publish.js')
+  const { register, unregister } = await import('../watcher.js')
+  const c = config('acme/demo')
+  const ctx = { root, repo: 'acme/demo', c }
+  const opts = { intent: 'policy coverage', base: 'origin/main' }
+  await git(root, 'switch', '-c', 'policy')
+  await commit('const value = 200')
+  await localReview(ctx, opts)
+  c.review.reviewers.custom = 'always'
+  const required = await localReview(ctx, opts)
+  assert.equal(required.metrics.at(-1).name, 'custom')
+  const reviewer = configDir + '/reviewers/custom.md'
+  fs.appendFileSync(reviewer, ' and tests')
+  const changed = await localReview(ctx, opts)
+  assert.notEqual(changed.policy, required.policy)
+  assert.equal((await localReview(ctx, opts)).rounds, changed.rounds)
+  await commit('const value = 201')
+  fs.appendFileSync(reviewer, ' and logs')
+  const updated = await localReview(ctx, opts)
+  assert.equal(updated.metrics.at(-1).reviewMode, 'full')
+  save(temp + '/pr-95.json', {
+    author: { login: 'me' },
+    state: 'OPEN',
+    url: 'https://github.com/acme/demo/pull/95',
+    headRefName: 'policy',
+    baseRefName: 'main',
+    baseRefOid: updated.baseSha,
+    headRefOid: updated.head,
+    comments: empty,
+    reviews: empty,
+    reviewThreads: empty,
+    commits: { nodes: [{ commit: {} }] },
+  })
+  c.watcher.auto_start = false
+  const reused = await register(ctx, 95, opts)
+  assert.equal(reused.reviewed, updated.head)
+  unregister(reused.key)
+  fs.appendFileSync(reviewer, ' and metrics')
+  const job = await register(ctx, 95, opts)
+  assert.equal(job.reviewed, undefined)
+  unregister(job.key)
 })
 test('default publication hands private intent to watcher before review', async () => {
   const { publish } = await import('../publish.js')

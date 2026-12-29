@@ -14,7 +14,7 @@ process.on('SIGTERM', stop)
 process.once('disconnect', stop)
 process.once('message', (args) => {
   if (stopping) return
-  const child = spawn('gh', args, { stdio: 'ignore' })
+  const child = spawn('gh', args, { stdio: ['ignore', 'inherit', 'ignore'] })
   function finish(reason) {
     if (process.connected) process.send(reason, stop)
     else stop()
