@@ -110,6 +110,10 @@ test('after a side conversation, resume one live session wait or prioritize a cl
     assert.match(result.reason, /pr-flow wait/)
   }
   assert.equal(hook('other', 'Stop'), '')
+  const retry = JSON.parse(hook('side', 'Stop', true))
+  assert.equal(retry.decision, 'block')
+  assert.match(retry.reason, /pr-flow wait/)
+  assert.match(retry.reason, /report the interruption/i)
   assert.equal(hook('side', 'Stop', true), '')
   assert.match(hook('side', 'UserPromptSubmit'), /pr-flow wait/)
   for (const overrides of [
@@ -140,6 +144,114 @@ test('after a side conversation, resume one live session wait or prioritize a cl
   assert.equal(hook('side', 'Stop'), '')
   save(file, { ...job, session: 'queued', status: 'waiting-for-origin', task: { created: 1 } })
   assert.equal(hook('queued', 'Stop'), '')
+})
+
+test('one retry rechecks live work and expires on a new prompt or lost eligibility', () => {
+  const session = 'retry'
+  const file = state + '/prs/retry.json'
+  const job = { session, key: 'demo/app#2', status: 'reviewing' }
+  const stop = (active = false) => hook(session, 'Stop', active)
+  const daemon = state + '/daemon.json'
+  fs.rmSync(state + '/stopped.json', { force: true })
+  save(daemon, { pid: process.pid })
+  try {
+    save(file, job)
+    assert.equal(stop(true), '')
+    assert.match(stop(), /pr-flow wait/)
+    save(file, { ...job, status: 'waiting-for-origin', task: { created: 1, body: 'private' } })
+    const expectTask = (output) => {
+      const result = JSON.parse(output)
+      assert.equal(result.decision, 'block')
+      assert.match(result.reason, /pr-flow next/)
+      assert.doesNotMatch(result.reason, /pr-flow wait|private/)
+    }
+    expectTask(stop(true))
+    assert.equal(stop(true), '')
+    expectTask(stop())
+    expectTask(stop(true))
+    assert.equal(stop(true), '')
+
+    save(file, job)
+    assert.match(stop(), /pr-flow wait/)
+    hook(session, 'UserPromptSubmit')
+    assert.equal(stop(true), '')
+    for (const change of [
+      { paused: true },
+      { block: 'manual' },
+      { session: 'other' },
+      { missingSince: 1 },
+      { status: 'ready-for-you' },
+      { status: 'waiting-for-reviewer' },
+    ]) {
+      assert.match(stop(), /pr-flow wait/)
+      save(file, { ...job, ...change })
+      assert.equal(stop(true), '')
+      save(file, job)
+      assert.equal(stop(true), '')
+    }
+    assert.match(stop(), /pr-flow wait/)
+    save(state + '/stopped.json', true)
+    assert.equal(stop(true), '')
+    fs.unlinkSync(state + '/stopped.json')
+    assert.equal(stop(true), '')
+    assert.match(stop(), /pr-flow wait/)
+    fs.unlinkSync(daemon)
+    assert.equal(stop(true), '')
+    save(daemon, { pid: process.pid })
+    assert.equal(stop(true), '')
+  } finally {
+    fs.rmSync(daemon, { force: true })
+    fs.rmSync(state + '/stopped.json', { force: true })
+    fs.rmSync(file, { force: true })
+  }
+})
+
+test('a failed retry marker write preserves the first block without arming another', (t) => {
+  const dir = state + '/stop-retries'
+  const daemon = state + '/daemon.json'
+  const file = state + '/prs/write-failure.json'
+  if (fs.existsSync(dir)) fs.renameSync(dir, dir + '.saved')
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true })
+    if (fs.existsSync(dir + '.saved')) fs.renameSync(dir + '.saved', dir)
+    fs.rmSync(daemon, { force: true })
+    fs.rmSync(file, { force: true })
+  })
+  fs.writeFileSync(dir, 'unavailable')
+  save(daemon, { pid: process.pid })
+  save(file, { ...p, session: 'write-failure', status: 'reviewing' })
+  const expectWait = (active = false) => {
+    const result = JSON.parse(hook('write-failure', 'Stop', active))
+    assert.equal(result.decision, 'block')
+    assert.match(result.reason, /pr-flow wait/)
+  }
+  expectWait()
+  fs.unlinkSync(dir)
+  fs.mkdirSync(dir)
+  assert.equal(hook('write-failure', 'Stop', true), '')
+  expectWait()
+  expectWait(true)
+  assert.equal(hook('write-failure', 'Stop', true), '')
+})
+
+test('removing the last watch clears the session retry without disturbing a sibling', async (t) => {
+  const { unregister } = await import('../watcher.js')
+  const { jobFile } = await import('../store.js')
+  const session = 'abandoned'
+  const marker = state + '/stop-retries/' + hash(session)
+  const daemon = state + '/daemon.json'
+  const keys = ['demo/app#41', 'demo/app#42']
+  t.after(() => {
+    for (const file of [daemon, marker, ...keys.map(jobFile)]) fs.rmSync(file, { force: true })
+  })
+  save(daemon, { pid: process.pid })
+  for (const key of keys)
+    save(jobFile(key), { key, session, status: 'reviewing' })
+  assert.match(hook(session, 'Stop'), /pr-flow wait/)
+  unregister('demo/app#41')
+  assert.equal(fs.existsSync(marker), true)
+  unregister('demo/app#42')
+  assert.equal(fs.existsSync(marker), false)
 })
 
 test('only the parent hook asks once for a held limit and respects stop and takeover', () => {

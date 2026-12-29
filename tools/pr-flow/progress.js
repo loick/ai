@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { state, hash, read, save, files, claim, jobFile } from './store.js'
 
+export const stopRetryFile = (session) => state + '/stop-retries/' + hash(session)
 const folder = (id) => state + '/progress/' + hash(id)
 export function originSession() {
   return process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID
