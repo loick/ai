@@ -892,6 +892,9 @@ test('a failing workflow on the base never triggers a PR fix', async () => {
 })
 test('detached watcher is a singleton, watches six paused PRs and exits on closure', async () => {
   const { persist } = await import('../watcher.js')
+  const { stopRetryFile } = await import('../progress.js')
+  const session = 'detached-watcher'
+  const marker = stopRetryFile(session)
   const pr = read(temp + '/pr.json')
   pr.state = 'OPEN'
   save(temp + '/pr.json', pr)
@@ -902,6 +905,7 @@ test('detached watcher is a singleton, watches six paused PRs and exits on closu
       repo: 'acme/demo',
       number: i,
       branch: 'branch-' + i,
+      session,
       key: 'acme/demo#' + i,
       status: 'pause',
       paused: true,
@@ -930,10 +934,17 @@ test('detached watcher is a singleton, watches six paused PRs and exits on closu
     const restarted = Number(await cli('start'))
     assert.notEqual(restarted, snapshot.watcher)
     await waitFor((s) => s.watcher === restarted && s.prs.length === 6)
+    save(marker, true)
     pr.state = 'CLOSED'
+    save(temp + '/pr-1.json', pr)
+    await waitFor((s) => s.prs.length === 5)
+    assert.equal(fs.existsSync(marker), true)
     save(temp + '/pr.json', pr)
     await waitFor((s) => !s.watcher && s.prs.length === 0)
+    assert.equal(fs.existsSync(marker), false)
   } finally {
+    fs.rmSync(temp + '/pr-1.json', { force: true })
+    fs.rmSync(marker, { force: true })
     await cli('stop')
   }
 })

@@ -37,23 +37,37 @@ import { archive, remember, recall, flushHistory } from './history.js'
 import { record, initiative } from './publish.js'
 export { jobFile }
 const detached = (key) => state + '/detached/' + hash(key) + '.json'
-function clearLastRetry(session) {
-  if (!session) return
+const sessions = (jobs) => new Set(jobs.map((p) => p.session).filter(Boolean))
+
+// Compare watch snapshots once per batch, even when many PRs close together.
+function clearRetiredRetries(previous, current) {
+  if (!previous.size) return
   try {
-    const marker = stopRetryFile(session)
-    if (fs.existsSync(marker) && !trackedPRs().some((job) => job.session === session))
-      fs.rmSync(marker, { force: true })
+    current ??= sessions(trackedPRs())
   } catch {
-    // Cleanup of an optional reminder must never interrupt removal of a watch.
+    // An incomplete snapshot cannot establish that a session has ended.
+    return
+  }
+  for (const session of previous) {
+    if (current.has(session)) continue
+    try {
+      fs.rmSync(stopRetryFile(session), { force: true })
+    } catch {
+      // An optional reminder must never interrupt removal of a watch.
+    }
   }
 }
 
 export function unregister(key) {
   const session = read(jobFile(key))?.session
+  removeWatch(key)
+  if (session) clearRetiredRetries(new Set([session]))
+}
+
+function removeWatch(key) {
   fs.rmSync(state + '/requests/' + hash(key), { recursive: true, force: true })
   fs.rmSync(state + '/inbox/' + hash(key) + '.json', { force: true })
   fs.unlinkSync(jobFile(key))
-  clearLastRetry(session)
 }
 export const list = trackedPRs
 export function persist(p) {
@@ -685,7 +699,7 @@ function handleMissingCheckout(p, c) {
   progress(p, c, 'Tracking stopped · worktree missing for 60 seconds')
   remember(p, 'unwatched')
   save(detached(key), { time: Date.now() })
-  unregister(key)
+  removeWatch(key)
   return true
 }
 
@@ -822,7 +836,6 @@ async function pollPR(key, manual, shadow) {
           state + '/tickets/' + hash(p.repo + ':' + p.branch) + '.json',
         ])
           fs.rmSync(file, { force: true })
-        clearLastRetry(p.session)
         return
       }
       // Preserve an observed exit across CI waits, pauses and claim refreshes.
@@ -929,6 +942,7 @@ async function pollPR(key, manual, shadow) {
 export async function tick(manual = false) {
   const active = list().sort((a, b) => b.requests.length - a.requests.length || a.last - b.last)
   const tasks = await Promise.allSettled(active.map((p) => tickOne(p.key, manual)))
+  clearRetiredRetries(sessions(active))
   await flushHistory()
   const failed = tasks.find((t) => t.status === 'rejected')
   if (failed) throw failed.reason
@@ -1070,6 +1084,7 @@ export async function serve() {
   let lastSync = 0
   let flushing
   const pending = new Map()
+  let previousSessions = new Set()
   const shadow = webhookShadow()
   try {
     // Publish under the same lock used to discard stale daemon metadata.
@@ -1094,6 +1109,9 @@ export async function serve() {
         }
         stopProtection ??= startProtection()
         const active = list()
+        const currentSessions = sessions(active)
+        clearRetiredRetries(previousSessions, currentSessions)
+        previousSessions = currentSessions
         shadow.sync(active)
         const idle = !active.length && !pending.size
         if (!flushing && Date.now() - lastSync >= 15000) {
@@ -1123,6 +1141,7 @@ export async function serve() {
   } finally {
     shadow.sync([])
     await Promise.allSettled([...pending.values(), stopProtection?.()])
+    clearRetiredRetries(previousSessions)
     await shadow.flush()
     await flushing
     await flushHistory().catch(report)

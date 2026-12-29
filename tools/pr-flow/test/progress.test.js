@@ -212,7 +212,7 @@ test('a failed retry marker write preserves the first block without arming anoth
   const file = state + '/prs/write-failure.json'
   if (fs.existsSync(dir)) fs.renameSync(dir, dir + '.saved')
   t.after(() => {
-    fs.rmSync(dir, { force: true })
+    fs.rmSync(dir, { recursive: true, force: true })
     if (fs.existsSync(dir + '.saved')) fs.renameSync(dir + '.saved', dir)
     fs.rmSync(daemon, { force: true })
     fs.rmSync(file, { force: true })
@@ -220,7 +220,17 @@ test('a failed retry marker write preserves the first block without arming anoth
   fs.writeFileSync(dir, 'unavailable')
   save(daemon, { pid: process.pid })
   save(file, { ...p, session: 'write-failure', status: 'reviewing' })
-  assert.equal(JSON.parse(hook('write-failure', 'Stop')).decision, 'block')
+  const expectWait = (active = false) => {
+    const result = JSON.parse(hook('write-failure', 'Stop', active))
+    assert.equal(result.decision, 'block')
+    assert.match(result.reason, /pr-flow wait/)
+  }
+  expectWait()
+  fs.unlinkSync(dir)
+  fs.mkdirSync(dir)
+  assert.equal(hook('write-failure', 'Stop', true), '')
+  expectWait()
+  expectWait(true)
   assert.equal(hook('write-failure', 'Stop', true), '')
 })
 
@@ -230,9 +240,12 @@ test('removing the last watch clears the session retry without disturbing a sibl
   const session = 'abandoned'
   const marker = state + '/stop-retries/' + hash(session)
   const daemon = state + '/daemon.json'
-  t.after(() => fs.rmSync(daemon, { force: true }))
+  const keys = ['demo/app#41', 'demo/app#42']
+  t.after(() => {
+    for (const file of [daemon, marker, ...keys.map(jobFile)]) fs.rmSync(file, { force: true })
+  })
   save(daemon, { pid: process.pid })
-  for (const key of ['demo/app#41', 'demo/app#42'])
+  for (const key of keys)
     save(jobFile(key), { key, session, status: 'reviewing' })
   assert.match(hook(session, 'Stop'), /pr-flow wait/)
   unregister('demo/app#41')
