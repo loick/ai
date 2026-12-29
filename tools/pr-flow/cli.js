@@ -35,6 +35,7 @@ import {
   persist,
   start,
   controlWatcher,
+  WarningDeliveryError,
   running,
   checkpoint,
   jobFile,
@@ -369,7 +370,7 @@ async function main() {
       if (opt.once || !process.stdout.isTTY || process.env.TERM === 'dumb') return display()
       return liveBoard(rows, opt)
     case 'daemon':
-      return serve()
+      return serve(arg === 'detached')
     case 'reset-backoff':
       return resetBackoff()
     case 'start':
@@ -506,6 +507,8 @@ try {
   if (output !== undefined)
     console.log(typeof output === 'string' ? output : JSON.stringify(output, null, 2))
 } catch (e) {
+  // stderr itself failed or stalled. Keep the warning for the next controller.
+  if (e instanceof WarningDeliveryError) process.exit(1)
   if (
     e.code ||
     e instanceof SyntaxError ||
@@ -515,4 +518,7 @@ try {
     await incident(e, 'CLI ' + (/^[a-z-]{1,24}$/.test(cmd) ? cmd : 'command'))
   console.error(e.message)
   process.exitCode = 1
+} finally {
+  // After the daemon finishes, stray handles must not delay restart.
+  if (cmd === 'daemon') process.exit()
 }

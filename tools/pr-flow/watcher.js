@@ -9,6 +9,7 @@ import { failureKind, gh, pollOperation, withRecovery } from './recovery.js'
 import { sendDraft, publishReview, reviewPolicy, revisionId, StaleReviewDraft } from './review-publication.js'
 import { progress, originSession, stopRetryFile, summarize } from './progress.js'
 import fs from 'node:fs'
+import { Socket } from 'node:net'
 import { spawn, spawnSync } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
@@ -76,6 +77,7 @@ export function persist(p) {
 }
 const daemon = state + '/daemon.json'
 const stopped = state + '/stopped.json'
+const interrupted = state + '/watcher-interrupted.json'
 export function running() {
   const pid = read(daemon)?.pid
   return pid && alive(pid) ? pid : null
@@ -122,6 +124,38 @@ export function halt(deadline = Infinity) {
   return null
 }
 
+// A queued console write can be lost when a controller exits. Acknowledge the
+// warning only after the entire message reaches stderr, including partial writes.
+export class WarningDeliveryError extends Error {}
+function warn(message, deadline) {
+  const data = Buffer.from(message + '\n')
+  return new Promise((resolve, reject) => {
+    const fail = () => reject(new WarningDeliveryError('Could not deliver watcher warning'))
+    const timer = setTimeout(fail, remaining(deadline))
+    function send(offset) {
+      fs.write(2, data, offset, data.length - offset, null, (error, written) => {
+        if (!error && written && offset + written < data.length) return send(offset + written)
+        clearTimeout(timer)
+        if (error || !written) fail()
+        else resolve()
+      })
+    }
+    send(0)
+  })
+}
+
+async function consumeWarning(deadline) {
+  if (!fs.existsSync(interrupted) && !fs.existsSync(daemon)) return
+  const work = read(interrupted)?.pending
+  const detail = Array.isArray(work) && work.length && work.every((item) => typeof item === 'string' && item.trim())
+    ? 'Watcher interrupted after 45 seconds. Pending: ' + work.join(', ')
+    : 'Watcher exited without completing shutdown. Pending work unknown'
+  await warn(detail + '. Check pr-flow status and verify any unfinished writes on GitHub.', deadline)
+  remaining(deadline)
+  fs.rmSync(daemon, { force: true })
+  fs.rmSync(interrupted, { force: true })
+}
+
 export async function controlWatcher(command) {
   const deadline = Date.now() + 60000
   let requestStop = command !== 'start'
@@ -139,6 +173,9 @@ export async function controlWatcher(command) {
       requestStop = false
       remaining(deadline)
       if (!pid) {
+        // A controller may have been interrupted before observing the old exit.
+        // Consume its warning under the lifecycle lock, before any new launch.
+        if (read(stopped)) await consumeWarning(deadline)
         if (command === 'stop') return 'Stopped'
         fs.rmSync(stopped, { force: true })
         return start(deadline)
@@ -146,8 +183,13 @@ export async function controlWatcher(command) {
     } finally {
       release()
     }
+    let warned = false
     do {
       await sleep(Math.min(200, remaining(deadline)))
+      if (!warned && read(daemon)?.isolationFailed) {
+        await warn('Cannot verify watcher isolation. Waiting for pending work to finish.', deadline)
+        warned = true
+      }
     } while (alive(pid))
   }
 }
@@ -157,11 +199,14 @@ export function start(deadline = Infinity) {
     save(stopped, true)
     remaining(deadline)
   }
-  const child = spawn(process.execPath, [process.argv[1], 'daemon'], {
+  const child = spawn(process.execPath, [process.argv[1], 'daemon', 'detached'], {
     detached: true,
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
     cwd: state,
   })
+  // A pipe retains the PID even if the launcher exits before the daemon loads.
+  const pipe = child.stdio[3]
+  pipe.on('error', () => {}).end(String(child.pid), () => pipe.destroy())
   child.unref()
   return child.pid
 }
@@ -1005,12 +1050,16 @@ export function checkpoint(busy = [], scope = {}) {
 }
 async function discover(c) {
   for (const root of c.watcher.roots || []) {
+    if (read(stopped)) return
     const ctx = await current(root)
+    if (read(stopped)) return
     const prs = JSON.parse(
       await gh(root, 'pr', 'list', '--author', '@me', '--json', 'number', '--limit', '100'),
     )
-    for (const { number } of prs)
+    for (const { number } of prs) {
+      if (read(stopped)) return
       await register({ ...ctx, c: config(ctx.repo) }, number, { discovered: true })
+    }
   }
 }
 const banner = state + '/watcher-error.json'
@@ -1078,9 +1127,36 @@ export function startProtection(sync = syncWorktreeLocks) {
   }
 }
 
-export async function serve() {
+// A detached watcher leads its own session. Check both identifiers on the
+// live process, never a saved PID or an inherited environment variable.
+export function isolatedWatcher() {
+  // kill(-1, ...) broadcasts to every permitted process.
+  if (process.pid <= 1) return false
+  const { stdout, status: code } = spawnSync('/bin/ps', ['-p', String(process.pid), '-o', 'pgid=', '-o', 'stat='], {
+    encoding: 'utf8',
+    timeout: 1000,
+  })
+  const [group, status] = stdout?.trim().split(/\s+/) || []
+  return code === 0 && Number(group) === process.pid && status?.includes('s')
+}
+
+export async function serve(detached = false) {
   const release = claim('daemon')
   if (!release) return
+  // Manual daemons must leave inherited descriptors alone. Only start()
+  // supplies the dedicated pipe and the PID of the new session leader.
+  let dedicated = false
+  if (detached) {
+    const pipe = new Socket({ fd: 3, readable: true, writable: false })
+    let pid = ''
+    pipe.setEncoding('utf8').on('data', (chunk) => {
+      pid += chunk
+    })
+    pipe.on('error', () => {})
+    pipe.on('end', () => {
+      dedicated = pid === String(process.pid)
+    })
+  }
   let stopProtection
   let lastDiscovery = 0
   let lastSync = 0
@@ -1088,6 +1164,62 @@ export async function serve() {
   const pending = new Map()
   let previousSessions = new Set()
   const shadow = webhookShadow()
+  let phase = 'registration'
+  let historyPhase
+  async function flush() {
+    const reporting = () => {
+      historyPhase = 'history error reporting'
+    }
+    historyPhase = 'history sync'
+    try {
+      await flushHistory(reporting)
+    } catch (error) {
+      reporting()
+      await report(error)
+    } finally {
+      historyPhase = null
+    }
+  }
+  // Discovery and shutdown can both block the polling loop. Leave headroom for
+  // the controller to observe process exit before its 60-second deadline.
+  let expiry
+  const watchdog = setInterval(() => {
+    if (!read(stopped)) return
+    clearInterval(watchdog)
+    expiry = setTimeout(escalate, 45000)
+  }, 1000)
+  let attempts = 0
+  function escalate() {
+    if (!dedicated || !isolatedWatcher()) {
+      if (dedicated && ++attempts < 3) {
+        expiry = setTimeout(escalate, 500)
+        return
+      }
+      try {
+        const current = read(daemon)
+        if (current?.pid === process.pid) save(daemon, { ...current, isolationFailed: true })
+      } catch {
+        // A failed diagnostic must not exit the watcher while writers are active.
+      }
+      return
+    }
+    const work = [...pending.keys()]
+    if (phase) work.push(phase)
+    if (stopProtection) work.push('worktree protection')
+    if (historyPhase) work.push(historyPhase)
+    try {
+      save(interrupted, { pid: process.pid, pending: work })
+    } finally {
+      // Give Git time to release locks. Freeze JS during this terminal window
+      // so no completion can start new work or release the daemon lock.
+      process.on('SIGTERM', () => {})
+      process.kill(-process.pid, 'SIGTERM')
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000)
+      // Release owned alignment locks before stopping resistant descendants.
+      process.once('exit', () => process.kill(-process.pid, 'SIGKILL'))
+      process.exit(1)
+    }
+  }
   try {
     // Publish under the same lock used to discard stale daemon metadata.
     const publish = () => save(daemon, { pid: process.pid, started: startedAt(process.pid) })
@@ -1107,8 +1239,11 @@ export async function serve() {
           Date.now() - lastDiscovery > c.watcher.interval * 1000
         ) {
           lastDiscovery = Date.now()
+          phase = 'PR discovery'
           await discover(c)
+          if (read(stopped)) break
         }
+        phase = null
         stopProtection ??= startProtection()
         const active = list()
         const currentSessions = sessions(active)
@@ -1118,11 +1253,9 @@ export async function serve() {
         const idle = !active.length && !pending.size
         if (!flushing && Date.now() - lastSync >= 15000) {
           lastSync = Date.now()
-          flushing = flushHistory()
-            .catch(report)
-            .finally(() => {
-              flushing = null
-            })
+          flushing = flush().finally(() => {
+            flushing = null
+          })
         }
         if (c.watcher.auto_stop && idle && !c.watcher.discover_untracked_prs) break
         for (const p of active) {
@@ -1136,17 +1269,26 @@ export async function serve() {
           }
         }
       } catch (e) {
+        phase = 'error reporting'
         await report(e)
       }
       await sleep(2000)
     }
   } finally {
     shadow.sync([])
-    await Promise.allSettled([...pending.values(), stopProtection?.()])
+    phase = null
+    const protection = stopProtection?.().finally(() => {
+      stopProtection = null
+    })
+    await Promise.allSettled([...pending.values(), protection])
     clearRetiredRetries(previousSessions)
+    phase = 'webhook cleanup'
     await shadow.flush()
+    phase = null
     await flushing
-    await flushHistory().catch(report)
+    await flush()
+    clearInterval(watchdog)
+    clearTimeout(expiry)
     fs.rmSync(daemon, { force: true })
     release()
     if (!read(stopped) && list().length) start()

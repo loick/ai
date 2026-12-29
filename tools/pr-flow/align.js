@@ -70,7 +70,11 @@ function defer(signal) {
 function acquire(lock) {
   const fd = fs.openSync(lock, 'wx')
   if (++active === 1) for (const signal of signals) process.on(signal, defer)
-  return () => {
+  // The daemon can exhaust its shutdown grace period during verification.
+  process.once('exit', release)
+  return release
+  function release() {
+    process.off('exit', release)
     try {
       const current = fs.statSync(lock, { throwIfNoEntry: false })
       const owned = fs.fstatSync(fd)
