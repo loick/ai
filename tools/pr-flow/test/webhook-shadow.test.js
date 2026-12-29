@@ -224,6 +224,20 @@ test('nested truncation preserves the next frame generation and duplicate identi
   assert.equal(received[2].start, 3)
 })
 
+test('unindented nested objects preserve the enclosing recovery frame on timeout and next event', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const received = []
+  const read = webhookReader((event, body) => received.push(body), () => 1)
+  const frame = Buffer.from('{"truncated":\n{"repository":\n{"full_name":"org/repo"},"pull_request":\n{"number":42}}\n')
+  const expected = { repository: { full_name: repo }, pull_request: { number: 42 } }
+  read(frame)
+  t.mock.timers.tick(15001)
+  assert.deepEqual(received, [expected])
+  read(frame)
+  read(Buffer.from('{"zen":"ready"}\n'))
+  assert.deepEqual(received, [expected, expected, { zen: 'ready' }])
+})
+
 test('an unfinished frame at the byte limit consumes only its own newline', () => {
   const events = []
   const read = webhookReader((event) => events.push(event), () => 1)

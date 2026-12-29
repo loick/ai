@@ -184,13 +184,15 @@ const frameLimit = 2 ** 21
 let buffered = 0
 
 export function webhookReader(accept, generation, repo) {
-  let started, previous, delivery, last, timer, buffer, candidate
+  // Retain enclosing frames when nested values also start in column zero.
+  const candidates = new Map()
+  let started, previous, delivery, last, timer, buffer
   let size = 0, depth = 0, quoted = false, escaped = false, dropping = false
   function reset() {
     clearTimeout(timer)
     buffered -= buffer?.length || 0
     buffer = undefined
-    candidate = undefined
+    candidates.clear()
     size = depth = 0
     quoted = escaped = dropping = false
   }
@@ -220,7 +222,8 @@ export function webhookReader(accept, generation, repo) {
   }
   function expire() {
     // A truncated prefix may be followed by one complete event and then silence.
-    if (candidate?.depth === depth && buffer[size - 1] === 10) line(candidate)
+    const candidate = candidates.get(depth)
+    if (candidate && buffer[size - 1] === 10) line(candidate)
     reset()
   }
   function grow(byte) {
@@ -251,10 +254,13 @@ export function webhookReader(accept, generation, repo) {
       // A column-zero object may be a nested value or the start of a new frame
       // after truncated JSON. Two adjacent objects disambiguate the latter.
       if (byte === 123 && size && buffer[size - 1] === 10) {
-        if (candidate?.depth === depth && buffer[size - 2] === 125) {
+        const candidate = candidates.get(depth)
+        if (candidate && buffer[size - 2] === 125) {
           line(candidate)
           reset()
-        } else candidate = { offset: size, started: generation(), depth }
+        } else if (candidate || candidates.size < 32) {
+          candidates.set(depth, { offset: size, started: generation() })
+        }
       }
       if (!size) {
         started = generation()
@@ -266,7 +272,10 @@ export function webhookReader(accept, generation, repo) {
       else if (quoted && byte === 92) escaped = true
       else if (byte === 34) quoted = !quoted
       else if (!quoted && (byte === 123 || byte === 91)) depth++
-      else if (!quoted && (byte === 125 || byte === 93)) depth--
+      else if (!quoted && (byte === 125 || byte === 93)) {
+        candidates.delete(depth)
+        depth--
+      }
     }
   }
   read.close = reset
