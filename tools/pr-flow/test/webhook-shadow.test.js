@@ -12,7 +12,7 @@ const home = fs.mkdtempSync(os.tmpdir() + '/pr-flow-shadow-')
 process.env.PR_FLOW_HOME = home
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 const { webhookShadow, shadowInsights } = await import('../webhook-shadow.js')
-const { setConfig, state } = await import('../store.js')
+const { config, configDir, setConfig, state } = await import('../store.js')
 const { insights } = await import('../history.js')
 const repo = 'org/repo'
 const p = { repo, number: 42 }
@@ -24,7 +24,10 @@ const raw = {
   reviewThreads: { nodes: [] },
 }
 const initial = { head: 'old', ci: 'PENDING', ciRunning: true }
-const enable = (flag) => setConfig('watcher.webhook_shadow', String(flag), repo)
+function enable(flag) {
+  setConfig('watcher.webhook_refresh', 'false')
+  setConfig('watcher.webhook_shadow', String(flag), repo)
+}
 const stats = () => insights({ repo }).webhookShadow
 beforeEach(() => {
   fs.rmSync(home, { recursive: true, force: true })
@@ -33,6 +36,7 @@ beforeEach(() => {
 
 test('opt-in per repo, one forwarder, retry delay and shutdown on disable or last unwatch', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  enable(false)
   let starts = 0,
     stops = 0,
     fail,
@@ -168,7 +172,6 @@ test('match both arrival orders, deduplicate deliveries, isolate CI signals and 
 })
 
 test('loopback accepts signed events only and shuts down its forwarder', async (t) => {
-  enable(true)
   const old = process.env.PATH
   process.env.PATH = home + ':' + old
   const shadow = webhookShadow()
@@ -270,7 +273,23 @@ setInterval(()=>{},1000)
   assert.equal(response.statusCode, 204)
   await shadow.flush()
   assert.equal(stats().topics.head, undefined)
+  assert.equal(shadow.due(p), false)
+  const deliver = (key) =>
+    fetch(url, {
+      method: 'POST',
+      body: push,
+      headers: {
+        'x-hub-signature-256': 'sha256=' + createHmac('sha256', key).update(push).digest('hex'),
+        'x-github-delivery': 'push',
+        'x-github-event': 'pull_request',
+      },
+    })
+  assert.equal((await deliver('bad')).status, 403)
+  assert.equal(shadow.due(p), false)
+  assert.equal((await deliver(secret)).status, 204)
+  assert.equal(shadow.due(p), true)
   shadow.sync([])
+  await shadow.flush()
   assert.equal(await until('stopped'), 'yes')
   await assert.rejects(fetch(url))
 })
@@ -304,15 +323,154 @@ test('a late hook matches a poll, a stale one does not, and invalid lines are is
   assert.equal(s.unreadable, 1)
 })
 
-for (const missing of [true, false])
+test('refresh defaults to all watches even with legacy shadow settings and supports opt-out', async () => {
+  assert.equal(config().watcher.interval, 60)
+  assert.throws(() => setConfig('watcher.webhook_refresh', '1'), /boolean/)
+  fs.mkdirSync(configDir + '/profiles', { recursive: true })
+  fs.writeFileSync(configDir + '/profiles/legacy.yaml', 'watcher:\n  webhook_refresh_pr: 42\n')
+  setConfig('profile', 'legacy', repo)
+  setConfig('watcher.webhook_shadow', 'true', repo)
+  assert.equal('webhook_refresh_pr' in config(repo).watcher, false)
+  assert.throws(
+    () => setConfig('watcher.webhook_refresh_pr', '42', repo),
+    /Use watcher.webhook_refresh/,
+  )
+  const other = { repo: 'org/other', number: 42 }
+  const sibling = { ...p, number: 43 }
+  const active = [p, sibling, other]
+  const send = new Map()
+  const shadow = webhookShadow((name, accept) => {
+    send.set(name, accept)
+    return () => send.delete(name)
+  })
+  shadow.sync(active)
+  for (const job of active) {
+    send.get(job.repo)(
+      'pull_request',
+      {
+        repository: { full_name: job.repo },
+        pull_request: { ...pr, number: job.number },
+        action: 'synchronize',
+      },
+      String(job.number),
+    )
+    assert.equal(shadow.due(job), true)
+  }
+  setConfig('watcher.webhook_refresh', 'false', repo)
+  shadow.sync(active)
+  assert.equal(shadow.due(p), false)
+  assert.equal(shadow.due(other), true)
+  shadow.begin(p)(initial, raw)
+  setConfig('watcher.webhook_refresh', 'false')
+  shadow.sync(active)
+  assert.deepEqual([...send.keys()], [repo])
+  shadow.sync([])
+  await shadow.flush()
+  assert.equal(stats().snapshots, 1)
+})
+
+test('refresh tracks external head changes and preserves a newer in-flight read', async () => {
+  let send
+  const shadow = webhookShadow((name, accept) => {
+    send = accept
+    return () => {}
+  })
+  const sync = (head) => shadow.sync([{ ...p, snapshot: { head } }])
+  sync('old')
+  const stale = shadow.begin(p)
+  sync('manual')
+  stale(initial, raw)
+  send('status', { ...header, sha: 'old' }, 'stale')
+  assert.equal(shadow.due(p), false)
+  send('status', { ...header, sha: 'manual' }, 'manual')
+  assert.equal(shadow.due(p), true)
+  shadow.begin(p)({ ...initial, head: 'fresh' }, raw)
+  sync('manual')
+  send('status', { ...header, sha: 'fresh' }, 'fresh')
+  assert.equal(shadow.due(p), true)
+  shadow.sync([])
+  await shadow.flush()
+})
+
+test('a stored head change preserves a newer synchronized candidate until CI reports', async () => {
+  let send
+  const shadow = webhookShadow((name, accept) => {
+    send = accept
+    return () => {}
+  })
+  shadow.sync([{ ...p, snapshot: { head: 'A' } }])
+  send(
+    'pull_request',
+    {
+      ...header,
+      action: 'synchronize',
+      pull_request: { ...pr, head: { sha: 'C' } },
+    },
+    'push',
+  )
+  assert.equal(shadow.due(p), true)
+  shadow.sync([{ ...p, snapshot: { head: 'B' } }])
+  shadow.begin(p)({ ...initial, head: 'B' }, raw)
+  assert.equal(shadow.due(p), false)
+  send('status', { ...header, sha: 'C' }, 'ci')
+  assert.equal(shadow.due(p), true)
+  shadow.sync([])
+  await shadow.flush()
+})
+
+test('candidate CI can trigger independently and cooldown survives last watch pausing', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  let send
+  const shadow = webhookShadow((name, accept) => {
+    send = accept
+    return () => {}
+  })
+  shadow.sync([{ ...p, snapshot: initial }])
+  const push = { ...header, action: 'synchronize' }
+  send('pull_request', push, 'push')
+  const finish = shadow.begin(p, true)
+  finish(initial, raw)
+  t.mock.timers.tick(5000)
+  send('pull_request', push, 'push')
+  assert.equal(shadow.due(p), false)
+  send('status', { ...header, sha: 'new' }, 'candidate')
+  assert.equal(shadow.due(p), true)
+  const read = shadow.begin(p, true)
+  send('status', { ...header, sha: 'old' }, 'in-flight')
+  read(initial, raw)
+  t.mock.timers.tick(5000)
+  assert.equal(shadow.due(p), true)
+  shadow.begin(p, true)(initial, raw)
+  shadow.sync([{ ...p, paused: true }])
+  shadow.sync([p])
+  send('pull_request', push, 'fresh')
+  assert.equal(shadow.due(p), false)
+  t.mock.timers.tick(5000)
+  assert.equal(shadow.due(p), true)
+  shadow.sync([])
+  await shadow.flush()
+  const summary = stats()
+  assert.equal(summary.earlyReads, 3)
+  assert.equal(summary.snapshots, 0)
+  assert.equal(summary.ciSignals, 0)
+  assert.deepEqual(summary.topics, {})
+})
+
+for (const [missing, refresh] of [
+  [true, false],
+  [false, false],
+  [false, true],
+])
   test(
     missing
       ? 'a missing extension cannot stop polling'
-      : 'a webhook never advances the polling deadline or changes the tracked job',
+      : refresh
+        ? 'refresh coalesces bursts and respects retry, pause and cooldown before reading GitHub'
+        : 'shadow mode never advances the polling deadline or changes the tracked job',
     async (t) => {
       const { tickOne, persist, jobFile } = await import('../watcher.js')
       const { read, save } = await import('../store.js')
-      enable(true)
+      if (!refresh && !missing) enable(true)
       const old = process.env.PATH
       process.env.PATH = home + ':' + old
       t.after(() => {
@@ -381,6 +539,42 @@ console.log(fs.readFileSync(home+'/response','utf8'))
       assert.equal(before.snapshot.head, 'old')
       respond('new')
       if (!missing) send('pull_request', { ...header, action: 'synchronize' }, 'notification')
+      if (refresh) {
+        before.block = null
+        before.task = { claimed: true }
+        save(file, before)
+        setConfig('watcher.webhook_refresh', 'false', repo)
+        await tickOne(key, false, observer)
+        assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'x')
+        setConfig('watcher.webhook_refresh', 'true', repo)
+        send('status', { ...header, sha: 'new' }, 'candidate')
+        for (const wait of [
+          { paused: true },
+          { block: 'manual' },
+          { pollRetry: true },
+          { readRetry: true },
+          { writeWait: true, reviewDraft: { delivery: { nextAt: Date.now() + 60000 } } },
+        ]) {
+          save(file, { ...before, ...wait })
+          await tickOne(key, false, observer)
+          assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'x')
+        }
+        save(file, before)
+        respond('authoritative')
+        await tickOne(key, false, observer)
+        assert.equal(read(file).snapshot.head, 'authoritative')
+        assert.equal(observer.due(p), false)
+        await tickOne(key, false, observer)
+        assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'xx')
+        await observer.flush()
+        assert.equal(stats().earlyReads, 1)
+        save(file, { ...read(file), last: 0 })
+        await tickOne(key, false, observer)
+        assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'xxx')
+        await observer.flush()
+        assert.equal(stats().earlyReads, 1)
+        return
+      }
       await tickOne(key, false, observer)
       assert.deepEqual(read(file), before)
       assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'x')
@@ -389,7 +583,8 @@ console.log(fs.readFileSync(home+'/response','utf8'))
       assert.equal(read(file).snapshot.head, 'new')
       assert.equal(fs.readFileSync(home + '/calls', 'utf8'), 'xx')
       await observer.flush()
-      assert.equal(stats().topics.head.hookFirst, missing ? 0 : 1)
+      if (missing) assert.equal(stats().topics.head, undefined)
+      else assert.equal(stats().topics.head.hookFirst, 1)
       shadow.sync([])
     },
   )

@@ -754,20 +754,21 @@ async function pollPR(key, manual, shadow) {
       return
     const cooling = p.writeWait && (githubWriteStatus().until || p.reviewDraft?.delivery?.nextAt > Date.now())
     if (cooling && Date.now() - p.last < c.watcher.interval * 1000) return
-    if (
-      !manual &&
-      !p.writeWait &&
-      Date.now() - p.last < c.watcher.interval * 1000 &&
-      (p.pollRetry ||
-        p.readRetry ||
-        ((p.paused || p.block || !files(state + '/requests/' + hash(key)).length) &&
-          !['refreshing', 'verifying', 'queued'].includes(p.status)))
-    )
-      return
+    let early = false
+    if (!manual && !p.writeWait && Date.now() - p.last < c.watcher.interval * 1000) {
+      if (p.pollRetry || p.readRetry) return
+      if (
+        (p.paused || p.block || !files(state + '/requests/' + hash(key)).length) &&
+        !['refreshing', 'verifying', 'queued'].includes(p.status)
+      ) {
+        if (p.paused || p.block || !c.watcher.webhook_refresh || !shadow?.due(p)) return
+        early = true
+      }
+    }
     const saveNow = () => persist(p)
     try {
       if (!cooling) delete p.writeWait
-      const observe = shadow?.begin(p)
+      const observe = shadow?.begin(p, early)
       const s = await snapshot(p, undefined, observe)
       if (s.closed) observe?.(s)
       p.synced = Date.now()

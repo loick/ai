@@ -270,11 +270,21 @@ function observeRepo(repo, start) {
     retryAt = 0
   const log = (kind, fields) => record(repo, kind, fields)
   function point(number, kind, topic, id) {
-    if (id)
-      log(kind, {
-        topic,
-        key: hash(JSON.stringify([prs.get(number).session, number, topic, id])),
-      })
+    if (!id) return
+    const pr = prs.get(number)
+    if (pr.refresh) {
+      if (kind === 'hook') pr.pending = true
+      return
+    }
+    log(kind, {
+      topic,
+      key: hash(JSON.stringify([pr.session, number, topic, id])),
+    })
+  }
+  function confirmHead(pr, head) {
+    pr.head = head
+    // A synchronize event can already refer to the next push.
+    if (pr.candidate?.sha === head) pr.candidate = undefined
   }
   function expireCandidate(pr) {
     if (pr.candidate?.expires <= Date.now()) pr.candidate = undefined
@@ -297,13 +307,14 @@ function observeRepo(repo, start) {
         if (pr.head === sha) pr.ciSignal = Symbol()
         else if (pr.candidate?.sha === sha) pr.candidate.signal = Symbol()
         else continue
-        log('ciSignal')
+        if (pr.refresh) pr.pending = true
+        else log('ciSignal')
       }
       return
     }
     const number = body.pull_request?.number ?? body.issue?.number
     const pr = prs.get(number)
-    if (!pr?.baseline || pr.generation > started) return
+    if (!(pr?.refresh || pr?.baseline) || pr.generation > started) return
     if (event === 'pull_request') {
       if (action === 'synchronize') {
         expireCandidate(pr)
@@ -322,11 +333,24 @@ function observeRepo(repo, start) {
     }
   }
   return {
-    sync(numbers) {
-      for (const n of prs.keys()) if (!numbers.has(n)) prs.delete(n)
-      for (const n of numbers)
-        if (!prs.has(n))
-          prs.set(n, { generation: ++generation, session: randomBytes(16).toString('hex') })
+    sync(heads, refresh) {
+      for (const n of prs.keys()) if (!heads.has(n)) prs.delete(n)
+      for (const [n, head] of heads) {
+        const pr = prs.get(n)
+        if (pr?.refresh !== refresh) {
+          prs.set(n, {
+            refresh,
+            trackedHead: head,
+            head: refresh ? head : undefined,
+            generation: ++generation,
+            session: randomBytes(16).toString('hex'),
+          })
+        } else if (refresh && head !== pr.trackedHead) {
+          // A manual read may advance the stored head. An unchanged job can lag an in-flight read.
+          pr.trackedHead = head
+          confirmHead(pr, head)
+        }
+      }
       if (stop || Date.now() < retryAt) return
       log('start')
       const started = Date.now()
@@ -346,15 +370,27 @@ function observeRepo(repo, start) {
       prs.clear()
       stop?.()
     },
-    begin(number) {
+    due(number) {
+      return !!prs.get(number)?.pending
+    },
+    begin(number, early) {
       const pr = prs.get(number)
       if (!pr) return
+      // Consume before the read so deliveries during it can request another snapshot.
+      pr.pending = false
+      if (early) log('earlyRead')
       // Token identity distinguishes signals arriving during this read, even in the same millisecond.
+      const trackedHead = pr.trackedHead
       const before = pr.ciSignal
       return (snapshot, raw) => {
         if (pr !== prs.get(number)) return
         if (snapshot.closed) {
           if (pr.baseline) point(number, 'poll', 'closed', snapshot.head)
+          return
+        }
+        if (pr.refresh) {
+          if (pr.trackedHead !== trackedHead) return
+          confirmHead(pr, snapshot.head)
           return
         }
         const comments = new Set()
@@ -400,23 +436,28 @@ function observeRepo(repo, start) {
 
 export function webhookShadow(start = forward) {
   const repos = new Map()
+  // Keep the rate limit across pause/resume even when the last watch drops the forwarder.
+  const cooldowns = new Map()
+  const key = (p) => p.repo.toLowerCase() + '#' + p.number
   return {
     sync(active) {
+      for (const [id, until] of cooldowns) if (until <= Date.now()) cooldowns.delete(id)
       const wanted = new Map()
       for (const p of active) {
         if (p.paused || typeof p.repo !== 'string') continue
         const repo = p.repo.toLowerCase()
-        if (!wanted.has(repo)) wanted.set(repo, new Set())
-        wanted.get(repo).add(p.number)
+        if (!wanted.has(repo)) wanted.set(repo, new Map())
+        wanted.get(repo).set(p.number, p.snapshot?.head)
       }
-      for (const [repo, numbers] of wanted) {
+      for (const [repo, heads] of wanted) {
         try {
-          if (!config(repo).watcher.webhook_shadow) {
+          const watcher = config(repo).watcher
+          if (!watcher.webhook_refresh && !watcher.webhook_shadow) {
             wanted.delete(repo)
             continue
           }
           if (!repos.has(repo)) repos.set(repo, observeRepo(repo, start))
-          repos.get(repo).sync(numbers)
+          repos.get(repo).sync(heads, watcher.webhook_refresh)
         } catch {
           wanted.delete(repo)
         }
@@ -434,10 +475,17 @@ export function webhookShadow(start = forward) {
       reportLoss()
       await warning
     },
-    begin(p) {
+    due(p) {
+      return (
+        Date.now() >= (cooldowns.get(key(p)) ?? 0) &&
+        !!repos.get(p.repo.toLowerCase())?.due(p.number)
+      )
+    },
+    begin(p, early = false) {
       if (typeof p.repo !== 'string') return
-      const finish = repos.get(p.repo.toLowerCase())?.begin(p.number)
+      const finish = repos.get(p.repo.toLowerCase())?.begin(p.number, early)
       if (!finish) return
+      if (early) cooldowns.set(key(p), Date.now() + 5000)
       return (snapshot, raw) => {
         try {
           finish(snapshot, raw)
@@ -509,6 +557,7 @@ export function shadowInsights(since, include, now = Date.now()) {
   const window = 300000
   const summary = {
     starts: 0,
+    earlyReads: 0,
     capacityRejections: 0,
     truncated: false,
     deliveries: 0,
@@ -541,6 +590,7 @@ export function shadowInsights(since, include, now = Date.now()) {
   const leads = new Map()
   const counters = {
     start: 'starts',
+    earlyRead: 'earlyReads',
     capacityRejection: 'capacityRejections',
     delivery: 'deliveries',
     disconnect: 'disconnects',
