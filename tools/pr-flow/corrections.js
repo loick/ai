@@ -4,7 +4,7 @@ import { progress, summarize } from './progress.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { state, check, git, read, save, locked } from './store.js'
+import { state, check, checkPush, git, read, save, locked } from './store.js'
 import { snapshot, reply, resolve, needsReply, manualFeedback } from './github.js'
 import { initiative } from './publish.js'
 
@@ -31,6 +31,7 @@ export async function restack(p, s, oldBase) {
   return worktree(p, s, async (dir) => {
     await git(dir, 'rebase', '--onto', s.base, oldBase)
     const sha = await git(dir, 'rev-parse', 'HEAD')
+    await checkPush(dir, p.repo)
     await git(
       dir,
       'push',

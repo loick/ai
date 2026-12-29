@@ -1,7 +1,6 @@
 import fs from 'node:fs'
 import { StringDecoder } from 'node:string_decoder'
-import { createServer } from 'node:http'
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { fork } from 'node:child_process'
 import { config, hash, state } from './store.js'
 
@@ -166,57 +165,83 @@ function* lines(path, summary) {
   }
 }
 
-let reading = 0
-function receive(repo, path, secret, accept, generation) {
-  return createServer({ requestTimeout: 10000 }, async (req, res) => {
-    if (req.method !== 'POST' || req.url !== path) return res.writeHead(404).end()
-    const signature = req.headers['x-hub-signature-256']
-    const event = req.headers['x-github-event']
-    const delivery = req.headers['x-github-delivery']
-    if (!delivery || !/^sha256=[a-f0-9]{64}$/.test(signature || '')) return res.writeHead(403).end()
-    const limit = 2 ** 21
-    const length = Number(req.headers['content-length'] ?? limit)
-    if (length > limit) return res.writeHead(413, { Connection: 'close' }).end()
-    if (reading >= 4) {
-      record(repo, 'capacityRejection')
-      return res.writeHead(503, { Connection: 'close' }).end()
-    }
-    const started = generation()
-    reading++
-    const deadline = setTimeout(() => req.destroy(), 10000)
+// gh-webhook writes each raw JSON object followed by a newline. No HTTP headers
+// cross the pipe, so prefer the most specific object when fields overlap.
+function eventType(body) {
+  if (body.check_run) return 'check_run'
+  if (body.check_suite) return 'check_suite'
+  if (body.workflow_run) return 'workflow_run'
+  if (body.sha && body.state) return 'status'
+  if (body.issue && body.comment) return 'issue_comment'
+  if (body.thread) return 'pull_request_review_thread'
+  if (body.review) return 'pull_request_review'
+  if (body.comment) return 'pull_request_review_comment'
+  if (body.pull_request) return 'pull_request'
+  if (body.zen) return 'ping'
+}
+
+export function webhookReader(accept, generation) {
+  const limit = 2 ** 21
+  let started, previous, delivery, last, newline = true
+  let chunks = [], size = 0, depth = 0, quoted = false, escaped = false
+  function line() {
     try {
-      const buffer = Buffer.allocUnsafe(length)
-      let size = 0
-      for await (const chunk of req) {
-        if (size + chunk.length > length) return res.writeHead(413).end()
-        size += chunk.copy(buffer, size)
-      }
-      const raw = buffer.subarray(0, size)
-      const mac = createHmac('sha256', secret).update(raw).digest()
-      if (!timingSafeEqual(mac, Buffer.from(signature.slice(7), 'hex')))
-        return res.writeHead(403).end()
-      accept(event, JSON.parse(raw), delivery, started)
-      res.writeHead(204).end()
+      const raw = Buffer.concat(chunks, size).toString('utf8')
+      const body = JSON.parse(raw)
+      const event = eventType(body)
+      if (!event) return
+      // Only consecutive identical bodies are retries. A thread can be resolved twice.
+      const digest = hash(started + ':' + raw)
+      const now = Date.now()
+      if (previous !== digest || now - last > 5000) delivery = Symbol()
+      last = now
+      previous = digest
+      accept(event, body, delivery, started)
     } catch {
-      res.writeHead(400).end()
-    } finally {
-      clearTimeout(deadline)
-      reading--
+      // Ignore malformed extension output. Polling remains authoritative.
     }
-  })
+  }
+  return (chunk) => {
+    let offset = 0
+    for (let i = 0; i < chunk.length; i++) {
+      const byte = chunk[i]
+      // A new top-level object after a truncated line resynchronizes the stream.
+      if (newline && byte === 123 && size) {
+        chunks = []
+        size = depth = 0
+        offset = i
+      }
+      newline = byte === 10
+      if (!size) started = generation()
+      if (byte === 10 && (depth <= 0 || size > limit || quoted)) {
+        if (size && size <= limit) {
+          chunks.push(chunk.subarray(offset, i))
+          line()
+        }
+        chunks = []
+        size = depth = 0
+        quoted = escaped = false
+        offset = i + 1
+        continue
+      }
+      if (++size > limit) continue
+      if (escaped) escaped = false
+      else if (quoted && byte === 92) escaped = true
+      else if (byte === 34) quoted = !quoted
+      else if (!quoted && byte === 123) depth++
+      else if (!quoted && byte === 125) depth--
+    }
+    if (size && size <= limit) chunks.push(chunk.subarray(offset))
+  }
 }
 
 function forward(repo, accept, failed, generation) {
-  const secret = randomBytes(32).toString('hex')
-  const path = '/events/' + randomBytes(16).toString('hex')
-  const server = receive(repo, path, secret, accept, generation)
   let child
   let stopped = false
   function stop() {
     if (stopped) return
     stopped = true
-    server.close()
-    server.closeAllConnections()
+    child?.stdout?.destroy()
     if (child?.connected) child.disconnect()
   }
   function disconnect(reason) {
@@ -224,40 +249,26 @@ function forward(repo, accept, failed, generation) {
     stop()
     failed(reason)
   }
-  server.on('error', () => disconnect({ category: 'listener' }))
-  server.listen(0, '127.0.0.1', () => {
-    if (stopped) return server.close()
-    const url = 'http://127.0.0.1:' + server.address().port + path
-    try {
-      child = fork(new URL('./webhook-forward.js', import.meta.url), {
-        detached: true,
-        stdio: 'ignore',
-        execArgv: [],
-      })
-      child.on('error', () => disconnect({ category: 'spawn' }))
-      child.once('exit', () => disconnect({ category: 'supervisor' }))
-      child.once('message', disconnect)
-      child.send(
-        [
-          'webhook',
-          'forward',
-          '--repo',
-          repo,
-          '--events',
-          events.join(','),
-          '--secret',
-          secret,
-          '--url',
-          url,
-        ],
-        (error) => {
-          if (error) disconnect({ category: 'spawn' })
-        },
-      )
-    } catch {
-      disconnect({ category: 'spawn' })
-    }
-  })
+  try {
+    child = fork(new URL('./webhook-forward.js', import.meta.url), {
+      detached: true,
+      stdio: ['ignore', 'pipe', 'ignore', 'ipc'],
+      execArgv: [],
+    })
+    child.on('error', () => disconnect({ category: 'spawn' }))
+    child.once('exit', () => disconnect({ category: 'supervisor' }))
+    child.once('message', disconnect)
+    child.stdout.on('error', () => disconnect({ category: 'pipe' }))
+    child.stdout.on('data', webhookReader(accept, generation))
+    child.send(
+      ['webhook', 'forward', '--repo', repo, '--github-host', 'github.com', '--events', events.join(',')],
+      (error) => {
+        if (error) disconnect({ category: 'spawn' })
+      },
+    )
+  } catch {
+    queueMicrotask(() => disconnect({ category: 'spawn' }))
+  }
   return stop
 }
 

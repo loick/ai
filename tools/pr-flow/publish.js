@@ -1,7 +1,7 @@
 import { gh, verifiedWrite } from './recovery.js'
-import { trackedPRs, check, git, hash, state, read, save, locked } from './store.js'
+import { trackedPRs, check, checkPush, git, hash, state, read, save, locked } from './store.js'
 import { checkReservation, localWork, reservePublication, trackStage } from './work.js'
-import { review, preview } from './review.js'
+import { review, localReviewPolicy, preview } from './review.js'
 export const record = (repo, branch) => state + '/local/' + hash(repo + ':' + branch) + '.json'
 export const initiative = (repo, name) => state + '/initiatives/' + hash(repo + ':' + name) + '.json'
 export async function local(ctx, opt) {
@@ -82,10 +82,12 @@ export async function localReview(ctx, opt) {
       const prior = previous?.baseSha === l.baseSha ? previous : null
       const intent = opt.intent || prior?.intent || check(opt.plan && 'preview', 'Provide --intent')
       if (opt.plan) return preview(l.diff, l.c, l.author)
-      if (prior?.head === l.head && prior.intent === intent && !opt.again) return prior
+      const policy = localReviewPolicy(l.c, l.author)
+      const compatible = prior?.policy === policy
+      if (compatible && prior.head === l.head && prior.intent === intent && !opt.again) return prior
       const rounds = (prior?.rounds || 0) + 1
       const incremental =
-        prior &&
+        compatible &&
         prior.head !== l.head &&
         !prior.findings.length &&
         prior.intent === intent &&
@@ -104,6 +106,7 @@ export async function localReview(ctx, opt) {
       })
       const data = {
         ...report,
+        policy,
         comparisons: [
           ...(prior?.comparisons ?? (prior?.comparison ? [prior.comparison] : [])),
           ...(report.comparison ? [report.comparison] : []),
@@ -143,6 +146,7 @@ export async function publish(ctx, opt, register) {
       const review =
         cached?.head === l.head &&
         cached.baseSha === l.baseSha &&
+        cached.policy === localReviewPolicy(l.c, l.author ?? cached.author) &&
         (!opt.intent || cached.intent === opt.intent)
           ? cached
           : null
@@ -165,6 +169,7 @@ export async function publish(ctx, opt, register) {
       check((await git(l.root, 'rev-parse', 'HEAD')) === l.head, 'Branch changed')
       opt.initiative ||= review?.initiative
       opt.initiative = await reservePublication(l, opt, trackedPRs)
+      await checkPush(l.root, l.repo)
       await git(l.root, 'push', 'origin', l.head + ':refs/heads/' + l.branch)
       const body = opt.body || title
       const url = await verifiedWrite(

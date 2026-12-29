@@ -29,7 +29,7 @@ import {
   jobFile,
 } from './store.js'
 import { capacity, checkReservation, localWork, published } from './work.js'
-import { deltaDecisions, review, reviewInputs, validationJob } from './review.js'
+import { deltaDecisions, review, localReviewPolicy, reviewInputs, validationJob } from './review.js'
 import { snapshot, fetchRefs, advance, manualFeedback, humanReview, replyPublished } from './github.js'
 import { bindOrigin, budgetReached, enqueue, ordered, resetBudget } from './origin.js'
 import { stop, finishResponses } from './corrections.js'
@@ -226,6 +226,7 @@ export async function register(ctx, number, opt = {}, prior) {
       (!opt.intent || opt.intent === cached.intent) &&
       cached.head === s.head &&
       cached.baseSha === s.base &&
+      cached.policy === localReviewPolicy(c, p.author ?? cached.author) &&
       !cached.findings.length
     ) {
       Object.assign(p, {

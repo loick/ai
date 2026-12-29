@@ -129,6 +129,8 @@ exec "${real}" "$@"
   cli('sync')
   assert.equal(show().status, 'CLOSED')
   const commit = (root, name, value) => {
+    fs.mkdirSync(root + '/diagnostics', { recursive: true })
+    name = 'diagnostics/' + name
     fs.writeFileSync(root + '/' + name, value)
     git('-C', root, 'add', name)
     git(
@@ -141,14 +143,20 @@ exec "${real}" "$@"
   }
   const tip = (root) => git('-C', root, 'rev-parse', 'HEAD').toString().trim()
 
+  const before = tip(remote)
+  git('-C', dir, 'commit', '--allow-empty', '-m', 'unrelated work')
+  await assert.rejects(sync(), /Archive has unrelated commits/)
+  assert.equal(tip(remote), before)
+  git('-C', dir, 'reset', '--hard', before)
+
   // A local export survived an outage and another machine has since pushed.
   commit(dir, 'local', 'first')
   commit(other, 'remote', 'second')
   git('-C', other, 'push', 'origin', 'HEAD')
   await sync()
   assert.equal(tip(dir), tip(remote))
-  assert.equal(fs.readFileSync(dir + '/remote', 'utf8'), 'second')
-  assert.equal(fs.readFileSync(dir + '/local', 'utf8'), 'first')
+  assert.equal(fs.readFileSync(dir + '/diagnostics/remote', 'utf8'), 'second')
+  assert.equal(fs.readFileSync(dir + '/diagnostics/local', 'utf8'), 'first')
 
   // Another machine wins the race after fetching but before pushing.
   git('-C', other, 'pull', '--ff-only')
@@ -157,7 +165,7 @@ exec "${real}" "$@"
   remember({ ...active, status: 'reviewing' })
   await sync()
   assert.equal(tip(dir), tip(remote))
-  assert.equal(fs.readFileSync(dir + '/concurrent', 'utf8'), 'other export')
+  assert.equal(fs.readFileSync(dir + '/diagnostics/concurrent', 'utf8'), 'other export')
   assert.deepEqual(files(state + '/pending-memory'), [])
 
   // A successful write can lose its response. Confirm it from the remote.
@@ -178,7 +186,7 @@ exec "${real}" "$@"
   assert.equal(tip(dir), original)
   assert.equal(tip(remote), tip(other))
   assert.equal(git('-C', dir, 'status', '--porcelain').length, 0)
-  assert.equal(fs.readFileSync(dir + '/local', 'utf8'), 'local edit')
+  assert.equal(fs.readFileSync(dir + '/diagnostics/local', 'utf8'), 'local edit')
   assert.ok(files(state + '/pending-memory').length)
 })
 

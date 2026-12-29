@@ -3,7 +3,7 @@ import { capacity } from './work.js'
 import { recurrence, signals } from './recurrence.js'
 import { gh, readWithRetry, verifiedWrite } from './recovery.js'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { check, config, files, git, hash, locked, read, state } from './store.js'
+import { check, checkPush, config, files, git, hash, locked, read, state } from './store.js'
 import { manualFeedback, ciEvidence, fingerprint, fresh, fetchRefs, needsDecision, needsReply } from './github.js'
 import { delegationPrompt, originSession, progress, summarize, takeLimits } from './progress.js'
 import { stop, learn } from './corrections.js'
@@ -464,6 +464,7 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
       await git(p.root, 'diff', '--check', t.integration ? s.base : s.head, result)
       await fresh(p, s)
       const ref = 'refs/heads/' + s.branch
+      await checkPush(p.root, p.repo)
       p.pendingPush = result
       persist(p)
       try {

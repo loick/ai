@@ -1,17 +1,14 @@
-import { once } from 'node:events'
-import { request } from 'node:http'
 import { execFileSync, spawn } from 'node:child_process'
 import { test, after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
-import { createHmac } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 const home = fs.mkdtempSync(os.tmpdir() + '/pr-flow-shadow-')
 process.env.PR_FLOW_HOME = home
 after(() => fs.rmSync(home, { recursive: true, force: true }))
-const { webhookShadow, shadowInsights } = await import('../webhook-shadow.js')
+const { webhookShadow, shadowInsights, webhookReader } = await import('../webhook-shadow.js')
 const { config, configDir, setConfig, state } = await import('../store.js')
 const { insights } = await import('../history.js')
 const repo = 'org/repo'
@@ -171,7 +168,42 @@ test('match both arrival orders, deduplicate deliveries, isolate CI signals and 
     assert.doesNotMatch(fs.readFileSync(dir + name, 'utf8'), /private-|delivery1|unseen/)
 })
 
-test('loopback accepts signed events only and shuts down its forwarder', async (t) => {
+test('private pipe frames split and multiline events and isolates malformed or oversized output', () => {
+  const received = []
+  let generation = 1
+  const read = webhookReader((event, body, id, start) => received.push({ event, id, start }), () => generation)
+  read(Buffer.from('invalid\nnull\n{"zen":"' + 'x'.repeat(2 ** 21) + '"}\n'))
+  const thread = { ...header, thread: { node_id: 'a' }, action: 'resolved' }
+  const bytes = Buffer.from(JSON.stringify({ ...thread, text: '💡 " }' }, null, 2) + '\n')
+  read(bytes.subarray(0, 3))
+  generation++
+  for (const byte of bytes.subarray(3)) read(Buffer.from([byte]))
+  read(Buffer.from('{"truncated":\n'))
+  read(bytes)
+  read(Buffer.from([
+    { ...thread, action: 'unresolved' },
+    { ...thread, text: '💡 " }' },
+    { ...header, review: {} },
+    { ...header, comment: {} },
+    { issue: {}, comment: {} },
+    { check_run: {}, check_suite: {} },
+    { check_suite: {} },
+    { workflow_run: {} },
+    { state: 'success', sha: 'old' },
+    header,
+    { zen: 'hello' },
+  ].map((payload) => JSON.stringify(payload) + '\n').join('')))
+  assert.deepEqual(received.map((r) => r.event), [
+    ...Array(4).fill('pull_request_review_thread'),
+    'pull_request_review', 'pull_request_review_comment', 'issue_comment',
+    'check_run', 'check_suite', 'workflow_run', 'status', 'pull_request', 'ping',
+  ])
+  assert.equal(received[0].start, 1)
+  assert.equal(received[1].start, 2)
+  assert.notEqual(received[1].id, received[3].id)
+})
+
+test('isolated forwarders receive events without secrets or a listening socket and stop cleanly', async (t) => {
   const old = process.env.PATH
   process.env.PATH = home + ':' + old
   const shadow = webhookShadow()
@@ -190,6 +222,9 @@ function publish(file, text) {
 }
 process.on('SIGTERM',()=>{publish('stopped','yes');process.exit()})
 publish('args',JSON.stringify(args))
+const send = () => console.log(JSON.stringify(${JSON.stringify({ ...header, action: 'synchronize' })}))
+send()
+send()
 setInterval(()=>{},1000)
 `,
     { mode: 0o700 },
@@ -204,94 +239,24 @@ setInterval(()=>{},1000)
   shadow.sync([p, sibling, other])
   shadow.begin(p)(initial, raw)
   const args2 = JSON.parse(await until('args2'))
-  const url2 = args2[args2.indexOf('--url') + 1]
   const args = JSON.parse(await until('args'))
-  assert.deepEqual(args.slice(0, 4), ['webhook', 'forward', '--repo', repo])
-  const url = args[args.indexOf('--url') + 1]
-  assert.equal(new URL(url).hostname, '127.0.0.1')
-  const secret = args[args.indexOf('--secret') + 1]
-  const body = JSON.stringify(header)
-  const post = (key) =>
-    fetch(url, {
-      method: 'POST',
-      body,
-      headers: {
-        'x-hub-signature-256': 'sha256=' + createHmac('sha256', key).update(body).digest('hex'),
-        'x-github-delivery': 'unique',
-        'x-github-event': 'ping',
-      },
-    })
-  assert.notEqual(new URL(url).pathname, new URL(url2).pathname)
-  assert.equal((await fetch(new URL(new URL(url2).pathname, url), { method: 'POST' })).status, 404)
-  const stalled = []
-  for (let i = 0; i < 4; i++) {
-    const req = request(i % 2 ? url : url2, {
-      method: 'POST',
-      headers: {
-        Expect: '100-continue',
-        'x-hub-signature-256': 'sha256=' + '0'.repeat(64),
-        'x-github-delivery': 'stalled',
-      },
-    })
-    stalled.push(req)
-    req.flushHeaders()
-    await once(req, 'continue')
+  for (const [argv, name] of [[args, repo], [args2, other.repo]]) {
+    assert.deepEqual(argv.slice(0, 7), ['webhook', 'forward', '--repo', name, '--github-host', 'github.com', '--events'])
+    assert.equal(argv.length, 8)
   }
-  assert.equal((await post(secret)).status, 503)
-  await Promise.all(
-    stalled.map(async (req) => {
-      req.end(body)
-      const [response] = await once(req, 'response')
-      response.resume()
-      assert.equal(response.statusCode, 403)
-    }),
-  )
-  assert.equal((await post('incorrect')).status, 403)
-  assert.equal((await post(secret)).status, 204)
-  await shadow.flush()
-  assert.equal(stats().pings, 1)
+  for (let i = 0; i < 100 && !stats().duplicates; i++) {
+    await sleep(20)
+    await shadow.flush()
+  }
   assert.equal(stats().deliveries, 1)
-  assert.equal(stats().capacityRejections, 1)
-  const push = JSON.stringify({ ...header, action: 'synchronize' })
-  const late = request(url, {
-    method: 'POST',
-    headers: {
-      Expect: '100-continue',
-      'x-hub-signature-256': 'sha256=' + createHmac('sha256', secret).update(push).digest('hex'),
-      'x-github-delivery': 'late',
-      'x-github-event': 'pull_request',
-    },
-  })
-  late.flushHeaders()
-  await once(late, 'continue')
-  shadow.sync([sibling, other])
-  shadow.sync([p, sibling, other])
-  shadow.begin(p)(initial, raw)
-  late.end(push)
-  const [response] = await once(late, 'response')
-  response.resume()
-  assert.equal(response.statusCode, 204)
-  await shadow.flush()
-  assert.equal(stats().topics.head, undefined)
-  assert.equal(shadow.due(p), false)
-  const deliver = (key) =>
-    fetch(url, {
-      method: 'POST',
-      body: push,
-      headers: {
-        'x-hub-signature-256': 'sha256=' + createHmac('sha256', key).update(push).digest('hex'),
-        'x-github-delivery': 'push',
-        'x-github-event': 'pull_request',
-      },
-    })
-  assert.equal((await deliver('bad')).status, 403)
-  assert.equal(shadow.due(p), false)
-  assert.equal((await deliver(secret)).status, 204)
+  assert.equal(stats().duplicates, 1)
   assert.equal(shadow.due(p), true)
+  assert.equal(shadow.due(other), false)
+  assert.equal(shadow.due(sibling), false)
   shadow.sync([])
   await shadow.flush()
   assert.equal(await until('stopped'), 'yes')
-  await assert.rejects(fetch(url))
+  assert.equal(await until('stopped2'), 'yes')
 })
 
 test('a late hook matches a poll, a stale one does not, and invalid lines are isolated', async (t) => {
