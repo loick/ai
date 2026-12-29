@@ -1035,11 +1035,19 @@ test('CI policy applies on every revision and never times out into a push', asyn
   const snapshot = { head: 'a', ci: 'NONE' }
   assert.ok(awaitingCI(p, snapshot, policy, 0))
   assert.equal(awaitingCI(p, snapshot, policy, 60000), false)
-  const { advance } = await import('../github.js')
-  const job = { seen: [], requests: [], reviewed: 'a', reviewBase: 'b' }
+  const { processSnapshot } = await import('../watcher.js')
+  const job = { mode: 'ready', seen: [], requests: [], findings: [], reviewed: 'a', reviewBase: 'b' }
   const clean = { ...snapshot, draft: false, base: 'b', events: [], clean: true }
-  assert.equal(await advance({ ...job, mode: 'ready' }, clean), 'ready-for-you')
-  assert.equal(await advance({ ...job, mode: 'auto-merge' }, clean), 'waiting')
+  const calls = fs.readFileSync(temp + '/calls', 'utf8')
+  await processSnapshot(job, clean, defaults)
+  assert.equal(job.status, 'waiting-for-ci')
+  job.ciWait.since -= policy.ci_start_grace_seconds * 1000
+  await processSnapshot(job, clean, defaults)
+  assert.equal(job.status, 'ready-for-you')
+  job.mode = 'auto-merge'
+  await processSnapshot(job, clean, defaults)
+  assert.equal(job.status, 'waiting')
+  assert.equal(fs.readFileSync(temp + '/calls', 'utf8'), calls)
   snapshot.head = 'b'
   assert.ok(awaitingCI(p, snapshot, policy, 60001))
   snapshot.ci = 'PENDING'
@@ -1070,7 +1078,6 @@ test('custom reviewer changes invalidate local reuse, incremental review and wat
   fs.appendFileSync(reviewer, ' and logs')
   const updated = await localReview(ctx, opts)
   assert.equal(updated.metrics.at(-1).reviewMode, 'full')
-  fs.appendFileSync(reviewer, ' and metrics')
   save(temp + '/pr-95.json', {
     author: { login: 'me' },
     state: 'OPEN',
@@ -1085,6 +1092,10 @@ test('custom reviewer changes invalidate local reuse, incremental review and wat
     commits: { nodes: [{ commit: {} }] },
   })
   c.watcher.auto_start = false
+  const reused = await register(ctx, 95, opts)
+  assert.equal(reused.reviewed, updated.head)
+  unregister(reused.key)
+  fs.appendFileSync(reviewer, ' and metrics')
   const job = await register(ctx, 95, opts)
   assert.equal(job.reviewed, undefined)
   unregister(job.key)

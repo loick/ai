@@ -209,6 +209,11 @@ export async function checkPush(root, repo) {
   check(destinations.length === 1, 'One push destination required')
   check(githubRepo(destinations[0]) === repoName(repo), 'Push destination differs from ' + repo)
 }
+export function pushRef(root, sha, ref, lease) {
+  const options = lease ? ['--force-with-lease=' + ref + ':' + lease] : []
+  return git(root, 'push', '--recurse-submodules=no', '--no-follow-tags', ...options, 'origin', sha + ':' + ref)
+}
+
 export function tokenCount(metric) {
   const u = metric.usage
   if (!Number.isFinite(u?.input_tokens) || !Number.isFinite(u?.output_tokens)) return null

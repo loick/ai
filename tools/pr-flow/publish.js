@@ -1,5 +1,5 @@
 import { gh, verifiedWrite } from './recovery.js'
-import { trackedPRs, check, checkPush, git, hash, state, read, save, locked } from './store.js'
+import { trackedPRs, check, checkPush, pushRef, git, hash, state, read, save, locked } from './store.js'
 import { checkReservation, localWork, reservePublication, trackStage } from './work.js'
 import { review, localReviewPolicy, preview } from './review.js'
 export const record = (repo, branch) => state + '/local/' + hash(repo + ':' + branch) + '.json'
@@ -170,7 +170,7 @@ export async function publish(ctx, opt, register) {
       opt.initiative ||= review?.initiative
       opt.initiative = await reservePublication(l, opt, trackedPRs)
       await checkPush(l.root, l.repo)
-      await git(l.root, 'push', 'origin', l.head + ':refs/heads/' + l.branch)
+      await pushRef(l.root, l.head, 'refs/heads/' + l.branch)
       const body = opt.body || title
       const url = await verifiedWrite(
         l,

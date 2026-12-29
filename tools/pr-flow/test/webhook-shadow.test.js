@@ -180,9 +180,10 @@ test('private pipe frames split and multiline events and isolates malformed or o
   for (const byte of bytes.subarray(3)) read(Buffer.from([byte]))
   read(Buffer.from('{"truncated":\n'))
   read(bytes)
+  read(Buffer.from(JSON.stringify({ ...thread, action: 'unresolved' }) + '\n'))
+  read(bytes)
+  read(Buffer.from('{"repository":\n{"full_name":"org/repo"},"pull_request":\n{"number":42}}\n'))
   read(Buffer.from([
-    { ...thread, action: 'unresolved' },
-    { ...thread, text: '💡 " }' },
     { ...header, review: {} },
     { ...header, comment: {} },
     { issue: {}, comment: {} },
@@ -194,13 +195,61 @@ test('private pipe frames split and multiline events and isolates malformed or o
     { zen: 'hello' },
   ].map((payload) => JSON.stringify(payload) + '\n').join('')))
   assert.deepEqual(received.map((r) => r.event), [
-    ...Array(4).fill('pull_request_review_thread'),
+    ...Array(4).fill('pull_request_review_thread'), 'pull_request',
     'pull_request_review', 'pull_request_review_comment', 'issue_comment',
     'check_run', 'check_suite', 'workflow_run', 'status', 'pull_request', 'ping',
   ])
   assert.equal(received[0].start, 1)
   assert.equal(received[1].start, 2)
   assert.notEqual(received[1].id, received[3].id)
+})
+
+test('partial frames share a byte budget and release it on overflow, close and timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const received = []
+  const reader = () => webhookReader((event) => received.push(event), () => 1, repo)
+  const readers = Array.from({ length: 4 }, reader)
+  const partial = Buffer.alloc(2 ** 21, 32)
+  partial[0] = 123
+  for (const read of readers) read(partial)
+  const frame = Buffer.from('{"zen":"ready"}\n')
+  const fifth = reader()
+  fifth(frame)
+  assert.deepEqual(received, [])
+  readers[0](Buffer.from('x'))
+  fifth(frame)
+  assert.deepEqual(received, ['ping'])
+  fifth(partial)
+  readers[1].close()
+  reader()(frame)
+  assert.equal(received.length, 2)
+  reader()(partial)
+  t.mock.timers.tick(15001)
+  reader()(frame)
+  assert.equal(received.length, 3)
+  fifth(Buffer.from('{"truncated":\n'))
+  fifth(frame)
+  t.mock.timers.tick(15001)
+  assert.equal(received.length, 4)
+  await webhookShadow().flush()
+  assert.equal(stats().capacityRejections, 1)
+})
+
+test('observer failures are counted without payloads and allow a fresh delivery', async () => {
+  const ids = []
+  const read = webhookReader((event, body, id) => {
+    ids.push(id)
+    if (ids.length === 1) throw Error(body.zen)
+  }, () => 1, repo)
+  read(Buffer.from('invalid\n' + '{"zen":"private-data"}\n'.repeat(3)))
+  assert.equal(ids.length, 3)
+  assert.notEqual(ids[0], ids[1])
+  assert.equal(ids[1], ids[2])
+  await webhookShadow().flush()
+  assert.equal(stats().observationErrors, 1)
+  const dir = state + '/webhook-shadow/'
+  for (const name of fs.readdirSync(dir))
+    assert.doesNotMatch(fs.readFileSync(dir + name, 'utf8'), /private-data/)
 })
 
 test('isolated forwarders receive events without secrets or a listening socket and stop cleanly', async (t) => {
@@ -243,6 +292,10 @@ setInterval(()=>{},1000)
   for (const [argv, name] of [[args, repo], [args2, other.repo]]) {
     assert.deepEqual(argv.slice(0, 7), ['webhook', 'forward', '--repo', name, '--github-host', 'github.com', '--events'])
     assert.equal(argv.length, 8)
+    assert.deepEqual(argv[7].split(','), [
+      'pull_request', 'issue_comment', 'pull_request_review', 'pull_request_review_comment',
+      'pull_request_review_thread', 'check_run', 'check_suite', 'workflow_run', 'status',
+    ])
   }
   for (let i = 0; i < 100 && !stats().duplicates; i++) {
     await sleep(20)

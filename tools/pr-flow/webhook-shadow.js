@@ -180,67 +180,104 @@ function eventType(body) {
   if (body.zen) return 'ping'
 }
 
-export function webhookReader(accept, generation) {
-  const limit = 2 ** 21
-  let started, previous, delivery, last, newline = true
-  let chunks = [], size = 0, depth = 0, quoted = false, escaped = false
-  function line() {
+const frameLimit = 2 ** 21
+let buffered = 0
+
+export function webhookReader(accept, generation, repo) {
+  let started, previous, delivery, last, timer, buffer
+  let size = 0, depth = 0, candidate = 0, quoted = false, escaped = false, dropping = false
+  function reset() {
+    clearTimeout(timer)
+    buffered -= buffer?.length || 0
+    buffer = undefined
+    size = depth = candidate = 0
+    quoted = escaped = dropping = false
+  }
+  function line(offset = 0) {
+    const raw = buffer.toString('utf8', offset, size)
+    let body
     try {
-      const raw = Buffer.concat(chunks, size).toString('utf8')
-      const body = JSON.parse(raw)
-      const event = eventType(body)
-      if (!event) return
-      // Only consecutive identical bodies are retries. A thread can be resolved twice.
-      const digest = hash(started + ':' + raw)
-      const now = Date.now()
-      if (previous !== digest || now - last > 5000) delivery = Symbol()
-      last = now
-      previous = digest
-      accept(event, body, delivery, started)
+      body = JSON.parse(raw)
     } catch {
-      // Ignore malformed extension output. Polling remains authoritative.
+      return
+    }
+    const event = body && eventType(body)
+    if (!event) return
+    const digest = hash(started + ':' + raw)
+    const now = Date.now()
+    const id = previous === digest && now - last <= 5000 ? delivery : Symbol()
+    try {
+      accept(event, body, id, started)
+      previous = digest
+      delivery = id
+      last = now
+    } catch {
+      record(repo, 'observationError')
     }
   }
-  return (chunk) => {
-    let offset = 0
-    for (let i = 0; i < chunk.length; i++) {
-      const byte = chunk[i]
-      // A new top-level object after a truncated line resynchronizes the stream.
-      if (newline && byte === 123 && size) {
-        chunks = []
-        size = depth = 0
-        offset = i
-      }
-      newline = byte === 10
-      if (!size) started = generation()
-      if (byte === 10 && (depth <= 0 || size > limit || quoted)) {
-        if (size && size <= limit) {
-          chunks.push(chunk.subarray(offset, i))
-          line()
-        }
-        chunks = []
-        size = depth = 0
-        quoted = escaped = false
-        offset = i + 1
+  function expire() {
+    // A truncated prefix may be followed by one complete event and then silence.
+    if (candidate && depth === 1 && buffer[size - 1] === 10) line(candidate)
+    reset()
+  }
+  function grow() {
+    const capacity = size ? size * 2 : 4096
+    if (capacity > frameLimit || buffered - size + capacity > 4 * frameLimit) {
+      if (capacity <= frameLimit) record(repo, 'capacityRejection')
+      reset()
+      dropping = true
+      return false
+    }
+    const next = Buffer.allocUnsafe(capacity)
+    buffer?.copy(next)
+    buffer = next
+    buffered += capacity - size
+    return true
+  }
+  function read(chunk) {
+    for (const byte of chunk) {
+      if (dropping) {
+        if (byte === 10) reset()
         continue
       }
-      if (++size > limit) continue
+      if (byte === 10 && (depth <= 0 || quoted)) {
+        if (size) line()
+        reset()
+        continue
+      }
+      // A column-zero object may be a nested value or the start of a new frame
+      // after truncated JSON. Two adjacent objects disambiguate the latter.
+      if (byte === 123 && size && buffer[size - 1] === 10) {
+        if (candidate && depth === 1 && buffer[size - 2] === 125) {
+          line(candidate)
+          reset()
+        } else if (depth === 1) candidate = size
+      }
+      if (!size) {
+        started = generation()
+        timer = setTimeout(expire, 15000).unref()
+      }
+      if ((!buffer || size === buffer.length) && !grow()) continue
+      buffer[size++] = byte
       if (escaped) escaped = false
       else if (quoted && byte === 92) escaped = true
       else if (byte === 34) quoted = !quoted
-      else if (!quoted && byte === 123) depth++
-      else if (!quoted && byte === 125) depth--
+      else if (!quoted && (byte === 123 || byte === 91)) depth++
+      else if (!quoted && (byte === 125 || byte === 93)) depth--
     }
-    if (size && size <= limit) chunks.push(chunk.subarray(offset))
   }
+  read.close = reset
+  return read
 }
 
 function forward(repo, accept, failed, generation) {
+  const read = webhookReader(accept, generation, repo)
   let child
   let stopped = false
   function stop() {
     if (stopped) return
     stopped = true
+    read.close()
     child?.stdout?.destroy()
     if (child?.connected) child.disconnect()
   }
@@ -259,7 +296,7 @@ function forward(repo, accept, failed, generation) {
     child.once('exit', () => disconnect({ category: 'supervisor' }))
     child.once('message', disconnect)
     child.stdout.on('error', () => disconnect({ category: 'pipe' }))
-    child.stdout.on('data', webhookReader(accept, generation))
+    child.stdout.on('data', read)
     child.send(
       ['webhook', 'forward', '--repo', repo, '--github-host', 'github.com', '--events', events.join(',')],
       (error) => {

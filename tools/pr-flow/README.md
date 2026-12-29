@@ -147,7 +147,7 @@ pr-flow config set watcher.webhook_refresh false --repo owner/repo
 pr-flow config set watcher.webhook_shadow false --repo owner/repo
 ```
 
-PR Flow trusts the installed gh-webhook extension and its authenticated connection to github.com. It reads event bodies up to 2 MiB through a private stdout pipe per repository. This opens no local HTTP listener and passes no signing secret on the command line. The pipe carries no delivery headers, so PR Flow infers event types from payload fields and treats consecutive identical events within five seconds as duplicates.
+PR Flow trusts the installed gh-webhook extension and its authenticated connection to github.com. It reads event bodies up to 2 MiB through a private stdout pipe per repository. Partial frames expire after 15 seconds and share an 8 MiB buffer budget. Insights counts capacity rejections and observer failures without storing events. This opens no local HTTP listener and passes no signing secret on the command line. The pipe carries no delivery headers, so PR Flow infers event types from payload fields and treats consecutive identical events within five seconds as duplicates.
 
 Matching events request a fresh GitHub snapshot on the next eligible watcher loop. Bursts coalesce, with at least five seconds between early reads per PR. Pauses, blocks, retries and cooldowns still apply. Only snapshots drive reviews, corrections and writes. Normal polling continues every 60 seconds by default, including when forwarding is unavailable. Insights counts early read attempts in `webhookShadow.earlyReads`.
 

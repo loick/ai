@@ -16,6 +16,7 @@ import {
   check,
   current,
   checkPush,
+  pushRef,
   git,
 } from './store.js'
 import { readMemory, writeMemory, migrateMemory } from './memory.js'
@@ -166,6 +167,19 @@ export function archive(p, c, closed) {
 }
 const archiveSubject = 'Update PR review history'
 
+async function checkArchive(dir, tip, head) {
+  const range = tip + '..' + head
+  const reason = 'Archive has unrelated commits. Inspect before syncing.'
+  const subjects = await git(dir, 'log', '--format=%s', range)
+  check(subjects.split('\n').every((subject) => subject === archiveSubject), reason)
+  // Search every outgoing commit, including reverted files and both sides of renames.
+  const unrelated = await git(
+    dir, 'log', '-1', '--format=%H', '--full-history', '-m', '--no-renames', range, '--', '.',
+    ...['memory', 'history', 'diagnostics', 'config'].map((name) => ':(exclude)' + name + '/**'),
+  )
+  check(!unrelated, reason)
+}
+
 async function refreshArchive(dir, branch) {
   check(!(await git(dir, 'status', '--porcelain')), 'Archive clone must be clean')
   check((await git(dir, 'symbolic-ref', 'HEAD')) === branch, 'Archive branch changed')
@@ -177,14 +191,7 @@ async function refreshArchive(dir, branch) {
   if (base === head) {
     await git(dir, 'merge', '--ff-only', tip)
   } else {
-    // Even a fast-forward push would publish every local commit, including reverted files.
-    const local = await git(dir, 'log', '--format=%s', tip + '..HEAD')
-    const paths = await git(dir, 'log', '-m', '--format=', '--name-only', '-z', tip + '..HEAD')
-    check(
-      local.split('\n').every((subject) => subject === archiveSubject) &&
-        paths.split('\0').every((name) => !name || /^(memory|history|diagnostics|config)\//.test(name)),
-      'Archive has unrelated commits. Inspect before syncing.',
-    )
+    await checkArchive(dir, tip, head)
     if (base === tip) return tip
     const gitDir = await git(dir, 'rev-parse', '--absolute-git-dir')
     const rebasing = () =>
@@ -205,9 +212,10 @@ async function pushArchive(dir, branch, tip, repo) {
   for (let attempt = 1; ; attempt++) {
     const head = await git(dir, 'rev-parse', 'HEAD')
     if (head === tip) return
+    await checkArchive(dir, tip, head)
     await checkPush(dir, repo)
     try {
-      await git(dir, 'push', 'origin', 'HEAD:' + branch)
+      await pushRef(dir, head, branch)
       return
     } catch (error) {
       // A lost response can hide a successful push. Only retry after remote progress.

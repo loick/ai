@@ -3,7 +3,7 @@ import { capacity } from './work.js'
 import { recurrence, signals } from './recurrence.js'
 import { gh, readWithRetry, verifiedWrite } from './recovery.js'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { check, checkPush, config, files, git, hash, locked, read, state } from './store.js'
+import { check, checkPush, pushRef, config, files, git, hash, locked, read, state } from './store.js'
 import { manualFeedback, ciEvidence, fingerprint, fresh, fetchRefs, needsDecision, needsReply } from './github.js'
 import { delegationPrompt, originSession, progress, summarize, takeLimits } from './progress.js'
 import { stop, learn } from './corrections.js'
@@ -471,7 +471,7 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
         await verifiedWrite(
           p,
           'push correction',
-          () => git(p.root, 'push', '--force-with-lease=' + ref + ':' + s.head, 'origin', result + ':' + ref),
+          () => pushRef(p.root, result, ref, s.head),
           async () => {
             const remote = await readWithRetry('Git ls-remote', () =>
               git(p.root, 'ls-remote', '--refs', 'origin', ref),

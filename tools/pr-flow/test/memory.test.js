@@ -83,7 +83,9 @@ test('automatic git export and read-only recovery from another clone', async () 
   git('-C', dir, 'config', 'user.name', 'tester')
   git('-C', dir, 'config', 'user.email', 'tester@example.org')
   git('-C', dir, 'config', 'commit.gpgsign', 'false')
-  git('-C', dir, 'commit', '--allow-empty', '-m', 'init')
+  fs.writeFileSync(dir + '/README', 'original')
+  git('-C', dir, 'add', 'README')
+  git('-C', dir, 'commit', '-m', 'init')
   git('-C', dir, 'push', '-u', 'origin', 'HEAD')
   git('clone', remote, other)
   const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
@@ -91,6 +93,10 @@ test('automatic git export and read-only recovery from another clone', async () 
     home + '/git',
     `#!/bin/sh
 if [ "$1" = remote ]; then echo https://github.com/example/private.git; exit 0; fi
+if [ "$1" = push ] && [ -f "${home}/move" ]; then
+  rm "${home}/move"
+  "${real}" commit --allow-empty -m unrelated || exit 1
+fi
 if [ "$1" = push ] && [ -f "${home}/race" ]; then
   rm "${home}/race"
   "${real}" -C "${other}" push origin HEAD || exit 1
@@ -149,6 +155,23 @@ exec "${real}" "$@"
   assert.equal(tip(remote), before)
   git('-C', dir, 'reset', '--hard', before)
 
+  const archiveCommit = () => git('-C', dir, 'commit', '-m', 'Update PR review history')
+  fs.writeFileSync(dir + '/unrelated', 'private')
+  git('-C', dir, 'add', 'unrelated')
+  archiveCommit()
+  git('-C', dir, 'rm', 'unrelated')
+  archiveCommit()
+  await assert.rejects(sync(), /Archive has unrelated commits/)
+  assert.equal(tip(remote), before)
+  git('-C', dir, 'reset', '--hard', before)
+
+  fs.mkdirSync(dir + '/diagnostics', { recursive: true })
+  git('-C', dir, 'mv', 'README', 'diagnostics/README')
+  archiveCommit()
+  await assert.rejects(sync(), /Archive has unrelated commits/)
+  assert.equal(tip(remote), before)
+  git('-C', dir, 'reset', '--hard', before)
+
   // A local export survived an outage and another machine has since pushed.
   commit(dir, 'local', 'first')
   commit(other, 'remote', 'second')
@@ -174,6 +197,18 @@ exec "${real}" "$@"
   await sync()
   fs.unlinkSync(home + '/lost')
   assert.equal(tip(dir), tip(remote))
+
+  // Local HEAD can advance between the final check and Git reading the refspec.
+  commit(dir, 'pinned', 'export')
+  const validated = tip(dir)
+  git('-C', dir, 'config', 'push.followTags', 'true')
+  git('-C', dir, 'tag', '-a', 'local-only', '-m', 'local')
+  save(home + '/move', true)
+  await sync()
+  assert.equal(tip(remote), validated)
+  assert.notEqual(tip(dir), validated)
+  assert.equal(git('-C', remote, 'tag').length, 0)
+  git('-C', dir, 'reset', '--hard', validated)
 
   // A real content conflict must preserve both histories and pending exports.
   git('-C', other, 'pull', '--ff-only')
