@@ -334,7 +334,7 @@ for (const phase of [
         if (phase === 'history error reporting' && bin === 'git') process.exit(1)
         process.on('SIGTERM', () => {
           if (phase !== 'PR discovery') return
-          fs.writeFileSync(home + '/cleaned', '')
+          fs.writeFileSync(home + '/cleaned', fs.readFileSync(home + '/state/daemon.json'))
           process.exit(0)
         })
         if (phase === 'PR discovery') {
@@ -376,13 +376,14 @@ for (const phase of [
         return later(fn, phase === 'busy drain' ? ms : 10, ...args)
       }
     `)
-    const watcher = spawn(process.execPath, [...preload, cli, 'daemon'], {
+    const launch = phase === 'manual daemon' ? [] : ['detached']
+    const watcher = spawn(process.execPath, [...preload, cli, 'daemon', ...launch], {
       env,
       detached: true,
       timeout: 15000,
-      stdio: phase === 'manual daemon' ? 'ignore' : ['ignore', 'ignore', 'ignore', 'ipc'],
+      stdio: phase === 'manual daemon' ? 'ignore' : ['ignore', 'ignore', 'ignore', 'pipe'],
     })
-    if (watcher.connected) watcher.send({ detachedWatcher: watcher.pid }, () => watcher.disconnect())
+    watcher.stdio[3]?.end(String(watcher.pid))
     const exited = once(watcher, 'exit')
     await ready(watcher.pid)
     const unsafe = ['manual daemon', 'unverified isolation'].includes(phase)
@@ -429,7 +430,7 @@ for (const phase of [
       assert.ok(!fs.existsSync(daemon))
     } else {
       assert.equal(signal, 'SIGKILL')
-      if (restart) assert.ok(fs.existsSync(home + '/cleaned'))
+      if (restart) assert.equal(JSON.parse(fs.readFileSync(home + '/cleaned')).pid, watcher.pid)
       if (phase === 'transient isolation failure') assert.ok(fs.existsSync(home + '/unverified'))
       if (phase === 'warning write failure') {
         assert.match(stderr, /Pending work unknown.*pr-flow status/)
@@ -499,3 +500,76 @@ for (const failure of ['error', 'timeout']) {
     assert.ok(!fs.existsSync(warning))
   })
 }
+
+test('start preserves shutdown escalation across delayed daemon initialization', async (t) => {
+  const { home, ready, daemon } = fixture(t)
+  const config = home + '/config/config.yaml'
+  fs.appendFileSync(config, '  discover_untracked_prs: true\n  roots: [' + home + ']\n')
+  // Hold initialization until the launcher has already exited and closed its end.
+  const script = home + '/delay.mjs'
+  fs.writeFileSync(
+    script,
+    `
+    if (process.argv[2] === 'daemon') {
+      const fs = await import('node:fs')
+      const deadline = Date.now() + 6000
+      while (!fs.existsSync(process.env.PR_FLOW_HOME + '/launched')) {
+        if (Date.now() > deadline) process.exit(1)
+        await new Promise(r => setTimeout(r, 20))
+      }
+      await new Promise(r => setTimeout(r, 100))
+      const later = global.setTimeout
+      global.setTimeout = (fn, ms, ...args) => later(fn, ms === 45000 ? 10 : ms, ...args)
+    }
+  `,
+  )
+  fs.writeFileSync(home + '/git', '#!/bin/sh\ntouch "$PR_FLOW_HOME/blocked"\nexec sleep 10\n', {
+    mode: 0o755,
+  })
+  const env = {
+    ...process.env,
+    PATH: home + ':' + process.env.PATH,
+    PR_FLOW_HOME: home,
+    NODE_OPTIONS: '--import=' + script,
+  }
+  const { stdout } = await exec(process.execPath, [cli, 'start'], { env, timeout: 5000 })
+  fs.writeFileSync(home + '/launched', '')
+  await ready(Number(stdout))
+  await until(() => fs.existsSync(home + '/blocked'))
+  const { stderr } = await exec(process.execPath, [cli, 'stop'], { env, timeout: 6000 })
+  assert.match(stderr, /Pending: PR discovery/)
+  assert.ok(!fs.existsSync(daemon))
+})
+
+test('a saturated stderr pipe preserves the warning and bounds controller exit', async (t) => {
+  const { home, stopped } = fixture(t)
+  const warning = home + '/state/watcher-interrupted.json'
+  fs.writeFileSync(stopped, 'true')
+  fs.writeFileSync(warning, JSON.stringify({ pending: ['x'.repeat(4 * 1024 * 1024)] }))
+  const preload = mockSleep(`
+    const later = global.setTimeout
+    global.setTimeout = (fn, ms, ...args) => later(fn, ms > 50000 ? 100 : ms, ...args)
+  `)
+  const controller = spawn(process.execPath, [...preload, cli, 'stop'], {
+    env: { ...process.env, PR_FLOW_HOME: home },
+    stdio: ['ignore', 'ignore', 'pipe'],
+    timeout: 3000,
+    killSignal: 'SIGKILL',
+  })
+  // Leave the read end open and unread until the controller exits.
+  assert.deepEqual(await once(controller, 'exit'), [1, null])
+  controller.stderr.destroy()
+  assert.ok(fs.existsSync(warning))
+})
+
+test('falsy interruption metadata still produces a fallback warning', async (t) => {
+  const { home, stopped } = fixture(t)
+  fs.writeFileSync(stopped, 'true')
+  const warning = home + '/state/watcher-interrupted.json'
+  fs.writeFileSync(warning, 'null')
+  const { stderr } = await exec(process.execPath, [cli, 'stop'], {
+    env: { ...process.env, PR_FLOW_HOME: home },
+  })
+  assert.match(stderr, /Pending work unknown/)
+  assert.ok(!fs.existsSync(warning))
+})

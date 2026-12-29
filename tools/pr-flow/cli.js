@@ -370,7 +370,7 @@ async function main() {
       if (opt.once || !process.stdout.isTTY || process.env.TERM === 'dumb') return display()
       return liveBoard(rows, opt)
     case 'daemon':
-      return serve()
+      return serve(arg === 'detached')
     case 'reset-backoff':
       return resetBackoff()
     case 'start':

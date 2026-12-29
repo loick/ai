@@ -9,6 +9,7 @@ import { failureKind, gh, pollOperation, withRecovery } from './recovery.js'
 import { sendDraft, publishReview, reviewPolicy, revisionId, StaleReviewDraft } from './review-publication.js'
 import { progress, originSession, stopRetryFile, summarize } from './progress.js'
 import fs from 'node:fs'
+import { Socket } from 'node:net'
 import { spawn, spawnSync } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
@@ -144,9 +145,8 @@ function warn(message, deadline) {
 }
 
 async function consumeWarning(deadline) {
-  const warning = read(interrupted)
-  if (!warning && !read(daemon)) return
-  const work = warning?.pending
+  if (!fs.existsSync(interrupted) && !fs.existsSync(daemon)) return
+  const work = read(interrupted)?.pending
   const detail = Array.isArray(work) && work.length && work.every((item) => typeof item === 'string' && item.trim())
     ? 'Watcher interrupted after 45 seconds. Pending: ' + work.join(', ')
     : 'Watcher exited without completing shutdown. Pending work unknown'
@@ -199,14 +199,14 @@ export function start(deadline = Infinity) {
     save(stopped, true)
     remaining(deadline)
   }
-  const child = spawn(process.execPath, [process.argv[1], 'daemon'], {
+  const child = spawn(process.execPath, [process.argv[1], 'daemon', 'detached'], {
     detached: true,
-    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
     cwd: state,
   })
-  child.send({ detachedWatcher: child.pid }, () => {
-    if (child.connected) child.disconnect()
-  })
+  // A pipe retains the PID even if the launcher exits before the daemon loads.
+  const pipe = child.stdio[3]
+  pipe.on('error', () => {}).end(String(child.pid), () => pipe.destroy())
   child.unref()
   return child.pid
 }
@@ -1140,15 +1140,21 @@ export function isolatedWatcher() {
   return code === 0 && Number(group) === process.pid && status?.includes('s')
 }
 
-export async function serve() {
+export async function serve(detached = false) {
   const release = claim('daemon')
   if (!release) return
-  // Session leadership alone does not establish that the launcher dedicated
-  // this group to us. Only start() sends the new child's PID over private IPC.
+  // Manual daemons must leave inherited descriptors alone. Only start()
+  // supplies the dedicated pipe and the PID of the new session leader.
   let dedicated = false
-  if (process.connected) {
-    process.once('message', (message) => {
-      dedicated = message?.detachedWatcher === process.pid
+  if (detached) {
+    const pipe = new Socket({ fd: 3, readable: true, writable: false })
+    let pid = ''
+    pipe.setEncoding('utf8').on('data', (chunk) => {
+      pid += chunk
+    })
+    pipe.on('error', () => {})
+    pipe.on('end', () => {
+      dedicated = pid === String(process.pid)
     })
   }
   let stopProtection
@@ -1203,7 +1209,6 @@ export async function serve() {
     if (historyPhase) work.push(historyPhase)
     try {
       save(interrupted, { pid: process.pid, pending: work })
-      fs.rmSync(daemon, { force: true })
     } finally {
       // Give Git time to release locks. Freeze JS during this terminal window
       // so no completion can start new work or release the daemon lock.
