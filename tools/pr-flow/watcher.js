@@ -26,7 +26,6 @@ import {
   current,
   alive,
   trackedPRs,
-  stopChildren,
   jobFile,
 } from './store.js'
 import { capacity, checkReservation, localWork, published } from './work.js'
@@ -141,6 +140,20 @@ export async function controlWatcher(command) {
       requestStop = false
       remaining(deadline)
       if (!pid) {
+        // A controller may have been interrupted before observing the old exit.
+        // Consume its warning under the lifecycle lock, before any new launch.
+        if (read(stopped)) {
+          const warning = read(interrupted)
+          const stale = read(daemon)
+          if (warning || stale) {
+            const detail = warning
+              ? 'Watcher interrupted after 45 seconds. Pending: ' + warning.pending.join(', ')
+              : 'Watcher exited without completing shutdown. Pending work unknown'
+            console.error(detail + '. Check pr-flow status and verify any unfinished writes on GitHub.')
+            fs.rmSync(daemon, { force: true })
+            fs.rmSync(interrupted, { force: true })
+          }
+        }
         if (command === 'stop') return 'Stopped'
         fs.rmSync(stopped, { force: true })
         return start(deadline)
@@ -151,13 +164,6 @@ export async function controlWatcher(command) {
     do {
       await sleep(Math.min(200, remaining(deadline)))
     } while (alive(pid))
-    const warning = read(interrupted)
-    if (warning?.pid === pid) {
-      console.error(
-        'Watcher interrupted after 45 seconds. Pending: ' + warning.pending.join(', ') +
-          '. Check pr-flow status and verify any unfinished writes on GitHub.',
-      )
-    }
   }
 }
 export function start(deadline = Infinity) {
@@ -1091,6 +1097,17 @@ export function startProtection(sync = syncWorktreeLocks) {
   }
 }
 
+// A detached watcher leads its own session. Check both identifiers on the
+// live process, never a saved PID or an inherited environment variable.
+function isolatedWatcher() {
+  const { stdout, status: code } = spawnSync('/bin/ps', ['-p', String(process.pid), '-o', 'pgid=', '-o', 'stat='], {
+    encoding: 'utf8',
+    timeout: 1000,
+  })
+  const [group, status] = stdout?.trim().split(/\s+/) || []
+  return code === 0 && Number(group) === process.pid && status?.includes('s')
+}
+
 export async function serve() {
   const release = claim('daemon')
   if (!release) return
@@ -1102,6 +1119,21 @@ export async function serve() {
   let previousSessions = new Set()
   const shadow = webhookShadow()
   let phase = 'registration'
+  let historyPhase
+  async function flush() {
+    const reporting = () => {
+      historyPhase = 'history error reporting'
+    }
+    historyPhase = 'history sync'
+    try {
+      await flushHistory(reporting)
+    } catch (error) {
+      reporting()
+      await report(error)
+    } finally {
+      historyPhase = null
+    }
+  }
   // Discovery and shutdown can both block the polling loop. Leave headroom for
   // the controller to observe process exit before its 60-second deadline.
   let expiry
@@ -1109,26 +1141,27 @@ export async function serve() {
     if (!read(stopped)) return
     clearInterval(watchdog)
     expiry = setTimeout(() => {
+      // If isolation cannot be verified, keep the daemon lock and drain normally.
+      if (!isolatedWatcher()) return
       const work = [...pending.keys()]
       if (phase) work.push(phase)
       if (stopProtection) work.push('worktree protection')
-      if (flushing && phase !== 'history sync') work.push('history sync')
+      if (historyPhase) work.push(historyPhase)
       try {
         save(interrupted, { pid: process.pid, pending: work })
         fs.rmSync(daemon, { force: true })
       } finally {
-        // Keep ownership until exit. The next watcher reclaims dead locks.
-        stopChildren()
+        // Run owned index-lock cleanup before killing the entire group, including
+        // writers that ignore SIGTERM or outlive their parent. Retain the daemon
+        // lock until death so a replacement cannot race this escalation.
+        process.once('exit', () => process.kill(-process.pid, 'SIGKILL'))
         process.exit(1)
       }
     }, 45000)
   }, 1000)
   try {
     // Publish under the same lock used to discard stale daemon metadata.
-    const publish = () => {
-      fs.rmSync(interrupted, { force: true })
-      save(daemon, { pid: process.pid, started: startedAt(process.pid) })
-    }
+    const publish = () => save(daemon, { pid: process.pid, started: startedAt(process.pid) })
     const unlock = claim('watcher-lifecycle')
     if (unlock) {
       try {
@@ -1159,11 +1192,9 @@ export async function serve() {
         const idle = !active.length && !pending.size
         if (!flushing && Date.now() - lastSync >= 15000) {
           lastSync = Date.now()
-          flushing = flushHistory()
-            .catch(report)
-            .finally(() => {
-              flushing = null
-            })
+          flushing = flush().finally(() => {
+            flushing = null
+          })
         }
         if (c.watcher.auto_stop && idle && !c.watcher.discover_untracked_prs) break
         for (const p of active) {
@@ -1192,9 +1223,9 @@ export async function serve() {
     clearRetiredRetries(previousSessions)
     phase = 'webhook cleanup'
     await shadow.flush()
-    phase = 'history sync'
+    phase = null
     await flushing
-    await flushHistory().catch(report)
+    await flush()
     clearInterval(watchdog)
     clearTimeout(expiry)
     fs.rmSync(daemon, { force: true })

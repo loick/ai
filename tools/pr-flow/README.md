@@ -115,7 +115,7 @@ pr-flow stop
 pr-flow restart
 ```
 
-`pr-flow stop` gives the watcher 45 seconds after it sees the request to finish pending work. If work stalls, the watcher exits and the command reports interrupted PRs or cleanup steps on stderr. Check `pr-flow status` and verify unfinished writes on GitHub before retrying them.
+`pr-flow stop` gives the watcher 45 seconds after it sees the request to finish pending work. If work stalls, the watcher stops its isolated process group, including child commands. If it cannot verify isolation, it keeps draining and restart waits for exit. The next completed stop, start or restart reports interrupted PRs or cleanup steps on stderr, even if the original command was interrupted. Check `pr-flow status` and verify unfinished writes on GitHub before retrying them.
 
 `pr-flow restart` waits for the old watcher to exit, then starts a watcher and prints its PID. If the watcher is already stopped, `restart` starts it. Both commands time out after 60 seconds and preserve any recorded stop request. An older watcher may still need time to finish. Once it exits, run `pr-flow start`.
 

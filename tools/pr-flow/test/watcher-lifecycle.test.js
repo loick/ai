@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -284,17 +285,31 @@ test('stop returns after the real watcher exits', async (t) => {
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
 })
 
-for (const phase of ['PR discovery', 'acme/demo#42', 'history sync', 'idle']) {
-  test('explicit shutdown bounds ' + phase + ' with a lingering handle', async (t) => {
-    const { home, daemon, ready } = fixture(t)
-    const env = { ...process.env, PR_FLOW_HOME: home }
+for (const phase of [
+  'PR discovery',
+  'acme/demo#42',
+  'history sync',
+  'history error reporting',
+  'idle',
+  'busy drain',
+  'unverified isolation',
+  'warning write failure',
+  'interrupted controller',
+]) {
+  test('explicit shutdown with ' + phase, async (t) => {
+    const { home, daemon, stopped, ready } = fixture(t)
+    const env = { ...process.env, PR_FLOW_HOME: home, SCENARIO: phase }
     const config = home + '/config/config.yaml'
     const state = home + '/state'
-    const blocked = home + '/blocked'
-    if (phase === 'PR discovery') {
+    const warning = state + '/watcher-interrupted.json'
+    const discovery = !['acme/demo#42', 'idle'].includes(phase) && !phase.startsWith('history')
+    if (discovery) {
       fs.appendFileSync(config, '  discover_untracked_prs: true\n  roots: [' + home + ']\n')
-    } else if (phase === 'history sync') {
-      fs.appendFileSync(config, 'history:\n  storage: git\n  directory: ' + home + '\n')
+    } else if (phase.startsWith('history')) {
+      fs.appendFileSync(
+        config,
+        'history:\n  storage: git\n  directory: ' + home + '\n  diagnostics_repo: acme/errors\n',
+      )
       fs.mkdirSync(state + '/export')
       fs.writeFileSync(state + '/export/job.json', '{}')
     } else if (phase !== 'idle') {
@@ -307,48 +322,115 @@ for (const phase of ['PR discovery', 'acme/demo#42', 'history sync', 'idle']) {
     }
     const preload = mockSleep(`
       import cp from 'node:child_process'
+      const home = process.env.PR_FLOW_HOME
+      const phase = process.env.SCENARIO
       const spawn = cp.spawn
       cp.spawn = (bin, args, options) => spawn(process.execPath, ['-e', \`
-        require('fs').writeFileSync(process.env.PR_FLOW_HOME + '/blocked-' + process.argv[1], String(process.pid))
-        setTimeout(() => {}, 15000)
+        const fs = require('fs'), home = process.env.PR_FLOW_HOME
+        const phase = process.env.SCENARIO
+        const bin = process.argv[1]
+        if (phase === 'history error reporting' && bin === 'git') process.exit(1)
+        process.on('SIGTERM', () => {})
+        if (phase === 'PR discovery') {
+          require('child_process').spawn(process.execPath, ['-e',
+            "process.on('SIGTERM', () => {}); require('fs').writeFileSync(process.env.PR_FLOW_HOME + '/descendant', String(process.pid)); setTimeout(() => {}, 15000)"
+          ])
+        }
+        fs.writeFileSync(home + '/blocked-' + bin, String(process.pid))
+        setTimeout(() => process.exit(2), 15000)
+        setInterval(() => {
+          if (!fs.existsSync(home + '/finish')) return
+          console.log(home)
+          process.exit(0)
+        }, 10)
       \`, bin], options)
+      if (phase === 'warning write failure') {
+        const rename = fs.renameSync
+        fs.renameSync = (src, dest) => {
+          if (dest.endsWith('watcher-interrupted.json')) throw Error('disk full')
+          rename(src, dest)
+        }
+      }
+      if (phase === 'unverified isolation') {
+        const inspect = cp.spawnSync
+        cp.spawnSync = (bin, args, options) => {
+          if (!args.includes('pgid=')) return inspect(bin, args, options)
+          fs.writeFileSync(home + '/unverified', '')
+          return { stdout: process.pid + ' S', status: 0 }
+        }
+      }
       setInterval(() => {}, 1000)
       timers.setTimeout = (ms) => sleep(ms === 2000 ? 10 : ms)
       const later = global.setTimeout
-      global.setTimeout = (fn, ms, ...args) => later(fn, ms === 45000 && ${phase !== 'idle'} ? 10 : ms, ...args)
+      global.setTimeout = (fn, ms, ...args) => {
+        if (ms !== 45000 || phase === 'idle') return later(fn, ms, ...args)
+        fs.writeFileSync(home + '/draining', '')
+        return later(fn, phase === 'busy drain' ? ms : 10, ...args)
+      }
     `)
-    const watcher = exec(process.execPath, [...preload, cli, 'daemon'], { env, timeout: 10000 })
-    const exited = watcher.catch((error) => error)
-    await ready(watcher.child.pid)
-    const graceful = phase === 'idle'
-    const restart = phase === 'PR discovery'
-    const marker = blocked + (phase === 'acme/demo#42' ? '-gh' : '-git')
-    if (!graceful) await until(() => fs.existsSync(marker))
-    if (restart) fs.writeFileSync(config, 'watcher:\n  auto_stop: false\n')
-    const { stdout, stderr } = await exec(process.execPath, [cli, restart ? 'restart' : 'stop'], {
+    const watcher = spawn(process.execPath, [...preload, cli, 'daemon'], {
       env,
-      timeout: 6000,
+      detached: true,
+      timeout: 15000,
+      stdio: 'ignore',
     })
-    const result = await exited
+    const exited = once(watcher, 'exit')
+    await ready(watcher.pid)
+    const graceful = ['idle', 'busy drain', 'unverified isolation'].includes(phase)
+    const restart = phase === 'PR discovery'
+    const marker =
+      home + (['acme/demo#42', 'history error reporting'].includes(phase) ? '/blocked-gh' : '/blocked-git')
+    if (phase !== 'idle') await until(() => fs.existsSync(marker))
+    if (restart) {
+      await until(() => fs.existsSync(home + '/descendant'))
+      fs.writeFileSync(config, 'watcher:\n  auto_stop: false\n')
+    }
+    const command = (arg) => exec(process.execPath, [cli, arg], { env, timeout: 8000 })
+    if (phase === 'interrupted controller') {
+      const controller = command('stop')
+      const cancelled = controller.catch((error) => error)
+      await until(() => fs.existsSync(stopped))
+      controller.child.kill()
+      assert.equal((await cancelled).signal, 'SIGTERM')
+      await exited
+      assert.ok(fs.existsSync(warning))
+    }
+    const result = command(restart ? 'restart' : 'stop')
+    if (phase === 'busy drain' || phase === 'unverified isolation') {
+      const signal = phase === 'busy drain' ? '/draining' : '/unverified'
+      await until(() => fs.existsSync(home + signal))
+      assert.equal(JSON.parse(fs.readFileSync(daemon)).pid, watcher.pid)
+      fs.writeFileSync(home + '/finish', '')
+    }
+    const { stdout, stderr } = await result
+    const [code, signal] = await exited
     if (restart) await ready(Number(stdout))
     else assert.equal(stdout.trim(), 'Stopped')
+    assert.ok(!fs.existsSync(warning))
     if (graceful) {
       assert.equal(stderr, '')
-      assert.equal(result.code, undefined)
+      assert.equal(code, 0)
       assert.ok(!fs.existsSync(daemon))
     } else {
-      assert.equal(result.code, 1)
-      assert.ok(stderr.includes(phase), stderr)
-      assert.match(stderr, /interrupted after 45 seconds.*pr-flow status/)
-      const child = Number(fs.readFileSync(marker))
-      await until(() => {
-        try {
-          process.kill(child, 0)
-          return false
-        } catch (error) {
-          return error.code === 'ESRCH'
-        }
-      })
+      assert.equal(signal, 'SIGKILL')
+      if (phase === 'warning write failure') {
+        assert.match(stderr, /Pending work unknown.*pr-flow status/)
+      } else {
+        assert.ok(stderr.includes(discovery ? 'PR discovery' : phase), stderr)
+        assert.match(stderr, /interrupted after 45 seconds.*pr-flow status/)
+      }
+      if (phase === 'interrupted controller') assert.equal((await command('stop')).stderr, '')
+      for (const file of restart ? [marker, home + '/descendant'] : [marker]) {
+        const child = Number(fs.readFileSync(file))
+        await until(() => {
+          try {
+            process.kill(child, 0)
+            return false
+          } catch (error) {
+            return error.code === 'ESRCH'
+          }
+        })
+      }
     }
   })
 }

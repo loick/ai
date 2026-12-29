@@ -127,11 +127,6 @@ export function githubHeaders(headers) {
   }
 }
 
-const children = new Set()
-export function stopChildren() {
-  for (const child of children) child.kill()
-}
-
 export function run(
   bin,
   args = [],
@@ -140,9 +135,6 @@ export function run(
   return new Promise((resolve, reject) => {
     const started = performance.now()
     const child = spawn(bin, args, { cwd, env, timeout, stdio: 'pipe', windowsHide: true })
-    children.add(child)
-    child.once('exit', () => children.delete(child))
-    child.once('close', () => children.delete(child))
     let out = '',
       err = ''
     child.stdin.on('error', () => {})

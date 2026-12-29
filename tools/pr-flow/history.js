@@ -81,7 +81,7 @@ export function syncFailureKind(error) {
   return failureKind(error)
 }
 
-export async function flushHistory() {
+export async function flushHistory(onFailure) {
   const h = config().history
   if (!h.enabled || h.storage !== 'git' || !h.directory) return
   if (
@@ -94,6 +94,7 @@ export async function flushHistory() {
     await locked('sync', () => sync(false))
   } catch (error) {
     if (error.message !== 'Busy: sync') {
+      onFailure?.()
       await incident(error, 'history sync', false, 1, undefined, syncFailureKind(error))
       save(state + '/history-error.json', { time: Date.now(), message: error.message })
       console.error('History sync deferred. Run pr-flow sync to retry.')

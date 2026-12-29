@@ -110,7 +110,7 @@ if [ "$1" = prepared ]; then git -c core.hooksPath=/dev/null replace ${merge} ${
   const bin = dir + '/bin'
   fs.mkdirSync(bin)
   const wrapper = bin + '/git'
-  const child = (snapshot = s) =>
+  const child = (snapshot = s, setup = '') =>
     spawnSync(
       process.execPath,
       [
@@ -118,6 +118,7 @@ if [ "$1" = prepared ]; then git -c core.hooksPath=/dev/null replace ${merge} ${
         '-e',
         `
     import {alignMergedBranch} from '${new URL('../align.js', import.meta.url)}'
+    ${setup}
     const timer = globalThis.setTimeout
     globalThis.setTimeout = (fn, ms, ...args) => timer(fn, ms === 15000 ? 1200 : ms === 16000 ? 1500 : ms, ...args)
     const result = await alignMergedBranch(${JSON.stringify(p)},${JSON.stringify(snapshot)})
@@ -130,6 +131,31 @@ if [ "$1" = prepared ]; then git -c core.hooksPath=/dev/null replace ${merge} ${
         timeout: 10000,
       },
     )
+  for (const replace of [false, true]) {
+    const forced = child(s, `
+      import fs from 'node:fs'
+      import cp from 'node:child_process'
+      import { syncBuiltinESMExports } from 'node:module'
+      const spawn = cp.spawn
+      const lock = ${JSON.stringify(lock)}
+      cp.spawn = (bin, args, options) => {
+        if (args[0] === '--no-optional-locks' && fs.existsSync(lock)) {
+          if (${replace}) {
+            fs.unlinkSync(lock)
+            fs.writeFileSync(lock, 'other writer')
+          }
+          process.exit(17)
+        }
+        return spawn(bin, args, options)
+      }
+      syncBuiltinESMExports()
+    `)
+    assert.equal(forced.status, 17, forced.stderr)
+    if (replace) {
+      assert.equal(fs.readFileSync(lock, 'utf8'), 'other writer')
+      fs.unlinkSync(lock)
+    } else assert.equal(fs.existsSync(lock), false)
+  }
   const gitBin = fs.existsSync(realGit + '/git')
     ? realGit + '/git'
     : spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim()
