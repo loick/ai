@@ -515,4 +515,7 @@ try {
     await incident(e, 'CLI ' + (/^[a-z-]{1,24}$/.test(cmd) ? cmd : 'command'))
   console.error(e.message)
   process.exitCode = 1
+} finally {
+  // After the daemon finishes, stray handles must not delay restart.
+  if (cmd === 'daemon') process.exit()
 }

@@ -115,7 +115,9 @@ pr-flow stop
 pr-flow restart
 ```
 
-`pr-flow stop` waits up to 60 seconds for the watcher to finish pending work and exit. `pr-flow restart` waits for the same shutdown, then starts a watcher and prints its PID. If the watcher is already stopped, `restart` starts it. On timeout, both commands fail and leave the stop request in place.
+`pr-flow stop` gives the watcher 45 seconds after it sees the request to finish pending work. If work stalls, the watcher exits and the command reports interrupted PRs or cleanup steps on stderr. Check `pr-flow status` and verify unfinished writes on GitHub before retrying them.
+
+`pr-flow restart` waits for the old watcher to exit, then starts a watcher and prints its PID. If the watcher is already stopped, `restart` starts it. Both commands time out after 60 seconds and preserve any recorded stop request. An older watcher may still need time to finish. Once it exits, run `pr-flow start`.
 
 Cross-session requests are queued on disk. A successful takeover suspends automation for the PR. If a writer is busy, wait for takeover to succeed before editing. The lock protects cooperating clients on this machine. A separate clone on another computer cannot see it. Use a single watcher machine. Local branches in your development checkout can lag behind watcher commits. Fetch before manual work.
 
@@ -127,7 +129,7 @@ At the next safe checkpoint the original session claims authorized work and send
 
 When the registered worktree directory disappears, the watcher suspends polling for that PR. After 60 seconds of observed absence it stops tracking locally and skips automatic rediscovery. Explicitly watch from a fresh checkout to register again. Claimed corrections, queued requests, outstanding replies and uncertain writes require inspection first. Closing an agent window alone does not stop tracking.
 
-The detached watcher exits after the last PR closes. Stop prevents automatic restarts until start. In-flight operations finish. Reboot requires start or another registration. Tick explicitly runs work even when background polling is stopped. Checkpoint reads local state and prioritizes existing PRs in your session across repositories before the next batch. Follow the build flag, handle attention items that affect your next change and never interrupt a batch in flight. Any agent bypassing the skill must call checkpoint itself.
+The detached watcher exits after the last PR closes. Stop prevents automatic restarts until start. Reboot requires start or another registration. Tick explicitly runs work even when background polling is stopped. Checkpoint reads local state and prioritizes existing PRs in your session across repositories before the next batch. Follow the build flag, handle attention items that affect your next change and never interrupt a batch in flight. Any agent bypassing the skill must call checkpoint itself.
 
 Requests, existing work, local reviews and opt-in comparisons are prioritized in that order. Waiting tasks age. Five simultaneous model invocations globally and three per PR by default. Each PR has a single writer. These limits apply to CLI children, independently of interactive development sessions. GitHub reads and session updates do not consume slots.
 

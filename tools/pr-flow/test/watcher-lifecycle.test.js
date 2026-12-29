@@ -71,7 +71,7 @@ function fixture(t) {
       fs.rmSync(home, { recursive: true, force: true })
     }
   })
-  return { run, daemon, stopped, ready, watcher, lock }
+  return { home, run, daemon, stopped, ready, watcher, lock }
 }
 
 for (const command of ['stop', 'restart']) {
@@ -283,3 +283,72 @@ test('stop returns after the real watcher exits', async (t) => {
   assert.equal(await run('stop'), 'Stopped')
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
 })
+
+for (const phase of ['PR discovery', 'acme/demo#42', 'history sync', 'idle']) {
+  test('explicit shutdown bounds ' + phase + ' with a lingering handle', async (t) => {
+    const { home, daemon, ready } = fixture(t)
+    const env = { ...process.env, PR_FLOW_HOME: home }
+    const config = home + '/config/config.yaml'
+    const state = home + '/state'
+    const blocked = home + '/blocked'
+    if (phase === 'PR discovery') {
+      fs.appendFileSync(config, '  discover_untracked_prs: true\n  roots: [' + home + ']\n')
+    } else if (phase === 'history sync') {
+      fs.appendFileSync(config, 'history:\n  storage: git\n  directory: ' + home + '\n')
+      fs.mkdirSync(state + '/export')
+      fs.writeFileSync(state + '/export/job.json', '{}')
+    } else if (phase !== 'idle') {
+      const job = { key: phase, repo: 'acme/demo', root: home, number: 42, requests: [] }
+      fs.mkdirSync(state + '/prs')
+      fs.writeFileSync(
+        state + '/prs/' + createHash('sha256').update(phase).digest('hex') + '.json',
+        JSON.stringify(job),
+      )
+    }
+    const preload = mockSleep(`
+      import cp from 'node:child_process'
+      const spawn = cp.spawn
+      cp.spawn = (bin, args, options) => spawn(process.execPath, ['-e', \`
+        require('fs').writeFileSync(process.env.PR_FLOW_HOME + '/blocked-' + process.argv[1], String(process.pid))
+        setTimeout(() => {}, 15000)
+      \`, bin], options)
+      setInterval(() => {}, 1000)
+      timers.setTimeout = (ms) => sleep(ms === 2000 ? 10 : ms)
+      const later = global.setTimeout
+      global.setTimeout = (fn, ms, ...args) => later(fn, ms === 45000 && ${phase !== 'idle'} ? 10 : ms, ...args)
+    `)
+    const watcher = exec(process.execPath, [...preload, cli, 'daemon'], { env, timeout: 10000 })
+    const exited = watcher.catch((error) => error)
+    await ready(watcher.child.pid)
+    const graceful = phase === 'idle'
+    const restart = phase === 'PR discovery'
+    const marker = blocked + (phase === 'acme/demo#42' ? '-gh' : '-git')
+    if (!graceful) await until(() => fs.existsSync(marker))
+    if (restart) fs.writeFileSync(config, 'watcher:\n  auto_stop: false\n')
+    const { stdout, stderr } = await exec(process.execPath, [cli, restart ? 'restart' : 'stop'], {
+      env,
+      timeout: 6000,
+    })
+    const result = await exited
+    if (restart) await ready(Number(stdout))
+    else assert.equal(stdout.trim(), 'Stopped')
+    if (graceful) {
+      assert.equal(stderr, '')
+      assert.equal(result.code, undefined)
+      assert.ok(!fs.existsSync(daemon))
+    } else {
+      assert.equal(result.code, 1)
+      assert.ok(stderr.includes(phase), stderr)
+      assert.match(stderr, /interrupted after 45 seconds.*pr-flow status/)
+      const child = Number(fs.readFileSync(marker))
+      await until(() => {
+        try {
+          process.kill(child, 0)
+          return false
+        } catch (error) {
+          return error.code === 'ESRCH'
+        }
+      })
+    }
+  })
+}

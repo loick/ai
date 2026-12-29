@@ -26,6 +26,7 @@ import {
   current,
   alive,
   trackedPRs,
+  stopChildren,
   jobFile,
 } from './store.js'
 import { capacity, checkReservation, localWork, published } from './work.js'
@@ -76,6 +77,7 @@ export function persist(p) {
 }
 const daemon = state + '/daemon.json'
 const stopped = state + '/stopped.json'
+const interrupted = state + '/watcher-interrupted.json'
 export function running() {
   const pid = read(daemon)?.pid
   return pid && alive(pid) ? pid : null
@@ -149,6 +151,13 @@ export async function controlWatcher(command) {
     do {
       await sleep(Math.min(200, remaining(deadline)))
     } while (alive(pid))
+    const warning = read(interrupted)
+    if (warning?.pid === pid) {
+      console.error(
+        'Watcher interrupted after 45 seconds. Pending: ' + warning.pending.join(', ') +
+          '. Check pr-flow status and verify any unfinished writes on GitHub.',
+      )
+    }
   }
 }
 export function start(deadline = Infinity) {
@@ -1005,12 +1014,16 @@ export function checkpoint(busy = [], scope = {}) {
 }
 async function discover(c) {
   for (const root of c.watcher.roots || []) {
+    if (read(stopped)) return
     const ctx = await current(root)
+    if (read(stopped)) return
     const prs = JSON.parse(
       await gh(root, 'pr', 'list', '--author', '@me', '--json', 'number', '--limit', '100'),
     )
-    for (const { number } of prs)
+    for (const { number } of prs) {
+      if (read(stopped)) return
       await register({ ...ctx, c: config(ctx.repo) }, number, { discovered: true })
+    }
   }
 }
 const banner = state + '/watcher-error.json'
@@ -1088,9 +1101,34 @@ export async function serve() {
   const pending = new Map()
   let previousSessions = new Set()
   const shadow = webhookShadow()
+  let phase = 'registration'
+  // Discovery and shutdown can both block the polling loop. Leave headroom for
+  // the controller to observe process exit before its 60-second deadline.
+  let expiry
+  const watchdog = setInterval(() => {
+    if (!read(stopped)) return
+    clearInterval(watchdog)
+    expiry = setTimeout(() => {
+      const work = [...pending.keys()]
+      if (phase) work.push(phase)
+      if (stopProtection) work.push('worktree protection')
+      if (flushing && phase !== 'history sync') work.push('history sync')
+      try {
+        save(interrupted, { pid: process.pid, pending: work })
+        fs.rmSync(daemon, { force: true })
+      } finally {
+        // Keep ownership until exit. The next watcher reclaims dead locks.
+        stopChildren()
+        process.exit(1)
+      }
+    }, 45000)
+  }, 1000)
   try {
     // Publish under the same lock used to discard stale daemon metadata.
-    const publish = () => save(daemon, { pid: process.pid, started: startedAt(process.pid) })
+    const publish = () => {
+      fs.rmSync(interrupted, { force: true })
+      save(daemon, { pid: process.pid, started: startedAt(process.pid) })
+    }
     const unlock = claim('watcher-lifecycle')
     if (unlock) {
       try {
@@ -1107,8 +1145,11 @@ export async function serve() {
           Date.now() - lastDiscovery > c.watcher.interval * 1000
         ) {
           lastDiscovery = Date.now()
+          phase = 'PR discovery'
           await discover(c)
+          if (read(stopped)) break
         }
+        phase = null
         stopProtection ??= startProtection()
         const active = list()
         const currentSessions = sessions(active)
@@ -1136,17 +1177,26 @@ export async function serve() {
           }
         }
       } catch (e) {
+        phase = 'error reporting'
         await report(e)
       }
       await sleep(2000)
     }
   } finally {
     shadow.sync([])
-    await Promise.allSettled([...pending.values(), stopProtection?.()])
+    phase = null
+    const protection = stopProtection?.().finally(() => {
+      stopProtection = null
+    })
+    await Promise.allSettled([...pending.values(), protection])
     clearRetiredRetries(previousSessions)
+    phase = 'webhook cleanup'
     await shadow.flush()
+    phase = 'history sync'
     await flushing
     await flushHistory().catch(report)
+    clearInterval(watchdog)
+    clearTimeout(expiry)
     fs.rmSync(daemon, { force: true })
     release()
     if (!read(stopped) && list().length) start()
