@@ -556,9 +556,19 @@ test('a saturated stderr pipe preserves the warning and bounds controller exit',
     timeout: 3000,
     killSignal: 'SIGKILL',
   })
-  // Leave the read end open and unread until the controller exits.
-  assert.deepEqual(await once(controller, 'exit'), [1, null])
-  controller.stderr.destroy()
+  // Read only the prefix so the remaining payload still saturates the pipe.
+  const expected = 'Watcher interrupted after 45 seconds. Pending: x'
+  let prefix = ''
+  controller.stderr.on('readable', () => {
+    if (!prefix) prefix = controller.stderr.read(expected.length)?.toString() ?? ''
+  })
+  try {
+    assert.deepEqual(await once(controller, 'exit'), [1, null])
+    await until(() => prefix || controller.stderr.readableEnded)
+    assert.equal(prefix, expected)
+  } finally {
+    controller.stderr.destroy()
+  }
   assert.ok(fs.existsSync(warning))
 })
 
