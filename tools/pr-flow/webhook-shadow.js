@@ -281,6 +281,11 @@ function observeRepo(repo, start) {
       key: hash(JSON.stringify([pr.session, number, topic, id])),
     })
   }
+  function confirmHead(pr, head) {
+    pr.head = head
+    // A synchronize event can already refer to the next push.
+    if (pr.candidate?.sha === head) pr.candidate = undefined
+  }
   function expireCandidate(pr) {
     if (pr.candidate?.expires <= Date.now()) pr.candidate = undefined
   }
@@ -343,10 +348,7 @@ function observeRepo(repo, start) {
         } else if (refresh && head !== pr.trackedHead) {
           // A manual read may advance the stored head. An unchanged job can lag an in-flight read.
           pr.trackedHead = head
-          if (pr.head !== head) {
-            pr.head = head
-            pr.candidate = undefined
-          }
+          confirmHead(pr, head)
         }
       }
       if (stop || Date.now() < retryAt) return
@@ -388,8 +390,7 @@ function observeRepo(repo, start) {
         }
         if (pr.refresh) {
           if (pr.trackedHead !== trackedHead) return
-          pr.head = snapshot.head
-          if (pr.candidate?.sha === snapshot.head) pr.candidate = undefined
+          confirmHead(pr, snapshot.head)
           return
         }
         const comments = new Set()

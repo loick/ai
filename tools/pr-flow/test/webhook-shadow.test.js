@@ -12,7 +12,7 @@ const home = fs.mkdtempSync(os.tmpdir() + '/pr-flow-shadow-')
 process.env.PR_FLOW_HOME = home
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 const { webhookShadow, shadowInsights } = await import('../webhook-shadow.js')
-const { config, setConfig, state } = await import('../store.js')
+const { config, configDir, setConfig, state } = await import('../store.js')
 const { insights } = await import('../history.js')
 const repo = 'org/repo'
 const p = { repo, number: 42 }
@@ -326,7 +326,15 @@ test('a late hook matches a poll, a stale one does not, and invalid lines are is
 test('refresh defaults to all watches even with legacy shadow settings and supports opt-out', async () => {
   assert.equal(config().watcher.interval, 60)
   assert.throws(() => setConfig('watcher.webhook_refresh', '1'), /boolean/)
+  fs.mkdirSync(configDir + '/profiles', { recursive: true })
+  fs.writeFileSync(configDir + '/profiles/legacy.yaml', 'watcher:\n  webhook_refresh_pr: 42\n')
+  setConfig('profile', 'legacy', repo)
   setConfig('watcher.webhook_shadow', 'true', repo)
+  assert.equal('webhook_refresh_pr' in config(repo).watcher, false)
+  assert.throws(
+    () => setConfig('watcher.webhook_refresh_pr', '42', repo),
+    /Use watcher.webhook_refresh/,
+  )
   const other = { repo: 'org/other', number: 42 }
   const sibling = { ...p, number: 43 }
   const active = [p, sibling, other]
@@ -384,6 +392,32 @@ test('refresh tracks external head changes and preserves a newer in-flight read'
   await shadow.flush()
 })
 
+test('a stored head change preserves a newer synchronized candidate until CI reports', async () => {
+  let send
+  const shadow = webhookShadow((name, accept) => {
+    send = accept
+    return () => {}
+  })
+  shadow.sync([{ ...p, snapshot: { head: 'A' } }])
+  send(
+    'pull_request',
+    {
+      ...header,
+      action: 'synchronize',
+      pull_request: { ...pr, head: { sha: 'C' } },
+    },
+    'push',
+  )
+  assert.equal(shadow.due(p), true)
+  shadow.sync([{ ...p, snapshot: { head: 'B' } }])
+  shadow.begin(p)({ ...initial, head: 'B' }, raw)
+  assert.equal(shadow.due(p), false)
+  send('status', { ...header, sha: 'C' }, 'ci')
+  assert.equal(shadow.due(p), true)
+  shadow.sync([])
+  await shadow.flush()
+})
+
 test('candidate CI can trigger independently and cooldown survives last watch pausing', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   let send
@@ -415,8 +449,11 @@ test('candidate CI can trigger independently and cooldown survives last watch pa
   assert.equal(shadow.due(p), true)
   shadow.sync([])
   await shadow.flush()
-  assert.equal(stats().ciSignals, 0)
-  assert.deepEqual(stats().topics, {})
+  const summary = stats()
+  assert.equal(summary.earlyReads, 3)
+  assert.equal(summary.snapshots, 0)
+  assert.equal(summary.ciSignals, 0)
+  assert.deepEqual(summary.topics, {})
 })
 
 for (const [missing, refresh] of [

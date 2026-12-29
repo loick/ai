@@ -136,11 +136,18 @@ gh extension install cli/gh-webhook
 pr-flow insights --repo owner/repo --since 7d
 ```
 
-The daemon starts one local forwarder per enabled repository with active watches. It stops the forwarder when disabled, on shutdown or when the last watch leaves. GitHub allows one forwarding session per repository and requires webhook management access. Avoid enabling it on two machines for the same repository. The receiver listens on a random loopback port, checks the signature and limits bodies to 2 MiB. The extension takes its per-session secret as a command argument, which may be visible to local process inspectors. On shared machines, disable both settings below before starting the watcher. The receiver checks a random session path before reserving one of four body reads shared across all repositories. Insights counts requests refused at that limit as `capacityRejections`. These requests have not been authenticated.
+The daemon starts one local forwarder per enabled repository with active watches. It stops the forwarder when disabled, on shutdown or when the last watch leaves. GitHub allows one forwarding session per repository and requires webhook management access. Use one trusted machine per repository. The extension passes its per-session secret as a command argument that local process inspectors may see. On shared machines and every other machine watching the same repository, disable both flags before starting the watcher.
+
+```sh
+pr-flow config set watcher.webhook_refresh false --repo owner/repo
+pr-flow config set watcher.webhook_shadow false --repo owner/repo
+```
+
+The receiver listens on a random loopback port, checks the signature and limits bodies to 2 MiB. It checks a random session path before reserving one of four body reads shared across all repositories. Insights counts requests refused at that limit as `capacityRejections`. These requests have not been authenticated.
 
 Matching events request a fresh GitHub snapshot on the next eligible watcher loop. Bursts coalesce, with at least five seconds between early reads per PR. Pauses, blocks, retries and cooldowns still apply. Only snapshots drive reviews, corrections and writes. Normal polling continues every 60 seconds by default, including when forwarding is unavailable. Insights counts early read attempts in `webhookShadow.earlyReads`.
 
-To opt out, run `pr-flow config set watcher.webhook_refresh false` globally or append `--repo owner/repo`. With refresh off, `watcher.webhook_shadow true` keeps passive measurements. Set both flags to `false` for polling alone. On upgrade, the old `watcher.webhook_refresh_pr` selector is ignored. Existing `watcher.webhook_shadow true` settings allow default refreshes unless you explicitly turn refresh off.
+Omit `--repo owner/repo` to change global defaults. Repository overrides still apply. On upgrade, the watcher ignores the old `watcher.webhook_refresh_pr` selector. Either value of `watcher.webhook_shadow` allows refreshes by default. If you previously set `watcher.webhook_shadow false` for polling alone, also set `watcher.webhook_refresh false`. For passive measurements, turn refresh off and shadow mode on.
 
 Forwarder exits trigger retries after 15 seconds, doubling up to five minutes. Five minutes of uptime resets the delay. Disconnect records include the failure category, retry time and available exit code or signal. Check `webhookShadow` in Insights. A start is only an attempt. A signed delivery confirms receipt. An initial ping can be missed. Disconnects count process or listener failures, so they cannot detect every network interruption.
 
