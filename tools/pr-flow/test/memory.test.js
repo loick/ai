@@ -95,7 +95,13 @@ test('automatic git export and read-only recovery from another clone', async () 
 if [ "$1" = remote ]; then echo https://github.com/example/private.git; exit 0; fi
 if [ "$1" = push ] && [ -f "${home}/move" ]; then
   rm "${home}/move"
+  pinned=$("${real}" rev-parse HEAD)
   "${real}" commit --allow-empty -m unrelated || exit 1
+  "${real}" update-ref "refs/heads/$pinned" HEAD || exit 1
+  case " $* " in
+    *" --recurse-submodules=no "*) ;;
+    *) exit 1 ;;
+  esac
 fi
 if [ "$1" = push ] && [ -f "${home}/race" ]; then
   rm "${home}/race"
@@ -159,10 +165,20 @@ exec "${real}" "$@"
   fs.writeFileSync(dir + '/unrelated', 'private')
   git('-C', dir, 'add', 'unrelated')
   archiveCommit()
+  const hidden = tip(dir)
   git('-C', dir, 'rm', 'unrelated')
   archiveCommit()
   await assert.rejects(sync(), /Archive has unrelated commits/)
   assert.equal(tip(remote), before)
+
+  // A local replacement can hide a file that a push would publish.
+  const sanitized = git('-C', dir, 'commit-tree', 'HEAD^{tree}', '-p', before,
+    '-m', 'Update PR review history').toString().trim()
+  git('-C', dir, 'replace', hidden, sanitized)
+  assert.equal(git('-C', dir, 'log', before + '..HEAD', '--', 'unrelated').length, 0)
+  await assert.rejects(sync(), /Archive has unrelated commits/)
+  assert.equal(tip(remote), before)
+  git('-C', dir, 'replace', '-d', hidden)
   git('-C', dir, 'reset', '--hard', before)
 
   fs.mkdirSync(dir + '/diagnostics', { recursive: true })

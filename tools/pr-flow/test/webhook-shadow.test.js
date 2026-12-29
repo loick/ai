@@ -204,6 +204,36 @@ test('private pipe frames split and multiline events and isolates malformed or o
   assert.notEqual(received[1].id, received[3].id)
 })
 
+test('nested truncation preserves the next frame generation and duplicate identity', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const received = []
+  let current = 1
+  const read = webhookReader((event, body, id, start) => received.push({ id, start }), () => current)
+  const frame = Buffer.from('{"zen":"ready"}\n')
+  read(Buffer.from('{"truncated":{"list":[\n'))
+  current++
+  read(frame)
+  read(frame)
+  assert.equal(received.length, 2)
+  assert.equal(received[0].start, 2)
+  assert.equal(received[0].id, received[1].id)
+  read(Buffer.from('{"truncated":{"more":\n'))
+  current++
+  read(frame)
+  t.mock.timers.tick(15001)
+  assert.equal(received[2].start, 3)
+})
+
+test('an unfinished frame at the byte limit consumes only its own newline', () => {
+  const events = []
+  const read = webhookReader((event) => events.push(event), () => 1)
+  const partial = Buffer.alloc(2 ** 21, 32)
+  partial[0] = 123
+  read(partial)
+  read(Buffer.from('\n{"zen":"ready"}\n'))
+  assert.deepEqual(events, ['ping'])
+})
+
 test('partial frames share a byte budget and release it on overflow, close and timeout', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const received = []
@@ -239,14 +269,16 @@ test('observer failures are counted without payloads and allow a fresh delivery'
   const ids = []
   const read = webhookReader((event, body, id) => {
     ids.push(id)
-    if (ids.length === 1) throw Error(body.zen)
+    if (ids.length === 1 || ids.length === 4) throw Error(body.zen)
   }, () => 1, repo)
   read(Buffer.from('invalid\n' + '{"zen":"private-data"}\n'.repeat(3)))
-  assert.equal(ids.length, 3)
+  read(Buffer.from('{"zen":"other"}\n{"zen":"private-data"}\n'))
+  assert.equal(ids.length, 5)
+  assert.notEqual(ids[2], ids[4])
   assert.notEqual(ids[0], ids[1])
   assert.equal(ids[1], ids[2])
   await webhookShadow().flush()
-  assert.equal(stats().observationErrors, 1)
+  assert.equal(stats().observationErrors, 2)
   const dir = state + '/webhook-shadow/'
   for (const name of fs.readdirSync(dir))
     assert.doesNotMatch(fs.readFileSync(dir + name, 'utf8'), /private-data/)

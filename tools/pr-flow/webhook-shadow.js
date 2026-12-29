@@ -184,17 +184,19 @@ const frameLimit = 2 ** 21
 let buffered = 0
 
 export function webhookReader(accept, generation, repo) {
-  let started, previous, delivery, last, timer, buffer
-  let size = 0, depth = 0, candidate = 0, quoted = false, escaped = false, dropping = false
+  let started, previous, delivery, last, timer, buffer, candidate
+  let size = 0, depth = 0, quoted = false, escaped = false, dropping = false
   function reset() {
     clearTimeout(timer)
     buffered -= buffer?.length || 0
     buffer = undefined
-    size = depth = candidate = 0
+    candidate = undefined
+    size = depth = 0
     quoted = escaped = dropping = false
   }
-  function line(offset = 0) {
-    const raw = buffer.toString('utf8', offset, size)
+  function line(recovered) {
+    const start = recovered?.started ?? started
+    const raw = buffer.toString('utf8', recovered?.offset ?? 0, recovered ? size - 1 : size)
     let body
     try {
       body = JSON.parse(raw)
@@ -203,29 +205,30 @@ export function webhookReader(accept, generation, repo) {
     }
     const event = body && eventType(body)
     if (!event) return
-    const digest = hash(started + ':' + raw)
+    const digest = hash(start + ':' + raw)
     const now = Date.now()
     const id = previous === digest && now - last <= 5000 ? delivery : Symbol()
     try {
-      accept(event, body, id, started)
+      accept(event, body, id, start)
       previous = digest
       delivery = id
       last = now
     } catch {
+      previous = undefined
       record(repo, 'observationError')
     }
   }
   function expire() {
     // A truncated prefix may be followed by one complete event and then silence.
-    if (candidate && depth === 1 && buffer[size - 1] === 10) line(candidate)
+    if (candidate?.depth === depth && buffer[size - 1] === 10) line(candidate)
     reset()
   }
-  function grow() {
+  function grow(byte) {
     const capacity = size ? size * 2 : 4096
     if (capacity > frameLimit || buffered - size + capacity > 4 * frameLimit) {
       if (capacity <= frameLimit) record(repo, 'capacityRejection')
       reset()
-      dropping = true
+      dropping = byte !== 10
       return false
     }
     const next = Buffer.allocUnsafe(capacity)
@@ -248,16 +251,16 @@ export function webhookReader(accept, generation, repo) {
       // A column-zero object may be a nested value or the start of a new frame
       // after truncated JSON. Two adjacent objects disambiguate the latter.
       if (byte === 123 && size && buffer[size - 1] === 10) {
-        if (candidate && depth === 1 && buffer[size - 2] === 125) {
+        if (candidate?.depth === depth && buffer[size - 2] === 125) {
           line(candidate)
           reset()
-        } else if (depth === 1) candidate = size
+        } else candidate = { offset: size, started: generation(), depth }
       }
       if (!size) {
         started = generation()
         timer = setTimeout(expire, 15000).unref()
       }
-      if ((!buffer || size === buffer.length) && !grow()) continue
+      if ((!buffer || size === buffer.length) && !grow(byte)) continue
       buffer[size++] = byte
       if (escaped) escaped = false
       else if (quoted && byte === 92) escaped = true
