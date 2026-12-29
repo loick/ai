@@ -7,7 +7,7 @@ import { monitorOrigin } from './origin-monitor.js'
 import { incident } from './diagnostics.js'
 import { failureKind, gh, pollOperation, withRecovery } from './recovery.js'
 import { sendDraft, publishReview, reviewPolicy, revisionId, StaleReviewDraft } from './review-publication.js'
-import { progress, originSession, summarize } from './progress.js'
+import { progress, originSession, stopRetryFile, summarize } from './progress.js'
 import fs from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -37,10 +37,23 @@ import { archive, remember, recall, flushHistory } from './history.js'
 import { record, initiative } from './publish.js'
 export { jobFile }
 const detached = (key) => state + '/detached/' + hash(key) + '.json'
+function clearLastRetry(session) {
+  if (!session) return
+  try {
+    const marker = stopRetryFile(session)
+    if (fs.existsSync(marker) && !trackedPRs().some((job) => job.session === session))
+      fs.rmSync(marker, { force: true })
+  } catch {
+    // Cleanup of an optional reminder must never interrupt removal of a watch.
+  }
+}
+
 export function unregister(key) {
+  const session = read(jobFile(key))?.session
   fs.rmSync(state + '/requests/' + hash(key), { recursive: true, force: true })
   fs.rmSync(state + '/inbox/' + hash(key) + '.json', { force: true })
   fs.unlinkSync(jobFile(key))
+  clearLastRetry(session)
 }
 export const list = trackedPRs
 export function persist(p) {
@@ -809,6 +822,7 @@ async function pollPR(key, manual, shadow) {
           state + '/tickets/' + hash(p.repo + ':' + p.branch) + '.json',
         ])
           fs.rmSync(file, { force: true })
+        clearLastRetry(p.session)
         return
       }
       // Preserve an observed exit across CI waits, pauses and claim refreshes.

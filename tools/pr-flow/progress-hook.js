@@ -1,8 +1,8 @@
 import fs from 'node:fs'
-import { consume, delegationPrompt, limitPrompt, takeLimits } from './progress.js'
+import { consume, delegationPrompt, limitPrompt, stopRetryFile, takeLimits } from './progress.js'
 import { running } from './watcher.js'
 import { activeVerification, ordered } from './origin.js'
-import { files, hash, read, save, state } from './store.js'
+import { files, read, save, state } from './store.js'
 
 // Only our own first Stop arms a retry. Consume it before checking live jobs,
 // even on a new prompt or if the original work has since been paused.
@@ -19,7 +19,7 @@ try {
   const input = JSON.parse(fs.readFileSync(0, 'utf8'))
   const { session_id: session, hook_event_name: event } = input
   if (session && !input.agent_id && ['UserPromptSubmit', 'Stop'].includes(event)) {
-    const marker = state + '/stop-retries/' + hash(session)
+    const marker = stopRetryFile(session)
     const retry = consumeRetry(marker) && input.stop_hook_active
     const jobs = files(state + '/prs')
       .map((f) => read(f))

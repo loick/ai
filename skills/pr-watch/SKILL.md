@@ -32,7 +32,7 @@ Use these rules at every checkpoint, including after a reminder or restart. The 
 
 ## Completion contract
 
-Before ending a turn with authorized follow-up, account for every PR owned by this session. Finish when each PR has reached the requested outcome or needs a human decision. Honor explicit stops, pauses, takeover, publication-only requests and deadlines immediately.
+Before ending a turn with authorized follow-up, account for every PR owned by this session. Finish when each PR has reached the requested outcome, needs a human decision or is waiting on an external action that leaves no authorized work for this session. Report each blocker and who can act next, including a required human review (`waiting-for-reviewer`). Honor explicit stops, pauses, takeover, publication-only requests and deadlines immediately.
 
 A running watcher, a registered notification, a successful push and an empty task queue can all coexist with unfinished work. Never rely on a future wake-up. If a stopped watcher or a host restriction prevents continuation, report the interruption and what remains. Do not restart a deliberately stopped watcher.
 
