@@ -10,7 +10,7 @@ test('private history backfills retained webhook metrics and merges each source 
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   process.env.PR_FLOW_HOME = home
   const { save, setConfig, state } = await import('../store.js')
-  const { sync, flushHistory, insights } = await import('../history.js')
+  const { sync, flushHistory, insights, watcherHistory } = await import('../history.js')
   const git = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
   const run = (...args) => execFileSync(git, args, { cwd: home, stdio: 'pipe', encoding: 'utf8' })
   run('init', '--bare', '-b', 'main', 'remote')
@@ -35,7 +35,10 @@ test('private history backfills retained webhook metrics and merges each source 
     home + '/git',
     `#!/bin/sh
 if [ "$1" = remote ]; then echo https://github.com/example/history.git; exit 0; fi
-if [ "$1" = push ] && [ -f "${home}/offline" ]; then exit 1; fi
+if [ "$1" = push ]; then
+  echo push >> "${home}/attempts"
+  if [ -f "${home}/offline" ]; then exit 1; fi
+fi
 exec "${git}" "$@"
 `,
     { mode: 0o700 },
@@ -46,7 +49,7 @@ exec "${git}" "$@"
   const name = new Date(at).toISOString().slice(0, 10) + '.jsonl'
   const file = '/state/webhook-shadow/' + name
   const rows = (...values) =>
-    values.map((row) => JSON.stringify({ repo, at, ...row })).join('\n') + '\n'
+    values.map((row) => JSON.stringify({ at, repo, ...row })).join('\n') + '\n'
   const sample = (latencyMs) => ({ kind: 'activeRead', early: true, changed: true, latencyMs })
   const point = { topic: 'comment', key: 'secret-key' }
   save(
@@ -85,10 +88,22 @@ exec "${git}" "$@"
   await flushHistory()
   assert.equal(fs.existsSync(archive + '/webhook-shadow'), false)
   setConfig('history.enabled', 'true')
+  const head = () => run('-C', 'remote', 'rev-parse', 'HEAD')
+  const before = head()
   save(home + '/offline', '')
   await flushHistory()
+  assert.equal(fs.readFileSync(home + '/attempts', 'utf8'), 'push\n')
+  assert.notEqual(run('-C', archive, 'rev-parse', 'HEAD'), before)
+  assert.equal(head(), before)
   assert.equal(fs.existsSync(state + '/webhook-sync.json'), false)
   fs.unlinkSync(home + '/offline')
+  // An ordinary diagnostics flush must not publish the previous failed commit.
+  setConfig('history.enabled', 'false', repo)
+  await flushHistory(undefined, true)
+  assert.match(fs.readFileSync(state + '/history-error.json', 'utf8'), /no longer eligible/)
+  assert.equal(head(), before)
+  assert.equal(fs.readFileSync(home + '/attempts', 'utf8'), 'push\n')
+  setConfig('history.enabled', 'true', repo)
   await flushHistory()
   const root = archive + '/webhook-shadow'
   const [id] = fs.readdirSync(root)
@@ -96,7 +111,6 @@ exec "${git}" "$@"
   const exported = fs.readFileSync(root + '/' + id + '/' + name, 'utf8')
   assert.doesNotMatch(exported, /secret|payload|number|machine|excluded|local|broken/)
   assert.equal(insights({ repo }).webhookShadow.deliveries, 1)
-  const head = () => run('-C', 'remote', 'rev-parse', 'HEAD')
   const first = head()
   await sync(false)
   assert.equal(head(), first)
@@ -130,11 +144,41 @@ exec "${git}" "$@"
     assert.equal(summary.topics.comment.medianLeadMs, 40)
   }
   assert.equal(stats({ since: '0.001d' }).deliveries, 0)
+  const remotePath = 'HEAD:webhook-shadow/' + id + '/' + name
+  const remoteFile = () => run('-C', 'remote', 'show', remotePath)
+  const flush = watcherHistory()
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  await flush()
   fs.appendFileSync(home + file, rows({ kind: 'delivery' }))
   assert.equal(stats().deliveries, 3)
-  await flushHistory()
+  save(state + '/pending-diagnostics/sample.json', { time: new Date().toISOString() })
+  t.mock.timers.tick(299999)
+  await flush()
+  assert.ok(run('-C', 'remote', 'show', 'HEAD:diagnostics/sample.json'))
+  assert.equal(remoteFile(), exported)
+  t.mock.timers.tick(1)
+  await flush()
   assert.equal(fs.readdirSync(root).length, 2)
   assert.equal(stats().deliveries, 3)
+  assert.equal(remoteFile(), exported + rows({ kind: 'delivery' }))
+  fs.appendFileSync(home + file, rows({ kind: 'ping' }))
+  await flush(undefined, true)
+  assert.ok(remoteFile().endsWith(rows({ kind: 'ping' })))
+  fs.appendFileSync(home + file, rows({ kind: 'start' }))
+  await sync(false)
+  assert.ok(remoteFile().endsWith(rows({ kind: 'start' })))
+  t.mock.timers.reset()
+
+  save(state + '/webhook-shadow/truncated', name.slice(0, 10))
+  await flushHistory()
+  assert.equal(
+    run('-C', 'remote', 'show', 'HEAD:webhook-shadow/' + id + '/truncated'),
+    name.slice(0, 10),
+  )
+  const archived = remoteFile()
+  fs.truncateSync(home + file, 16 * 1024 * 1024 + 1)
+  await sync(false)
+  assert.equal(remoteFile(), archived)
   fs.unlinkSync(home + file)
   assert.equal(stats().deliveries, 1)
   save(home + file, rows({ kind: 'delivery' }, { kind: 'delivery' }))
@@ -142,4 +186,14 @@ exec "${git}" "$@"
   await flushHistory()
   assert.equal(fs.existsSync(root + '/' + id + '/' + name), false)
   assert.equal(stats().deliveries, 2)
+
+  for (const invalid of ['2026-02-31.jsonl', '2026-12-01.unrelated.jsonl']) {
+    const tip = head()
+    save(root + '/' + id + '/' + invalid, rows({ kind: 'start' }))
+    run('-C', archive, 'add', 'webhook-shadow')
+    run('-C', archive, 'commit', '-m', 'Update PR review history')
+    await assert.rejects(sync(false), /unrelated commits/)
+    assert.equal(head(), tip)
+    run('-C', archive, 'reset', '--hard', tip.trim())
+  }
 })

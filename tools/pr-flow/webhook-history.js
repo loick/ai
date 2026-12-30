@@ -1,4 +1,6 @@
 import fs from 'node:fs'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
@@ -17,11 +19,20 @@ const disconnectLabels = new Set([
   'transport',
   'unavailable',
 ])
+const exec = promisify(execFile)
+const maxSegment = 16 * 1024 * 1024
+const date = (time) => new Date(time).toISOString().slice(0, 10)
+const validDay = (day) =>
+  typeof day === 'string' &&
+  /^\d{4}-\d{2}-\d{2}$/.test(day) &&
+  Number.isFinite(Date.parse(day)) &&
+  date(Date.parse(day)) === day
 const logName = /^\d{4}-\d{2}-\d{2}(?:\.(?:part-)?\d+)?\.jsonl$/
+const segmentName = (name) => logName.test(name) && validDay(name.slice(0, 10))
 // Never rename a listed segment while Insights may still be opening it.
 // Legacy timestamp segments precede the daily file, then numbered parts follow.
 export function segments(names) {
-  return names.filter((name) => logName.test(name)).sort()
+  return names.filter(segmentName).sort()
 }
 // Bound memory even for damaged logs missing line breaks.
 function* lines(path, summary) {
@@ -30,12 +41,17 @@ function* lines(path, summary) {
     fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
   )
   try {
-    check(fs.fstatSync(fd).isFile(), 'Expected webhook log')
+    const stat = fs.fstatSync(fd)
+    check(stat.isFile() && stat.size <= maxSegment, 'Invalid webhook log size')
+    // Snapshot the size so a concurrent writer cannot extend the read indefinitely.
+    let remaining = stat.size
     const buffer = Buffer.alloc(65536)
     const decoder = new StringDecoder()
-    let rest = '',
-      length
-    while ((length = fs.readSync(fd, buffer))) {
+    let rest = ''
+    while (remaining) {
+      const length = fs.readSync(fd, buffer, 0, Math.min(buffer.length, remaining))
+      check(length, 'Webhook log truncated while reading')
+      remaining -= length
       const parts = decoder.write(buffer.subarray(0, length)).split('\n')
       parts[0] = rest === null ? null : rest + parts[0]
       rest = parts.pop()
@@ -65,24 +81,28 @@ export const counters = {
   ciSignal: 'ciSignals',
 }
 const topics = ['head', 'comment', 'review', 'resolved', 'unresolved', 'closed']
-const date = (time) => new Date(time).toISOString().slice(0, 10)
-function* observations(directory, names, summary, cutoff, eligible) {
+function readMarker(directory, summary) {
   try {
     const fd = fs.openSync(
       directory + '/truncated',
       fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
     )
     try {
+      check(fs.fstatSync(fd).isFile(), 'Expected a truncation marker')
       const buffer = Buffer.alloc(11)
       const marker = buffer.toString('utf8', 0, fs.readSync(fd, buffer))
-      if (marker.length !== 10 || date(Date.parse(marker)) !== marker) summary.unreadable++
-      else summary.truncated ||= marker >= cutoff
+      return check(validDay(marker) && marker, 'Invalid truncation marker')
     } finally {
       fs.closeSync(fd)
     }
   } catch (error) {
-    if (error.code !== 'ENOENT') summary.unreadable++
+    if (error.code === 'ENOENT') return null
+    if (summary) summary.unreadable++
   }
+}
+
+function* observations(directory, names, summary, cutoff, eligible) {
+  if (cutoff && readMarker(directory, summary) >= cutoff) summary.truncated = true
   for (const name of names) {
     if (name.slice(0, 10) < cutoff) continue
     try {
@@ -95,7 +115,11 @@ function* observations(directory, names, summary, cutoff, eligible) {
           continue
         }
         if (typeof row?.truncatedThrough === 'string') {
-          if (row.truncatedThrough >= cutoff) summary.truncated = true
+          if (validDay(row.truncatedThrough) && row.truncatedThrough >= cutoff) {
+            if (cutoff) summary.truncated = true
+            else if (!summary.marker || row.truncatedThrough > summary.marker)
+              summary.marker = row.truncatedThrough
+          }
           continue
         }
         if (!Number.isSafeInteger(row?.at) || typeof row.repo !== 'string') {
@@ -145,12 +169,8 @@ function eligibleRepos(archive) {
   const cache = new Map()
   return (repo) => {
     if (!cache.has(repo)) {
-      try {
-        const h = config(repo).history
-        cache.set(repo, h.enabled && h.storage === 'git' && path.resolve(h.directory) === archive)
-      } catch {
-        cache.set(repo, false)
-      }
+      const h = config(repo).history
+      cache.set(repo, h.enabled && h.storage === 'git' && path.resolve(h.directory) === archive)
     }
     return cache.get(repo)
   }
@@ -180,12 +200,22 @@ export function* webhookSources(summary, since, archive) {
   const eligible = eligibleRepos(archive)
   try {
     check(fs.lstatSync(root).isDirectory(), 'Expected webhook archive')
-    for (const id of fs.readdirSync(root).filter((name) => sourceName.test(name))) {
-      // Local retention and unsynced writes supersede this machine's entire archive.
+    const ids = fs.readdirSync(root).filter((name) => sourceName.test(name))
+    // First export can publish a source ID while local rows are being consumed.
+    own ??= sourceId(false)
+    for (const id of ids) {
       if (id === own) continue
       const dir = root + '/' + id
-      if (!fs.lstatSync(dir).isDirectory()) continue
-      yield { id, local: false, rows: observations(dir, retained(dir), summary, cutoff, eligible) }
+      try {
+        if (!fs.lstatSync(dir).isDirectory()) continue
+        yield {
+          id,
+          local: false,
+          rows: observations(dir, retained(dir), summary, cutoff, eligible),
+        }
+      } catch {
+        summary.unreadable++
+      }
     }
   } catch {
     summary.unreadable++
@@ -217,88 +247,187 @@ function metric(row) {
   return result
 }
 
+// A failed push can leave multiple unpublished versions of the same file.
+// Check every new blob against today's sharing policy, including reverted files.
+export async function checkWebhookChanges(archive, changes, reason) {
+  const fields = changes.split('\0')
+  check(fields.pop() === '' && fields.length % 2 === 0, reason)
+  const eligible = eligibleRepos(archive)
+  const checked = new Set()
+  const h = config().history
+  const denied =
+    'Unpublished webhook data is no longer eligible. Inspect the archive before syncing.'
+  for (let i = 0; i < fields.length; i += 2) {
+    const [, mode, , oid, change] = fields[i].split(' ')
+    const parts = fields[i + 1].split('/')
+    const [root, source, name] = parts
+    check(
+      parts.length === 3 &&
+        root === 'webhook-shadow' &&
+        sourceName.test(source) &&
+        (name === 'truncated' || segmentName(name)),
+      reason,
+    )
+    if (change === 'D') continue
+    check(mode === '100644' && /^[a-f0-9]{40,64}$/.test(oid), reason)
+    const key = (name === 'truncated' ? 'marker' : 'rows') + oid
+    if (checked.has(key)) continue
+    checked.add(key)
+    check(h.enabled && h.storage === 'git' && path.resolve(h.directory) === archive, denied)
+    const { stdout } = await exec('git', ['--no-replace-objects', 'cat-file', 'blob', oid], {
+      cwd: archive,
+      maxBuffer: maxSegment,
+      timeout: 90000,
+      encoding: 'buffer',
+    })
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(stdout)
+    if (name === 'truncated') {
+      check(validDay(text), reason)
+      continue
+    }
+    for (const line of text.split('\n')) {
+      if (!line) continue
+      check(line.length <= 8192, reason)
+      let row
+      try {
+        row = JSON.parse(line)
+      } catch {
+        throw Error(reason)
+      }
+      if (validDay(row?.truncatedThrough)) {
+        check(line === JSON.stringify({ truncatedThrough: row.truncatedThrough }), reason)
+        continue
+      }
+      check(
+        Number.isSafeInteger(row?.at) &&
+          repoName(row.repo) === row.repo &&
+          (!row.key || sourceName.test(row.key)) &&
+          JSON.stringify(metric(row)) === line,
+        reason,
+      )
+      check(eligible(row.repo), denied)
+    }
+  }
+}
+
 function inventory() {
   try {
     if (!fs.existsSync(directory)) return
-    const files = {}
+    const stamps = {}
     for (const name of retained(directory)) {
       const stat = fs.lstatSync(directory + '/' + name)
-      if (stat.isFile() && stat.size <= 16 * 1024 * 1024)
-        files[name] = stat.size + '/' + stat.mtimeMs
+      // Preserve an existing copy when its replacement is too large to inspect.
+      stamps[name] =
+        stat.isFile() && stat.size <= maxSegment ? stat.size + '/' + stat.mtimeMs : null
     }
-    return files
+    return { stamps, marker: readMarker(directory) }
   } catch {
     // Rotation may remove a segment between listing and stat. Retry on the next flush.
   }
 }
 
-function lastExport(archive, eligible) {
+function lastExport(archive) {
   try {
-    if (!fs.existsSync(checkpoint) || !fs.lstatSync(checkpoint).isFile()) return {}
+    if (!fs.lstatSync(checkpoint, { throwIfNoEntry: false })?.isFile()) return
     const previous = read(checkpoint)
-    if (previous?.archive !== archive || previous.source !== sourceId(false)) return {}
-    for (const entry of Object.values(previous.files))
-      if (Object.entries(entry.repos).some(([repo, allowed]) => eligible(repo) !== allowed))
-        return {}
-    return previous.files
+    if (previous?.archive === archive && previous.source === sourceId(false) && previous.files)
+      return previous
   } catch {
     // A damaged checkpoint only requires another backfill.
-    return {}
   }
 }
 
-export function webhookPending(archive) {
-  const files = inventory()
-  if (!files) return false
-  const previous = lastExport(archive, eligibleRepos(archive))
+function current(entry, stamp, eligible) {
+  if (stamp === null) return true
   return (
-    Object.keys(previous).length !== Object.keys(files).length ||
-    Object.entries(files).some(([name, stamp]) => previous[name]?.stamp !== stamp)
+    entry?.stamp === stamp &&
+    entry.repos &&
+    Object.entries(entry.repos).every(([repo, allowed]) => eligible(repo) === allowed)
   )
 }
 
-// Called under the archive lock. A concurrent append changes the inventory
-// before the next flush. A failed push must never advance the checkpoint.
-export function exportWebhooks(archive) {
-  const stamps = inventory()
-  if (!stamps) return
-  let source
-  try {
-    source = sourceId(Object.keys(stamps).length > 0)
-  } catch {
-    console.error('Webhook history deferred. Check the local webhook source ID.')
-    return
-  }
-  if (!source) return
-  const dir = archive + '/webhook-shadow/' + source
+export function webhookPending(archive) {
+  const inventoryNow = inventory()
+  if (!inventoryNow) return false
+  const { stamps, marker } = inventoryNow
+  const previous = lastExport(archive)
+  const files = previous?.files ?? {}
   const eligible = eligibleRepos(archive)
-  const previous = lastExport(archive, eligible)
-  const files = {}
-  for (const [name, stamp] of Object.entries(stamps)) {
-    const target = dir + '/' + name
-    if (previous[name]?.stamp === stamp && previous[name].exported === fs.existsSync(target)) {
-      files[name] = previous[name]
-      continue
-    }
-    const repos = {}
-    let content = ''
-    const status = { unreadable: 0, readFailed: false }
-    for (const row of observations(directory, [name], status, '')) {
-      repos[row.repo] ??= eligible(row.repo)
-      if (!repos[row.repo]) continue
-      if (row.key) row.key = hash(source + row.key).slice(0, 32)
-      content += JSON.stringify(row) + '\n'
-    }
-    if (status.readFailed) continue
-    if (content) save(target, content)
-    else fs.rmSync(target, { force: true })
-    files[name] = { stamp, repos, exported: !!content }
+  return (
+    (marker !== undefined && marker !== (previous?.marker ?? null)) ||
+    Object.keys(files).some((name) => !Object.hasOwn(stamps, name)) ||
+    Object.entries(stamps).some(([name, stamp]) => !current(files[name], stamp, eligible))
+  )
+}
+
+function destination(archive, source) {
+  let dir = archive
+  for (const part of ['webhook-shadow', source]) {
+    dir += '/' + part
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false })
+    check(!stat || stat.isDirectory(), 'Invalid webhook archive directory')
   }
-  if (fs.existsSync(dir))
-    for (const name of segments(fs.readdirSync(dir)))
-      if (!Object.hasOwn(stamps, name)) fs.unlinkSync(dir + '/' + name)
+  return dir
+}
+
+// Stage sanitized segments outside the clone so a config failure on a later
+// repository cannot partially modify the archive. Keep one segment in memory.
+export function exportWebhooks(archive) {
+  const inventoryNow = inventory()
+  if (!inventoryNow) return
+  const { stamps, marker } = inventoryNow
+  const source = sourceId(!!marker || Object.keys(stamps).length > 0)
+  if (!source) return
+  const dir = destination(archive, source)
+  const eligible = eligibleRepos(archive)
+  const previous = lastExport(archive)?.files ?? {}
+  const files = {}
+  const stage = fs.mkdtempSync(state + '/webhook-export-')
+  const remove = []
+  try {
+    for (const [name, stamp] of Object.entries(stamps)) {
+      if (stamp === null) {
+        if (previous[name]) files[name] = previous[name]
+        continue
+      }
+      if (
+        current(previous[name], stamp, eligible) &&
+        previous[name].exported === fs.existsSync(dir + '/' + name)
+      ) {
+        files[name] = previous[name]
+        continue
+      }
+      const repos = {}
+      let content = ''
+      const status = { unreadable: 0, readFailed: false }
+      for (const row of observations(directory, [name], status, '')) {
+        repos[row.repo] ??= eligible(row.repo)
+        if (!repos[row.repo]) continue
+        if (row.key) row.key = hash(source + row.key).slice(0, 32)
+        content += JSON.stringify(row) + '\n'
+      }
+      if (status.readFailed) continue
+      if (status.marker) content += JSON.stringify({ truncatedThrough: status.marker }) + '\n'
+      if (Buffer.byteLength(content) > maxSegment) continue
+      if (content) save(stage + '/' + name, content)
+      else remove.push(name)
+      files[name] = { stamp, repos, exported: !!content }
+    }
+    if (marker) save(stage + '/truncated', marker)
+    else if (marker === null) remove.push('truncated')
+    destination(archive, source)
+    if (fs.existsSync(dir))
+      for (const name of segments(fs.readdirSync(dir)))
+        if (!Object.hasOwn(stamps, name)) remove.push(name)
+    for (const name of remove) fs.rmSync(dir + '/' + name, { force: true })
+    for (const name of fs.readdirSync(stage))
+      save(dir + '/' + name, fs.readFileSync(stage + '/' + name, 'utf8'))
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true })
+  }
+  // An append after inventory was taken stays pending even after a successful push.
   return {
     directory: dir,
-    complete: () => save(checkpoint, { archive, source, files }),
+    complete: () => save(checkpoint, { archive, source, files, marker }),
   }
 }

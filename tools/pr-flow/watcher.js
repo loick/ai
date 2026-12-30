@@ -34,7 +34,7 @@ import { deltaDecisions, review, localReviewPolicy, reviewInputs, validationJob 
 import { snapshot, fetchRefs, advance, manualFeedback, humanReview, replyPublished } from './github.js'
 import { bindOrigin, budgetReached, enqueue, ordered, resetBudget } from './origin.js'
 import { stop, finishResponses } from './corrections.js'
-import { archive, remember, recall, flushHistory } from './history.js'
+import { archive, remember, recall, flushHistory, watcherHistory } from './history.js'
 import { record, initiative } from './publish.js'
 export { jobFile }
 const detached = (key) => state + '/detached/' + hash(key) + '.json'
@@ -1160,7 +1160,7 @@ export async function serve(detached = false) {
   let stopProtection
   let lastDiscovery = 0
   let lastSync = 0
-  let nextWebhookSync = 0
+  const flushQueues = watcherHistory()
   let flushing
   const pending = new Map()
   let previousSessions = new Set()
@@ -1173,9 +1173,7 @@ export async function serve(detached = false) {
     }
     historyPhase = 'history sync'
     try {
-      const defer = !final && Date.now() < nextWebhookSync
-      if (!defer) nextWebhookSync = Date.now() + 300000
-      await flushHistory(reporting, defer)
+      await flushQueues(reporting, final)
     } catch (error) {
       reporting()
       await report(error)

@@ -1,4 +1,4 @@
-import { exportWebhooks, webhookPending } from './webhook-history.js'
+import { checkWebhookChanges, exportWebhooks, webhookPending } from './webhook-history.js'
 import { shadowInsights } from './webhook-shadow.js'
 import { incident } from './diagnostics.js'
 import { failureKind, gh } from './recovery.js'
@@ -82,18 +82,29 @@ export function syncFailureKind(error) {
   return failureKind(error)
 }
 
+// The daemon flushes other queues every 15 seconds. Only the scheduled
+// webhook pass and final shutdown should inspect or rewrite active segments.
+export function watcherHistory() {
+  let next = 0
+  return (onFailure, final = false) => {
+    const defer = !final && Date.now() < next
+    if (!defer) next = Date.now() + 300000
+    return flushHistory(onFailure, defer)
+  }
+}
+
 export async function flushHistory(onFailure, deferWebhooks = false) {
   const h = config().history
   if (!h.enabled || h.storage !== 'git' || !h.directory) return
-  if (
-    !files(state + '/pending-diagnostics').length &&
-    !files(state + '/pending-memory').length &&
-    !files(state + '/export').length &&
-    (deferWebhooks || !webhookPending(path.resolve(h.directory)))
-  )
-    return
   try {
-    await locked('sync', () => sync(false))
+    if (
+      !files(state + '/pending-diagnostics').length &&
+      !files(state + '/pending-memory').length &&
+      !files(state + '/export').length &&
+      (deferWebhooks || !webhookPending(path.resolve(h.directory)))
+    )
+      return
+    await locked('sync', () => sync(false, false, deferWebhooks))
   } catch (error) {
     if (error.message !== 'Busy: sync') {
       onFailure?.()
@@ -178,12 +189,12 @@ async function checkArchive(dir, tip, head) {
   const subjects = await archiveGit(dir, 'log', '--format=%s', range)
   check(subjects.split('\n').every((subject) => subject === archiveSubject), reason)
   // Search every outgoing commit, including reverted files and both sides of renames.
-  const unrelated = await archiveGit(
-    dir, 'log', '-1', '--format=%H', '--full-history', '-m', '--no-renames', range, '--', '.',
-    ':(exclude,glob)webhook-shadow/' + '[a-f0-9]'.repeat(32) + '/????-??-??*.jsonl',
+  const changes = await archiveGit(
+    dir, 'log', '--format=', '--full-history', '-m', '--no-renames', '--raw', '-z', '--no-abbrev',
+    range, '--', '.',
     ...['memory', 'history', 'diagnostics', 'config'].map((name) => ':(exclude)' + name + '/**'),
   )
-  check(!unrelated, reason)
+  if (changes) await checkWebhookChanges(dir, changes, reason)
 }
 
 async function refreshArchive(dir, branch) {
@@ -233,7 +244,7 @@ async function pushArchive(dir, branch, tip, repo) {
   }
 }
 
-export async function sync(includeConfig, migrate = false) {
+export async function sync(includeConfig, migrate = false, deferWebhooks = false) {
   const c = config()
   const dir = path.resolve(
     check(c.history.directory, 'Configure history.directory pointing to a dedicated private clone'),
@@ -274,12 +285,14 @@ export async function sync(includeConfig, migrate = false) {
     const target = readMemory(dir, entry.key)
     check(!(target?.updated > entry.updated), 'Newer PR history on remote. Inspect before syncing.')
   }
+  const webhooks = !deferWebhooks && c.history.enabled && c.history.storage === 'git'
+    ? exportWebhooks(dir)
+    : null
   const migrated = migrate ? migrateMemory(dir) : 0
   for (const [, entry] of memories) writeMemory(dir, entry)
   const reports = diagnostics.map((file) => [file, read(file)])
   for (const [file, report] of reports) save(dir + '/diagnostics/' + path.basename(file), report)
   for (const file of entries) save(dir + '/history/' + path.basename(file), read(file))
-  const webhooks = c.history.enabled && c.history.storage === 'git' ? exportWebhooks(dir) : null
   if (includeConfig) {
     for (const f of fs.readdirSync(configDir, { recursive: true })) {
       if (!/\.(yaml|md)$/.test(f)) continue
