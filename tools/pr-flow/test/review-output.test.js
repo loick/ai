@@ -34,6 +34,7 @@ fs.appendFileSync(log, JSON.stringify({evidence:{
   intent:prompt.includes('PRIVATE_INTENT'),
 },schema:shape?.required,strict:prompt.includes('STRICT JSON')})+'\\n')
 if(name==='codex'){
+ if(process.env.FLOW_TEST_EXIT){console.error('PRIVATE stream disconnected');process.exitCode=17}
  if(process.env.FLOW_TEST_CONFLICT)console.log(JSON.stringify({type:'turn.started',model:'other'}))
  if(process.env.FLOW_TEST_EVENT) {
    console.log(process.env.FLOW_TEST_EVENT)
@@ -172,6 +173,9 @@ test('provider failures keep only a safe category and never retry as JSON', asyn
     ['HTTP 429', 'rate-limit'],
     ['invalid_api_key', 'authentication'],
     ['ECONNRESET', 'transport'],
+    ['stream disconnected before completion', 'transport'],
+    ['context_length_exceeded', 'context-limit'],
+    ['unexpected argument --flag', 'cli-arguments'],
     ['timed out', 'timeout'],
     ['HTTP 503', 'unavailable'],
     ['forbidden', 'permission'],
@@ -187,6 +191,18 @@ test('provider failures keep only a safe category and never retry as JSON', asyn
   const file = files(state + '/diagnostics').find((f) => !before.has(f))
   const report = fs.readFileSync(file, 'utf8')
   assert.equal(JSON.parse(report).category, 'rate-limit')
+  assert.doesNotMatch(report, /PRIVATE/)
+})
+
+test('failed Codex processes record their exit status without stderr', async (t) => {
+  const { files, state } = await import('../store.js')
+  const before = new Set(files(state + '/diagnostics'))
+  process.env.FLOW_TEST_EXIT = '1'
+  t.after(() => delete process.env.FLOW_TEST_EXIT)
+  await assert.rejects(invoke(valid), /provider invocation.*transport/)
+  const file = files(state + '/diagnostics').find((f) => !before.has(f))
+  const report = fs.readFileSync(file, 'utf8')
+  assert.equal(JSON.parse(report).exitCode, 17)
   assert.doesNotMatch(report, /PRIVATE/)
 })
 

@@ -73,6 +73,8 @@ export const delegationPrompt =
 
 export const limitPrompt =
   'PR Flow limit reached. Use pr-watch and pr-flow show to verify the current limit and original session. ' +
+  'At a correction limit, inspect the current diff and offer a concrete split with scope and order for each PR, ' +
+  'or explain why the changes belong together. Always offer to continue the same PR. ' +
   'Ask the user once whether to resume with fresh limits, stay paused, take over or unwatch. ' +
   'Never resume without explicit approval. Continue other authorized PRs.'
 

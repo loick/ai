@@ -249,6 +249,8 @@ test('idle original agent escalates separately from GitHub errors', () => {
   const render = () => renderBoard({ ...data, prs: [pr] }, { columns: 140 })
   assert.match(render(), /31m · Reminder queued/)
   assert.doesNotMatch(render(), /BLOCKED|Check the original session|pr-flow next/)
+  pr.unpublished = { head: 'abcdef012345' }
+  assert.match(render(), /Unpublished commit abcdef01/)
   pr.originDelay = { ...pr.originDelay, minutes: 60, alert: true }
   assert.match(render(), /Check the original session/)
   assert.doesNotMatch(render(), /BLOCKED|1 errors/)

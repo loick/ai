@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { incident } from './diagnostics.js'
 import { recovering, withRecovery } from './recovery.js'
 import { originSession } from './progress.js'
-import { bindOrigin, handleTask, nextTask, resetBudget, sessionFor, waitForWork } from './origin.js'
+import { bindOrigin, handleTask, nextTask, pauseTask, resetBudget, sessionFor, waitForWork } from './origin.js'
 import { githubWriteStatus, resetBackoff } from './github-writes.js'
 import { refreshWorktreeLocks, syncWorktreeLocks } from './worktree-locks.js'
 import { originDelay } from './origin-monitor.js'
@@ -139,6 +139,7 @@ function rows(resolveWorktree) {
       originLinked: Boolean(p.session),
       originDelay: originDelay(p),
       claimedAt: p.task?.claimed,
+      unpublished: p.task?.unpublished,
       activity: p.activity || [],
       pendingAuthors: [
         ...new Set(
@@ -222,7 +223,8 @@ async function control(key) {
 
         case 'pause':
         case 'takeover':
-          delete p.task
+          if (cmd === 'pause') pauseTask(p)
+          else delete p.task
           p.paused = true
           p.status = cmd
           break

@@ -381,6 +381,8 @@ export async function infer(ctx, job, prompt, avoid, priority = 1, structured = 
               : error.code === 'EACCES'
                 ? 'permission'
                 : error.category || providerFailure(error.message)
+          if (Number.isInteger(error.exitCode)) incident.exitCode = error.exitCode
+          if (/^SIG[A-Z]{2,8}$/.test(error.signal)) incident.signal = error.signal
           incident.message += ' · ' + incident.category
         }
         await diagnose(ctx, incident, false, metric.attempts)

@@ -268,6 +268,8 @@ test('only the parent hook asks once for a held limit and respects stop and take
   fs.unlinkSync(state + '/stopped.json')
   const result = JSON.parse(hook('parent', 'Stop'))
   assert.equal(result.decision, 'block')
+  assert.match(result.reason, /concrete split with scope and order/)
+  assert.match(result.reason, /continue the same PR/)
   assert.match(result.reason, /Never resume without explicit approval/)
   assert.match(result.reason, /demo\/app#7/)
   assert.doesNotMatch(result.reason, /private/)
@@ -332,4 +334,32 @@ test('malformed identifiers cannot interfere with a dot-prefixed repository noti
   const jobs = invalid.map((key) => ({ ...job, key }))
   for (const p of jobs) if (typeof p.key === 'string') save(jobFile(p.key), p)
   assert.deepEqual(takeLimits(session, [...jobs, job]), [{ key: job.key, reason: job.block }])
+})
+
+test('Stop checks the current PR checkout for unpublished work before the next poll', (t) => {
+  const root = path.join(home, 'checkout')
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim()
+  fs.mkdirSync(root)
+  git('init', '-b', 'topic')
+  const commit = () => git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'test')
+  commit()
+  const head = git('rev-parse', 'HEAD')
+  commit()
+  const candidate = git('rev-parse', 'HEAD')
+  const daemon = state + '/daemon.json'
+  const file = state + '/prs/unfinished.json'
+  t.after(() => {
+    fs.rmSync(daemon, { force: true })
+    fs.rmSync(file, { force: true })
+  })
+  fs.rmSync(state + '/stopped.json', { force: true })
+  save(daemon, { pid: process.pid })
+  const job = { ...p, session: 'unfinished', root, branch: 'topic', snapshot: { head },
+    status: 'with-origin', task: { claimed: 1 } }
+  save(file, job)
+  assert.match(hook(job.session, 'Stop'), new RegExp('Unpublished commit ' + candidate))
+  save(file, { ...job, branch: 'elsewhere' })
+  assert.doesNotMatch(hook(job.session, 'Stop'), /Unpublished/)
+  save(file, { ...job, paused: true })
+  assert.equal(hook(job.session, 'Stop'), '')
 })

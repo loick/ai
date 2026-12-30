@@ -57,15 +57,16 @@ const poll = (p, minutes, others = [], c = config(), saveNow = () => {}) =>
 
 test('one durable reminder for the original session, then actionable alert without blocking', async () => {
   const p = job()
+  let interrupted
+  await poll(p, 1, [], config(), () => {
+    interrupted = structuredClone(p)
+  })
+  assert.match(p.task.reminder, /queued/)
   await poll(p, 14)
   assert.equal(originDelay(p, at(14)), undefined)
   await poll(p, 16)
   assert.equal(originDelay(p, at(16)).alert, false)
-  assert.equal(fs.readFileSync(log, 'utf8'), '')
-  let interrupted
-  await poll(p, 31, [], config(), () => {
-    interrupted = structuredClone(p)
-  })
+  await poll(p, 31)
   assert.match(originDelay(p, at(31)).reason, /queued/)
   await poll(interrupted, 61)
   await poll(p, 61)
@@ -87,9 +88,6 @@ test('no wakeup during an active turn, explicit abort, recent edit, wait, pause 
     transcript(type)
     await poll(p, 65)
   }
-  transcript('task_complete', 63)
-  await poll(p, 65)
-  assert.equal(originDelay(p, at(65)), undefined)
   transcript('task_complete')
   fs.writeFileSync(root + '/new', 'work')
   await poll(p, 65)
@@ -265,6 +263,15 @@ if [ "$2" = show ]; then cat "$CODEX_HOME/thread.json"; else echo "$@" >> "$CODE
 
   assert.match(fs.readFileSync(log, 'utf8'), /Delegate authorized diagnosis and fixes/)
 
+  await t.test('a claimed worker wakes the idle original parent across checkouts once', async () => {
+    const active = { ...job(), worker: 'one' }
+    save(home + '/thread.json', { thread: { ...thread, branch: 'parent', worktreePath: home } })
+    await poll(active, 1)
+    await poll(active, 2)
+    assert.match(fs.readFileSync(log, 'utf8'), new RegExp('^thread send ' + threadId + ' .*pr-flow next.*\n$'))
+    save(home + '/thread.json', { thread })
+  })
+
   await t.test('a worker limit wakes the idle parent across checkouts once', async () => {
     const held = { ...job(), task: undefined, branch: 'worker', root: home + '/worker',
       budgetReached: true, limitNotice: 'rounds', status: 'needs-attention', block: 'private' }
@@ -348,4 +355,25 @@ echo unexpected >> "$CODEX_HOME/calls"
     assert.equal(takeLimits(session, [held]).length, 1)
     assert.deepEqual(takeLimits(session, [held]), [])
   })
+})
+
+test('the daemon reports only verified descendant commits in protected detached checkouts', async () => {
+  const dir = path.join(home, 'detached')
+  const p = { ...job(), worker: 'one', branch: 'removed', parentCheckout: true,
+    snapshot: { head: await git(root, 'rev-parse', 'HEAD') } }
+  await git(root, 'worktree', 'add', '--detach', dir)
+  try {
+    await git(dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'correction')
+    const head = await git(dir, 'rev-parse', 'HEAD')
+    await poll(p, 1)
+    assert.equal(p.task.unpublished, undefined)
+    p.protectedRoots = [fs.realpathSync(dir)]
+    await poll(p, 2)
+    assert.deepEqual(p.task.unpublished, { root: p.protectedRoots[0], head, detached: true })
+    p.snapshot.head = head
+    await poll(p, 3)
+    assert.equal(p.task.unpublished, undefined)
+  } finally {
+    await git(root, 'worktree', 'remove', dir)
+  }
 })

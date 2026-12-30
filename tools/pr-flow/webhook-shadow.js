@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
 import { StringDecoder } from 'node:string_decoder'
 import { randomBytes } from 'node:crypto'
 import { fork } from 'node:child_process'
@@ -16,6 +17,13 @@ const events = [
   'workflow_run',
   'status',
 ]
+const observedFields = [
+  'head', 'ci', 'ciRunning', 'threads', 'events', 'manualThreads', 'changes', 'approvals', 'requested',
+]
+const disconnectLabels = new Set([
+  'spawn', 'pipe', 'supervisor', 'missing-extension', 'rate-limit', 'authentication',
+  'permission', 'conflict', 'transport', 'unavailable',
+])
 const day = 86400000
 let activeSegment, pendingTruncation
 const date = (time) => new Date(time).toISOString().slice(0, 10)
@@ -333,7 +341,7 @@ function observeRepo(repo, start) {
     if (!id) return
     const pr = prs.get(number)
     if (pr.refresh) {
-      if (kind === 'hook') pr.pending = true
+      if (kind === 'hook') pr.pendingAt ??= Date.now()
       return
     }
     log(kind, {
@@ -367,7 +375,7 @@ function observeRepo(repo, start) {
         if (pr.head === sha) pr.ciSignal = Symbol()
         else if (pr.candidate?.sha === sha) pr.candidate.signal = Symbol()
         else continue
-        if (pr.refresh) pr.pending = true
+        if (pr.refresh) pr.pendingAt ??= Date.now()
         else log('ciSignal')
       }
       return
@@ -431,19 +439,32 @@ function observeRepo(repo, start) {
       stop?.()
     },
     due(number) {
-      return !!prs.get(number)?.pending
+      return prs.get(number)?.pendingAt != null
     },
-    begin(number, early) {
+    begin(number, early, previous, manual) {
       const pr = prs.get(number)
       if (!pr) return
       // Consume before the read so deliveries during it can request another snapshot.
-      pr.pending = false
-      if (early) log('earlyRead')
+      const pendingAt = pr.pendingAt
+      pr.pendingAt = undefined
+      if (early) log('earlyRead', { tracksOutcome: true })
       // Token identity distinguishes signals arriving during this read, even in the same millisecond.
       const trackedHead = pr.trackedHead
       const before = pr.ciSignal
       return (snapshot, raw) => {
         if (pr !== prs.get(number)) return
+        if (pr.refresh && !manual) {
+          let changed = null
+          if (snapshot.closed) changed = true
+          else if (previous?.head)
+            changed = observedFields.some((key) => !isDeepStrictEqual(previous[key], snapshot[key]))
+          log('activeRead', {
+            early,
+            changed,
+            signaled: pendingAt != null,
+            latencyMs: pendingAt == null ? undefined : Math.max(0, Date.now() - pendingAt),
+          })
+        }
         if (snapshot.closed) {
           if (pr.baseline) point(number, 'poll', 'closed', snapshot.head)
           return
@@ -504,7 +525,7 @@ export function webhookShadow(start = forward) {
       for (const [id, until] of cooldowns) if (until <= Date.now()) cooldowns.delete(id)
       const wanted = new Map()
       for (const p of active) {
-        if (p.paused || typeof p.repo !== 'string') continue
+        if (p.paused || p.block || typeof p.repo !== 'string') continue
         const repo = p.repo.toLowerCase()
         if (!wanted.has(repo)) wanted.set(repo, new Map())
         wanted.get(repo).set(p.number, p.snapshot?.head)
@@ -541,9 +562,9 @@ export function webhookShadow(start = forward) {
         !!repos.get(p.repo.toLowerCase())?.due(p.number)
       )
     },
-    begin(p, early = false) {
+    begin(p, early = false, manual = false) {
       if (typeof p.repo !== 'string') return
-      const finish = repos.get(p.repo.toLowerCase())?.begin(p.number, early)
+      const finish = repos.get(p.repo.toLowerCase())?.begin(p.number, early, p.snapshot, manual)
       if (!finish) return
       if (early) cooldowns.set(key(p), Date.now() + 5000)
       return (snapshot, raw) => {
@@ -618,6 +639,14 @@ export function shadowInsights(since, include, now = Date.now()) {
   const summary = {
     starts: 0,
     earlyReads: 0,
+    earlyReadsWithTracking: 0,
+    earlySuccesses: 0,
+    earlyChanges: 0,
+    earlyWithoutBaseline: 0,
+    medianEarlyLatencyMs: null,
+    regularSuccesses: 0,
+    regularChangesWithoutSignal: 0,
+    disconnectCauses: {},
     capacityRejections: 0,
     truncated: false,
     deliveries: 0,
@@ -647,6 +676,7 @@ export function shadowInsights(since, include, now = Date.now()) {
     }
     item.matched = true
   }
+  const latencies = []
   const leads = new Map()
   const counters = {
     start: 'starts',
@@ -708,6 +738,23 @@ export function shadowInsights(since, include, now = Date.now()) {
         const { at, repo, kind, topic, key } = row
         if (at < since || at > now || !include(repo)) continue
         if (Object.hasOwn(counters, kind)) summary[counters[kind]]++
+        if (kind === 'earlyRead' && row.tracksOutcome) summary.earlyReadsWithTracking++
+        if (kind === 'disconnect') {
+          const label = row.category === 'exit' ? row.cause : row.category
+          const cause = disconnectLabels.has(label) ? label : 'unknown'
+          summary.disconnectCauses[cause] = (summary.disconnectCauses[cause] || 0) + 1
+        }
+        if (kind === 'activeRead') {
+          if (row.early) {
+            summary.earlySuccesses++
+            if (row.changed === true) summary.earlyChanges++
+            if (row.changed == null) summary.earlyWithoutBaseline++
+            if (Number.isSafeInteger(row.latencyMs) && row.latencyMs >= 0) latencies.push(row.latencyMs)
+          } else {
+            summary.regularSuccesses++
+            if (row.changed && !row.signaled) summary.regularChangesWithoutSignal++
+          }
+        }
         if (kind === 'ciChange') {
           summary.ciChanges++
           if (row.signaled) summary.ciChangesWithSignal++
@@ -765,6 +812,11 @@ export function shadowInsights(since, include, now = Date.now()) {
   }
   for (let item = oldest; item; item = item.later)
     if (!item.matched) item.group[now - item.at < window ? 'pending' : item.kind + 'Only']++
+  if (latencies.length) {
+    latencies.sort((a, b) => a - b)
+    const mid = Math.floor(latencies.length / 2)
+    summary.medianEarlyLatencyMs = (latencies[mid] + latencies[Math.floor((latencies.length - 1) / 2)]) / 2
+  }
   for (const [topic, counts] of leads) {
     const group = summary.topics[topic]
     const n = group.hookFirst + group.ties + group.pollFirst

@@ -12,7 +12,7 @@ function git(cache, cwd, ...args) {
   const env = { ...process.env }
   for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
   const timeout = budget(cache)
-  const operation = args[0] === 'rev-parse' ? 'rev-parse' : 'worktree ' + args[1]
+  const operation = args[0] === 'worktree' ? 'worktree ' + args[1] : args[0]
   return run('git', args, { cwd, env, raw: true, timeout }).catch((error) => {
     // Git stderr and spawn errors can include the private lock reason or other arguments.
     const status = error.signal || error.code || 'exit ' + error.exitCode
@@ -118,12 +118,36 @@ export async function linkedBranch(root, branch, cache = new Map(), identity) {
   return (await cache.get(key)).get(branch)
 }
 
+async function worktrees(cache, root) {
+  const list = await git(cache, root, 'worktree', 'list', '--porcelain', '-z')
+  return list.split('\0\0').map((record) => record.split('\0'))
+}
+
+// Only the registered PR branch or an explicitly protected detached correction
+// can provide a candidate. Ancestry alone would also match sibling PRs.
+export async function unpublishedCommit(p) {
+  const base = p.snapshot?.head
+  if (!p.task || !/^[a-f0-9]{40}$/.test(base) || !p.branch) return
+  const cache = new Map()
+  cache.deadline = Date.now() + 3000
+  const source = await identify(p.root, cache)
+  for (const [location, oid, ref] of await worktrees(cache, source.root)) {
+    const root = location.slice('worktree '.length)
+    const head = oid?.slice(5)
+    if (!/^[a-f0-9]{40}$/.test(head) || head === base) continue
+    const branch = ref === 'branch refs/heads/' + p.branch && (root === source.root || p.parentCheckout)
+    if (!branch && !(ref === 'detached' && p.protectedRoots?.includes(root))) continue
+    const target = await identify(root, cache).catch(() => null)
+    if (target?.common !== source.common) continue
+    const ancestor = await git(cache, root, 'merge-base', base, head).catch(() => '')
+    if (ancestor.trim() === base) return { root, head, detached: !branch }
+  }
+}
+
 async function inventory(cache, cwd) {
   const branches = new Map()
-  const list = await git(cache, cwd, 'worktree', 'list', '--porcelain', '-z')
   // Git lists the primary checkout first.
-  for (const record of list.split('\0\0').slice(1)) {
-    const [location, ...fields] = record.split('\0')
+  for (const [location, ...fields] of (await worktrees(cache, cwd)).slice(1)) {
     const ref = fields.find((field) => field.startsWith('branch refs/heads/'))
     if (ref && !fields.some((field) => field.startsWith('prunable')))
       branches.set(ref.slice('branch refs/heads/'.length), location.slice('worktree '.length))

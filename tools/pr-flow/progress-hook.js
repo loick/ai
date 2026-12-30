@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import { consume, delegationPrompt, limitPrompt, stopRetryFile, takeLimits } from './progress.js'
+import { unpublishedCommit } from './git-worktree-lock.js'
 import { running } from './watcher.js'
 import { activeVerification, ordered } from './origin.js'
 import { files, read, save, state } from './store.js'
@@ -45,6 +46,8 @@ try {
         'At the next safe checkpoint follow pr-watch in this session. '
       if (limits.length) instruction += limitPrompt + ' PRs ' + limits.map(({ key }) => key).join(', ') + '. '
       if (p && (!p.task.claimed || resume)) {
+        const local = await unpublishedCommit(p).catch(() => undefined)
+        if (local) instruction += 'Unpublished commit ' + local.head + '. Inspect this candidate before editing or publishing. '
         instruction += 'Use pr-flow next to resume pending work. ' + delegationPrompt + ' Preserve staged changes and check prior writes before continuing.'
       } else if (resume) {
         instruction += 'Continue your own active foreground wait. Otherwise run pr-flow wait now without a timeout. ' +

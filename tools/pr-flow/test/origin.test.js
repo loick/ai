@@ -6,7 +6,7 @@ import os from 'node:os'
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-flow-origin-'))
 process.env.PR_FLOW_HOME = home
 after(() => fs.rmSync(home, { recursive: true, force: true }))
-const { ordered, nextTask, enqueue, waitForWork, handleTask } = await import('../origin.js')
+const { ordered, nextTask, enqueue, pauseTask, waitForWork, handleTask } = await import('../origin.js')
 const { checkpoint, persist, list, jobFile } = await import('../watcher.js')
 const { config, setConfig, save, state, hash } = await import('../store.js')
 const c = config()
@@ -300,7 +300,7 @@ test('per-PR limits stop at the first threshold and resume preserves lifetime co
   p.originRounds++
   await enqueue(p, {}, c, [], false)
   assert.equal(p.blockKind, 'decision')
-  assert.match(p.block, /10 corrections/)
+  assert.match(p.block, /10 corrections.*split or continue/)
   assert.equal(p.task, undefined)
   resetBudget(p)
   p.block = null
@@ -394,7 +394,7 @@ test('wait surfaces each limit once ahead of sibling CI without consuming other 
     save(jobFile(job.key), job)
   }
   assert.deepEqual((await wait('owner')).limitDecisions, [{ key: p.key, reason: p.block }])
-  assert.match(p.block, /10 corrections/)
+  assert.match(p.block, /10 corrections.*split or continue/)
   assert.equal((await wait('owner')).limitDecisions, undefined)
   assert.equal((await wait('other')).limitDecisions[0].key, other.key)
   resetBudget(p)
@@ -414,4 +414,29 @@ test('enqueue retains legacy tasks when no queue exit is pending', async () => {
   task.signature = hash(JSON.stringify([fingerprint(s), p.requests, p.findings]))
   await enqueue(p, s, c, [], false)
   assert.equal(p.task, task)
+})
+
+test('pause invalidates the assignment and reuses answers only for identical correction input', async () => {
+  const p = make(88)
+  const events = [{ id: 'one', source: 'bot', thread: 'th', body: 'fix' }]
+  const snapshot = { head: 'head', base: 'base', events }
+  await enqueue(p, snapshot, c, events, false)
+  const answers = [{ decision: 'apply', body: 'staged' }]
+  Object.assign(p.task, { answers, claimed: 42, claimId: 'old', reminder: 'sent', monitor: {} })
+  pauseTask(p)
+  await assert.rejects(handleTask(p, p.session, 'release', [], persist, {}), /No active claim/)
+  for (const field of ['claimed', 'claimId', 'reminder', 'monitor']) assert.ok(!(field in p.task))
+  p.status = 'queued'
+  assert.deepEqual(ordered([p], p.session), [])
+  await enqueue(p, snapshot, c, events, false)
+  assert.deepEqual(p.task.answers, answers)
+  assert.equal(p.status, 'waiting-for-origin')
+  for (const change of [{ head: 'changed' }, { base: 'changed' }, { events: [{ ...events[0], body: 'edited' }] }]) {
+    const changed = { ...snapshot, ...change }
+    const job = structuredClone(p)
+    await enqueue(job, changed, c, changed.events, false)
+    assert.deepEqual(job.task.answers, [])
+  }
+  await enqueue(p, snapshot, c, [], false)
+  assert.deepEqual(p.task.answers, [])
 })
