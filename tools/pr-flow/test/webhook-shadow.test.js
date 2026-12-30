@@ -544,7 +544,7 @@ for (const [missing, refresh] of [
         home + '/gh',
         `#!/usr/bin/env node
 const fs=require('node:fs'),home=process.env.PR_FLOW_HOME
-if(process.argv[2]==='webhook')process.exit(1)
+if(process.argv[2]==='webhook'){fs.writeSync(2,'dial tcp: no such host PRIVATE');process.exit(1)}
 fs.appendFileSync(home+'/calls','x')
 console.log(fs.readFileSync(home+'/response','utf8'))
 `,
@@ -590,11 +590,14 @@ console.log(fs.readFileSync(home+'/response','utf8'))
       })
       const observer = missing ? webhookShadow() : shadow
       t.after(() => observer.sync([]))
-      observer.sync([job])
+      observer.sync([p])
       if (missing) {
         for (let i = 0; i < 150 && !stats().disconnects; i++) await sleep(20)
         assert.equal(stats().disconnects, 1)
         checkDisconnect('exit', 1)
+        assert.deepEqual(stats().disconnectCauses, { transport: 1 })
+        for (const file of fs.readdirSync(state + '/webhook-shadow'))
+          assert.doesNotMatch(fs.readFileSync(state + '/webhook-shadow/' + file, 'utf8'), /PRIVATE/)
       }
       respond('old')
       persist(job)
@@ -720,6 +723,27 @@ test('restarting a watch invalidates outstanding reads and unmatched observation
   assert.equal(s.snapshots, 3)
   assert.equal(s.topics.closed, undefined)
   assert.equal(s.topics.head.pending, 2)
+})
+
+test('a wrapper exit waits for trailing stderr before reporting one failure', async (t) => {
+  const old = process.env.PATH
+  process.env.PATH = home + ':' + old
+  const shadow = webhookShadow()
+  t.after(() => {
+    shadow.sync([])
+    process.env.PATH = old
+  })
+  enable(true)
+  fs.writeFileSync(home + '/gh', `#!/bin/sh
+(sleep 0.05; echo 'HTTP 403' >&2) &
+exit 1
+`, { mode: 0o700 })
+  shadow.sync([p])
+  for (let i = 0; i < 150 && !stats().disconnects; i++) await sleep(20)
+  assert.deepEqual(stats().disconnectCauses, { permission: 1 })
+  await sleep(350) // Observe beyond the supervisor's 250 ms drain timeout.
+  await shadow.flush()
+  assert.equal(stats().disconnects, 1)
 })
 
 for (const crash of [true, false])
@@ -998,4 +1022,80 @@ test('large incompatible queues after rollback preserve compatible FIFO order', 
   assert.equal(group.pollOnly, n)
   assert.equal(group.hookOnly, 1)
   assert.equal(group.hookFirst, 1)
+})
+
+test('blocked watches release the last forwarder and rejoin after resume', async () => {
+  let starts = 0, stops = 0, send
+  const shadow = webhookShadow((name, accept) => {
+    starts++
+    send = accept
+    return () => stops++
+  })
+  const held = { ...p, block: 'decision' }
+  shadow.sync([held])
+  assert.equal(starts, 0)
+  shadow.sync([held, { ...p, number: 43 }])
+  send('pull_request', { ...header, action: 'synchronize' }, 'a')
+  assert.equal(shadow.due(p), false)
+  shadow.sync([held])
+  assert.equal(stops, 1)
+  shadow.sync([p])
+  assert.equal(starts, 2)
+  send('pull_request', { ...header, action: 'synchronize' }, 'b')
+  assert.equal(shadow.due(p), true)
+  shadow.sync([])
+  await shadow.flush()
+})
+
+test('active reads distinguish changes, misses, failed attempts and signals during reads', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  let send
+  const shadow = webhookShadow((name, accept) => {
+    send = accept
+    return () => {}
+  })
+  const job = { ...p, snapshot: initial }
+  shadow.sync([job])
+  const signal = (id) => send('status', { ...header, sha: 'old' }, id)
+  signal('a')
+  t.mock.timers.tick(100)
+  signal('b')
+  const finish = shadow.begin(job, true)
+  signal('c')
+  t.mock.timers.tick(200)
+  finish(initial)
+  t.mock.timers.tick(5000)
+  assert.equal(shadow.due(job), true)
+  shadow.begin(job, true)({ ...initial, ci: 'SUCCESS' })
+  shadow.begin(job, false, true)({ ...initial, threads: 2 })
+  shadow.begin(job)({ ...initial, threads: 1 })
+  signal('d')
+  shadow.begin(job)({ ...initial, threads: 2 })
+  signal('e')
+  shadow.begin(job, true)
+  signal('f')
+  shadow.begin(p, true)(initial)
+  signal('g')
+  shadow.begin(job, true)({ closed: 'MERGED' })
+  shadow.sync([])
+  await shadow.flush()
+  const result = stats()
+  assert.equal(result.earlyReads, 5)
+  assert.equal(result.earlyReadsWithTracking, 5)
+  assert.equal(result.earlySuccesses, 4)
+  assert.equal(result.earlyChanges, 2)
+  assert.equal(result.earlyWithoutBaseline, 1)
+  assert.equal(result.medianEarlyLatencyMs, 150)
+  assert.equal(result.regularSuccesses, 2)
+  assert.equal(result.regularChangesWithoutSignal, 1)
+})
+
+test('early latency median counts repeated samples and ignores invalid values', () => {
+  const at = Date.now()
+  const dir = state + '/webhook-shadow'
+  fs.mkdirSync(dir, { recursive: true })
+  const file = dir + '/' + new Date(at).toISOString().slice(0, 10) + '.jsonl'
+  for (const latencyMs of [0, 2, 2, 20, 40, 200, -1, null])
+    fs.appendFileSync(file, JSON.stringify({ at, repo, kind: 'activeRead', early: true, latencyMs }) + '\n')
+  assert.equal(stats().medianEarlyLatencyMs, 11)
 })

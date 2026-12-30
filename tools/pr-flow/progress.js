@@ -73,7 +73,10 @@ export const delegationPrompt =
 
 export const limitPrompt =
   'PR Flow limit reached. Use pr-watch and pr-flow show to verify the current limit and original session. ' +
-  'Ask the user once whether to resume with fresh limits, stay paused, take over or unwatch. ' +
+  'At a correction limit, inspect the current diff and offer a concrete split with scope and order for each PR, ' +
+  'or explain why the changes belong together. Always offer to continue the same PR. ' +
+  'Ask the user once whether to resume with fresh limits, split as proposed (only for a correction limit with a viable split), ' +
+  'stay paused, take over or unwatch. Omit the split choice for a time limit alone. ' +
   'Never resume without explicit approval. Continue other authorized PRs.'
 
 export function consume(session, jobs) {

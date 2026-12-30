@@ -11,9 +11,11 @@ export function providerFailure(message) {
     return 'authentication'
   if (/forbidden|permission denied|\b403\b/i.test(message)) return 'permission'
   if (/timed? ?out|ETIMEDOUT/i.test(message)) return 'timeout'
-  if (/ECONN|ENOTFOUND|EAI_AGAIN|network error|connection reset|fetch failed/i.test(message))
+  if (/ECONN|ENOTFOUND|EAI_AGAIN|network error|connection reset|fetch failed|stream disconnected|error sending request|dns error|unexpected EOF/i.test(message))
     return 'transport'
   if (/overloaded|unavailable|\b50[0234]\b/i.test(message)) return 'unavailable'
+  if (/context window|context_length_exceeded/i.test(message)) return 'context-limit'
+  if (/unexpected argument|unrecognized option|invalid value for.*--/i.test(message)) return 'cli-arguments'
   return 'unknown'
 }
 
@@ -102,7 +104,11 @@ export async function diagnose(ctx, error, recovered, attempts) {
     stage,
     position,
     ...(error.details.reason && { reason: error.details.reason }),
-    ...(stage === 'provider invocation' && { category: error.category || 'unknown' }),
+    ...(stage === 'provider invocation' && {
+      category: error.category || 'unknown',
+      exitCode: error.exitCode,
+      signal: error.signal,
+    }),
     attempts,
     recovered,
   }

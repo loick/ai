@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { capacity } from './work.js'
 import { recurrence, signals } from './recurrence.js'
@@ -36,6 +37,16 @@ export function bindOrigin(p, opt) {
   p.session = session
 }
 
+export function pauseTask(p) {
+  // Resume must go through enqueue and a fresh claim before reusing staged answers.
+  if (!p.task) return
+  delete p.task.claimed
+  delete p.task.claimId
+  delete p.task.monitor
+  delete p.task.unpublished
+  delete p.task.reminder
+}
+
 export function ordered(prs, session) {
   if (!session) return []
   return prs
@@ -72,7 +83,7 @@ export function budgetReached(p, c) {
   const elapsed = Date.now() - (p.budget?.started ?? Date.now())
   const reason =
     rounds && used >= rounds
-      ? rounds + ' corrections completed'
+      ? rounds + ' corrections completed · assess a split or continue this PR with fresh limits'
       : minutes && elapsed >= minutes * 60000
         ? minutes + ' minutes elapsed'
         : null
@@ -89,7 +100,11 @@ export async function enqueue(p, s, c, events, failed) {
   const parts = [fingerprint(s), p.requests, p.findings]
   if (p.queueExit) parts.push(p.queueExit)
   const signature = hash(JSON.stringify(parts))
-  if (p.task?.signature === signature) {
+  // Compare persisted event shapes. Optional fields set to undefined disappear on disk.
+  if (
+    p.task?.signature === signature &&
+    isDeepStrictEqual(p.task.events, JSON.parse(JSON.stringify(events)))
+  ) {
     p.status = 'waiting-for-origin'
     return
   }
@@ -264,6 +279,7 @@ export function nextTask(list, jobFile, persist, session, { key, unclaimed, veri
             if (!task.claimed) {
               await fresh(p, p.snapshot)
               task.claimed = Date.now()
+              delete task.reminder // A queued wake and a stalled claim each get one attempt.
               p.status = 'with-origin'
               progress(p, config(p.repo), 'Original agent claimed correction')
             }
@@ -280,6 +296,7 @@ export function nextTask(list, jobFile, persist, session, { key, unclaimed, veri
               branch: p.branch,
               worker: p.worker,
               claimToken: claimToken(p),
+              unpublished: task.unpublished,
               head: task.head,
               base: task.base,
               baseBranch: p.snapshot.baseBranch,
@@ -341,8 +358,9 @@ export async function handleTask(p, session, cmd, args, persist, opt) {
   check(p.session === session, 'Only the original agent can handle this PR')
   const t = check(p.task, 'No pending correction')
   if (cmd === 'release') {
+    check(t.claimed && !p.paused, 'No active claim to release')
     delete p.task
-    if (!p.paused && !p.block) p.status = 'queued'
+    if (!p.block) p.status = 'queued'
     p.last = 0
     persist(p)
     return 'Released for refresh'

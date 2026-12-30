@@ -12,8 +12,9 @@ function git(cache, cwd, ...args) {
   const env = { ...process.env }
   for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
   const timeout = budget(cache)
-  const operation = args[0] === 'rev-parse' ? 'rev-parse' : 'worktree ' + args[1]
+  const operation = args[0] === 'worktree' ? 'worktree ' + args[1] : args[0]
   return run('git', args, { cwd, env, raw: true, timeout }).catch((error) => {
+    if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && error.exitCode === 1) return false
     // Git stderr and spawn errors can include the private lock reason or other arguments.
     const status = error.signal || error.code || 'exit ' + error.exitCode
     const limit = error.timedOut ? 'timeout after ' + timeout + 'ms, ' : ''
@@ -118,12 +119,165 @@ export async function linkedBranch(root, branch, cache = new Map(), identity) {
   return (await cache.get(key)).get(branch)
 }
 
+async function worktrees(cache, root) {
+  const list = await git(cache, root, 'worktree', 'list', '--porcelain', '-z')
+  return list.split('\0\0').map((record) => record.split('\0'))
+}
+
+// A timeout stops waiting, not the underlying filesystem request. Keep its slot
+// and path until it settles. A busy scan fails closed instead of queuing more reads.
+const statLimit = 32
+const pendingStats = new Set()
+async function checkoutStat(file) {
+  check(pendingStats.size < statLimit && !pendingStats.has(file), 'Checkout inspection busy')
+  pendingStats.add(file)
+  try {
+    return await fs.promises.lstat(file)
+  } finally {
+    pendingStats.delete(file)
+  }
+}
+
+async function beforeDeadline(cache, read) {
+  const ms = cache.deadline - Date.now()
+  check(ms > 0, 'Inspection expired')
+  let timer
+  try {
+    return await Promise.race([
+      read(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          cache.deadline = 0
+          reject(Error('Inspection expired'))
+        }, ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// A local ref can survive a branch switch. Only an active checkout can authorize a
+// reminder, and every protected detached checkout contributes to the activity check.
+export async function inspectCorrection(p) {
+  const inspection = { roots: [], problems: [] }
+  try {
+    await collectCheckouts(p, inspection)
+  } catch {
+    inspection.problems.push({ root: p.root })
+  }
+  if (inspection.problems.length && !inspection.candidate && p.task.unpublished)
+    inspection.candidate = { ...p.task.unpublished, unverified: true }
+  return inspection
+}
+
+async function collectCheckouts(p, inspection) {
+  const base = p.snapshot?.head
+  const cache = new Map()
+  cache.deadline = Date.now() + 3000
+  const source = await identify(p.root, cache)
+  const ref = 'refs/heads/' + p.branch
+  let branchHead
+  const descendant = async (head) =>
+    /^[a-f0-9]{40}$/.test(base) && /^[a-f0-9]{40}$/.test(head) && head !== base &&
+    (await git(cache, source.root, 'merge-base', '--is-ancestor', base, head)) !== false
+  for (const [location, oid, kind, ...flags] of await worktrees(cache, source.root)) {
+    const root = location.slice('worktree '.length)
+    const head = oid?.slice(5)
+    const detached = kind === 'detached'
+    if (detached ? !p.protectedRoots?.includes(root) : kind !== 'branch ' + ref) continue
+    try {
+      if (flags.some((flag) => flag.startsWith('prunable'))) {
+        try {
+          await beforeDeadline(cache, () => checkoutStat(root))
+        } catch (error) {
+          if (error.code === 'ENOENT') continue
+          throw error
+        }
+      }
+      const target = await identify(root, cache)
+      check(target.common === source.common, 'Checkout repository changed')
+      const ahead = await descendant(head)
+      if (!detached) branchHead = head
+      if (ahead) inspection.candidate ??= { root, head, detached }
+      if (detached || root === source.root || p.parentCheckout)
+        inspection.roots.push({
+          root: root === source.root ? p.root : root,
+          canonical: root,
+          head,
+          detached,
+          eligible: !detached || ahead || head === base,
+        })
+    } catch {
+      // A stale registration cannot authorize a wake or hide a healthy sibling.
+      inspection.problems.push({ root })
+    }
+  }
+  if (!branchHead && !inspection.candidate && base) {
+    const refs = await git(cache, source.root, 'for-each-ref', '--format=%(refname) %(objectname)', ref)
+    const head = refs.split('\n').find((line) => line.startsWith(ref + ' '))?.split(' ')[1]
+    if (await descendant(head)) inspection.candidate = { head, detached: false }
+  }
+}
+
+async function modifiedTime(root, entry) {
+  if (!entry || entry.startsWith('# ')) return 0
+  // Porcelain v2 has seven metadata fields for ordinary files and nine for conflicts.
+  const prefix = check(/^(?:\? |1 (?:\S+ ){7}|u (?:\S+ ){9})/.exec(entry), 'Unknown status record')
+  try {
+    return (await checkoutStat(join(root, entry.slice(prefix[0].length)))).mtimeMs
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return 0 // Deleted tracked path.
+    throw error
+  }
+}
+
+// Bound the entire status pass, including filesystem reads between Git calls.
+export async function checkoutActivity(p, roots) {
+  const cache = { deadline: Date.now() + 10000 }
+  const activity = { time: 0, problems: [] }
+  for (const checkout of roots) {
+    const root = checkout.canonical ?? checkout.root
+    try {
+      const output = await beforeDeadline(cache, () => git(cache, checkout.root, '--no-optional-locks',
+        'status', '--porcelain=v2', '-z', '--branch', '--no-renames', '--untracked-files=all'))
+      const [oid, branch, ...changes] = output.split('\0')
+      const expected = checkout.detached ? '(detached)' : p.branch
+      if (oid !== '# branch.oid ' + checkout.head || branch !== '# branch.head ' + expected) {
+        activity.problems.push({ root, changed: true })
+        continue
+      }
+      if (checkout.eligible && (!activity.root || !checkout.detached)) activity.root = checkout.root
+      let next = 0, failed = false
+      async function scan() {
+        while (next < changes.length && Date.now() < cache.deadline) {
+          const entry = changes[next++]
+          try {
+            const time = await modifiedTime(checkout.root, entry)
+            if (Date.now() < cache.deadline) activity.time = Math.max(activity.time, time)
+          } catch {
+            failed = true
+          }
+        }
+      }
+      const count = Math.min(8, changes.length, statLimit - pendingStats.size)
+      check(count > 0, 'Checkout inspection busy')
+      await beforeDeadline(cache, () => Promise.all(Array.from({ length: count }, scan)))
+      budget(cache)
+      if (failed) activity.problems.push({ root })
+    } catch {
+      activity.problems.push({ root })
+      if (Date.now() >= cache.deadline) break
+    }
+  }
+  if (activity.problems.length) delete activity.root
+  return activity
+}
+
 async function inventory(cache, cwd) {
   const branches = new Map()
-  const list = await git(cache, cwd, 'worktree', 'list', '--porcelain', '-z')
   // Git lists the primary checkout first.
-  for (const record of list.split('\0\0').slice(1)) {
-    const [location, ...fields] = record.split('\0')
+  for (const [location, ...fields] of (await worktrees(cache, cwd)).slice(1)) {
     const ref = fields.find((field) => field.startsWith('branch refs/heads/'))
     if (ref && !fields.some((field) => field.startsWith('prunable')))
       branches.set(ref.slice('branch refs/heads/'.length), location.slice('worktree '.length))

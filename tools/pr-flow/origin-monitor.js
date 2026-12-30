@@ -5,14 +5,14 @@ import { claim, read, run, state } from './store.js'
 import { delegationPrompt, limitPrompt, pendingLimit, recordLimit } from './progress.js'
 import { ordered } from './origin.js'
 import { manualFeedback } from './github.js'
-import { identify, linkedBranch } from './git-worktree-lock.js'
+import { checkoutActivity, inspectCorrection } from './git-worktree-lock.js'
 
 const minute = 60_000
 const reminder =
   'PR Flow automatic reminder. Respect any stop, pause, time limit, approval or manual takeover. ' +
   'At a safe checkpoint use pr-watch and pr-flow next in this original session. ' +
   delegationPrompt +
-  ' Preserve local work and staged decisions. Verify prior writes before retrying. Ignore if already handled or no task remains.'
+  ' Check for unpublished corrections before assigning more work. Preserve local work and staged decisions. Verify prior writes before retrying. Ignore if already handled or no task remains.'
 
 // Read only the bounded tail. Never persist transcript contents or infer idle from silence alone.
 function sessionState(session) {
@@ -39,36 +39,12 @@ function sessionState(session) {
   }
 }
 
-async function checkoutState(p) {
-  let root = p.root
-  if (p.parentCheckout) {
-    // The durable polling checkout may be on a sibling PR. Read activity from the registered branch.
-    const cache = new Map()
-    const source = await identify(root, cache)
-    const linked = await linkedBranch(root, p.branch, cache, source)
-    if (linked) {
-      const target = await identify(linked, cache)
-      if (target.common !== source.common) return
-      root = target.root
-    } else {
-      const branch = await run('git', ['branch', '--show-current'], { cwd: root, timeout: 10000 })
-      if (branch !== p.branch) return
-    }
+function originState(p) {
+  try {
+    if (!p.author || p.author === 'codex') return sessionState(p.session)
+  } catch {
+    // A partial transcript cannot confirm an idle session.
   }
-  const output = await run(
-    'git',
-    ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--branch', '--no-renames'],
-    { cwd: root, raw: true, timeout: 10000 },
-  )
-  const [branch, ...changes] = output.split('\0')
-  if (branch.split('...')[0] !== '## ' + p.branch) return
-  let time = 0
-  for (const entry of changes) {
-    if (!entry) continue
-    const stat = fs.lstatSync(path.join(root, entry.slice(3)), { throwIfNoEntry: false })
-    if (stat) time = Math.max(time, stat.mtimeMs)
-  }
-  return { root, time }
 }
 
 // The T3 CLI exposes app thread IDs. Resolve the exact Codex binding read-only,
@@ -135,6 +111,18 @@ export function originDelay(p, now = Date.now()) {
   if (minutes >= 15) return { minutes, reason, alert: minutes >= 60 && !awaitingCheckout }
 }
 
+function inspectionFailed(task, monitor, problems) {
+  if (!problems.length) return false
+  if (task.unpublished?.root && problems.some((p) => p.changed && p.root === task.unpublished.root))
+    task.unpublished.unverified = true
+  const { root, changed } = problems[0]
+  const label = path.basename(root || 'unknown').replace(/[^\w.-]/g, '_').slice(0, 64)
+  monitor.reason = (changed ? 'Worktree revision changed' : 'Checkout inspection failed') + ' · ' + label
+  monitor.problems = problems
+  task.monitor = monitor
+  return true
+}
+
 // Called only by the daemon under the PR lock. Never wait for nextTask's session lock.
 export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
   if (pendingLimit(p)) return remindLimit(p, c, saveNow, now)
@@ -144,16 +132,23 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
   const since = Math.max(task.created, task.claimed || 0, task.lastActivity || 0)
   if (!eligible(p) || !p.session) return
   const queued = p.status === 'waiting-for-origin' && !task.claimed
-  if (!queued && now - since < 15 * minute) return
+  const sendingLimit = dispatching.has(p.session)
+  const inspection = await inspectCorrection(p)
+  task.unpublished = inspection.candidate
   // Parent or sibling activity says nothing about a dispatched worker's checkout.
   const worker = p.worker && task.claimed
-  const workerEdit = worker ? await checkoutState(p) : undefined
+  const monitor = { since, reason: worker ? 'Worker activity unconfirmed' : 'Original session unavailable' }
+  let checkout, session
   if (worker) {
-    task.monitor = {
-      since: Math.max(since, workerEdit?.time || 0),
-      reason: workerEdit === undefined ? 'Worktree branch changed' : 'Worker activity unconfirmed',
-    }
-    if (workerEdit === undefined || now - task.monitor.since < 15 * minute) return
+    task.monitor = monitor
+    checkout = await checkoutActivity(p, inspection.roots)
+    task.workerActivity = Math.max(task.workerActivity || 0, checkout.time)
+    monitor.since = Math.max(since, task.workerActivity)
+  }
+  if (inspectionFailed(task, monitor, inspection.problems.concat(checkout?.problems ?? []))) return
+  if (worker) {
+    session = originState(p)
+    if (session && checkout.time > session.time && now - monitor.since < 30 * minute) return
   }
   const release = claim('origin:' + p.session)
   if (!release) return
@@ -163,15 +158,28 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     const queue = ordered(jobs, p.session)
     const next = queue.find((job) => job.task.claimed ? !job.worker : eligible(job))
     if ((next || queue[0]) !== p) return
-    const monitor = (task.monitor ??= { since, reason: 'Activity unconfirmed' })
-    if (p.author && p.author !== 'codex') return
-    const session = sessionState(p.session)
-    if (!session) return
+    task.monitor = monitor
+    if (!worker) session = originState(p)
+    if (!session) {
+      monitor.reason = 'Original session unavailable'
+      return
+    }
     if (!worker) monitor.since = Math.max(since, session.time)
-    if (!queued && now - monitor.since < 15 * minute) return
-    const sendingLimit = dispatching.has(p.session)
-    const checkout = workerEdit ?? await checkoutState(p)
-    if (!checkout) {
+    if (!session.idle) monitor.reason = 'Session busy or interrupted'
+    else if (task.reminder) monitor.reason = task.reminder
+    else if (!remindersEnabled(c)) monitor.reason = 'Automatic reminders disabled'
+    else if (task.events.some((event) => manualFeedback(p.snapshot, event)))
+      monitor.reason = 'Human feedback requires inspection'
+    else if (sendingLimit || dispatching.has(p.session)) monitor.reason = 'Limit reminder in progress'
+    else if (read(state + '/stopped.json')) monitor.reason = 'Watcher stopped'
+    else monitor.reason = null
+    if (monitor.reason) return
+    if (!worker) {
+      checkout = await checkoutActivity(p, inspection.roots)
+      monitor.since = Math.max(monitor.since, checkout.time)
+      if (inspectionFailed(task, monitor, checkout.problems)) return
+    }
+    if (!checkout.root) {
       // A publishing checkout is disposable. Before a claim there is no stalled worker.
       if (queued && p.parentCheckout) {
         monitor.awaitingCheckout = true
@@ -179,43 +187,29 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
       } else monitor.reason = 'Worktree branch changed'
       return
     }
-    const edited = checkout.time
-    if (!worker) monitor.since = Math.max(since, edited, session.time)
-    const elapsed = now - Math.max(monitor.since, session.time)
-    if (!session.idle) {
-      monitor.reason = 'Session busy or interrupted'
-      return
-    }
-    if (task.reminder) {
-      monitor.reason = task.reminder
-      return
-    }
-    if (!remindersEnabled(c)) {
-      monitor.reason = 'Automatic reminders disabled'
-      return
-    }
-    if (task.events.some((event) => manualFeedback(p.snapshot, event))) {
-      monitor.reason = 'Human feedback requires inspection'
-      return
-    }
-    if (sendingLimit || dispatching.has(p.session)) {
+    if (dispatching.has(p.session)) {
       monitor.reason = 'Limit reminder in progress'
       return
     }
-    if (read(state + '/stopped.json')) return
+    const edited = checkout.time
+    const elapsed = now - Math.max(monitor.since, session.time)
     const binding = await t3Binding(p.session)
+    // A completed turn can leave a claim unfinished. Edits after that turn may
+    // belong to an active worker, so retain the quiet period in that case.
+    const recentEdit = edited > session.time && elapsed < 30 * minute
     if (binding !== undefined) {
       monitor.reason = 'Waiting for idle T3 thread'
-      if ((!queued || edited > session.time) && elapsed < 30 * minute) return
+      if (recentEdit) return
       if (!(await idleThread(binding, p.worker ? undefined : { branch: p.branch, root: checkout.root }))) return
-    } else {
+    } else if (recentEdit || (queued && elapsed < 30 * minute)) {
       monitor.reason = 'Automatic reminder after 30m idle'
-      if (elapsed < 30 * minute) return
+      return
     }
     // Git status can take seconds on large worktrees. Recheck before waking the session.
-    const latest = sessionState(p.session)
+    const latest = originState(p)
     if (!latest?.idle || latest.time !== session.time || read(state + '/stopped.json')) {
-      delete task.monitor
+      if (!worker) delete task.monitor
+      else monitor.reason = 'Original session changed'
       return
     }
     const unlock = claim('wait:' + p.session)
