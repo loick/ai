@@ -124,8 +124,20 @@ async function worktrees(cache, root) {
   return list.split('\0\0').map((record) => record.split('\0'))
 }
 
-// A filesystem request can outlive its checkout. Stop waiting at the shared
-// deadline and never start more work if a batch is still outstanding.
+// A timeout stops waiting, not the underlying filesystem request. Keep its slot
+// and path until it settles. A busy scan fails closed instead of queuing more reads.
+const statLimit = 32
+const pendingStats = new Set()
+async function checkoutStat(file) {
+  check(pendingStats.size < statLimit && !pendingStats.has(file), 'Checkout inspection busy')
+  pendingStats.add(file)
+  try {
+    return await fs.promises.lstat(file)
+  } finally {
+    pendingStats.delete(file)
+  }
+}
+
 async function beforeDeadline(cache, read) {
   const ms = cache.deadline - Date.now()
   check(ms > 0, 'Inspection expired')
@@ -177,7 +189,7 @@ async function collectCheckouts(p, inspection) {
     try {
       if (flags.some((flag) => flag.startsWith('prunable'))) {
         try {
-          await beforeDeadline(cache, () => fs.promises.lstat(root))
+          await beforeDeadline(cache, () => checkoutStat(root))
         } catch (error) {
           if (error.code === 'ENOENT') continue
           throw error
@@ -213,9 +225,9 @@ async function modifiedTime(root, entry) {
   // Porcelain v2 has seven metadata fields for ordinary files and nine for conflicts.
   const prefix = check(/^(?:\? |1 (?:\S+ ){7}|u (?:\S+ ){9})/.exec(entry), 'Unknown status record')
   try {
-    return (await fs.promises.lstat(join(root, entry.slice(prefix[0].length)))).mtimeMs
+    return (await checkoutStat(join(root, entry.slice(prefix[0].length)))).mtimeMs
   } catch (error) {
-    if (error.code === 'ENOENT') return 0 // Deleted tracked file.
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return 0 // Deleted tracked path.
     throw error
   }
 }
@@ -236,15 +248,21 @@ export async function checkoutActivity(p, roots) {
         continue
       }
       if (checkout.eligible && (!activity.root || !checkout.detached)) activity.root = checkout.root
-      let failed = false
-      for (let i = 0; i < changes.length; i += 32) {
-        const batch = await beforeDeadline(cache, () =>
-          Promise.allSettled(changes.slice(i, i + 32).map((entry) => modifiedTime(checkout.root, entry))))
-        for (const stat of batch) {
-          if (stat.status === 'fulfilled') activity.time = Math.max(activity.time, stat.value)
-          else failed = true
+      let next = 0, failed = false
+      async function scan() {
+        while (next < changes.length && Date.now() < cache.deadline) {
+          const entry = changes[next++]
+          try {
+            const time = await modifiedTime(checkout.root, entry)
+            if (Date.now() < cache.deadline) activity.time = Math.max(activity.time, time)
+          } catch {
+            failed = true
+          }
         }
       }
+      const count = Math.min(8, changes.length, statLimit - pendingStats.size)
+      check(count > 0, 'Checkout inspection busy')
+      await beforeDeadline(cache, () => Promise.all(Array.from({ length: count }, scan)))
       budget(cache)
       if (failed) activity.problems.push({ root })
     } catch {

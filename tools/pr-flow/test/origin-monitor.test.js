@@ -193,21 +193,86 @@ test('only the selected non-worker reads the transcript and missing sessions rem
   assert.match(originDelay(p, at(62)).reason, /queued/)
 })
 
-test('a stalled asynchronous stat cannot hold a wake check past its deadline', async (t) => {
+test('a tracked directory replaced by a file counts the replacement as activity', async (t) => {
+  const { checkoutActivity, inspectCorrection } = await import('../git-worktree-lock.js')
+  const dir = path.join(root, 'replaced')
+  fs.mkdirSync(dir)
+  fs.writeFileSync(path.join(dir, 'tracked'), 'before')
+  await git(root, 'add', 'replaced')
+  t.after(async () => {
+    fs.rmSync(dir, { recursive: true, force: true })
+    await git(root, 'reset', '--', 'replaced')
+  })
+  fs.rmSync(dir, { recursive: true })
+  fs.writeFileSync(dir, 'after')
   const p = job()
-  const edit = path.join(root, 'old')
-  fs.writeFileSync(edit, 'old')
-  t.after(() => fs.rmSync(edit))
+  const activity = await checkoutActivity(p, (await inspectCorrection(p)).roots)
+  assert.deepEqual(activity.problems, [])
+  assert.equal(activity.time, fs.lstatSync(dir).mtimeMs)
+})
+
+test('a stalled read preserves completed edits, prevents a wake and cannot update a returned result', async (t) => {
+  const { checkoutActivity, inspectCorrection } = await import('../git-worktree-lock.js')
+  const p = job()
+  const dir = path.join(root, 'partial')
+  fs.mkdirSync(dir)
+  t.after(() => fs.rmSync(dir, { recursive: true }))
+  for (const name of ['edit', 'stalled']) fs.writeFileSync(path.join(dir, name), 'work')
+  const { roots } = await inspectCorrection(p)
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const stat = fs.promises.lstat
-  t.mock.method(fs.promises, 'lstat', (file, options) => {
-    if (file !== edit) return stat(file, options)
-    queueMicrotask(() => t.mock.timers.tick(10001))
-    return new Promise(() => {})
+  let finish, calls = 0
+  t.mock.method(fs.promises, 'lstat', async (file, options) => {
+    if (path.dirname(file) !== dir) return stat(file, options)
+    if (file.endsWith('/edit')) return { mtimeMs: at(55) }
+    calls++
+    setImmediate(() => t.mock.timers.tick(10001))
+    return new Promise((resolve) => { finish = resolve })
   })
+  const result = await checkoutActivity(p, roots)
+  assert.equal(result.time, at(55))
+  assert.equal(result.problems.length, 1)
   await poll(p, 61)
+  assert.equal(calls, 1)
   assert.match(p.task.monitor.reason, /Checkout inspection failed · checkout/)
   assert.equal(fs.readFileSync(log, 'utf8'), '')
+  finish({ mtimeMs: at(62) })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(result.time, at(55))
+})
+
+test('timed-out concurrent scans share a fixed cap until reads settle', async (t) => {
+  const { checkoutActivity } = await import('../git-worktree-lock.js')
+  const p = job()
+  const head = await git(root, 'rev-parse', 'HEAD')
+  const roots = []
+  for (let i = 0; i < 5; i++) {
+    const dir = path.join(home, 'slow-' + i)
+    await git(root, 'worktree', 'add', '--detach', dir, head)
+    t.after(() => git(root, 'worktree', 'remove', '--force', dir))
+    for (let j = 0; j < 12; j++) fs.writeFileSync(path.join(dir, String(j)), 'work')
+    roots.push({ root: dir, head, detached: true, eligible: true })
+  }
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  const held = []
+  const stat = fs.promises.lstat
+  t.mock.method(fs.promises, 'lstat', (file, options) => {
+    if (!file.includes('/slow-')) return stat(file, options)
+    return new Promise((resolve) => {
+      held.push(resolve)
+      if (held.length === 32) setImmediate(() => t.mock.timers.tick(10001))
+    })
+  })
+  const read = (root) => checkoutActivity(p, [root])
+  const results = await Promise.all(roots.slice(0, 4).map(read))
+  assert.ok(results.every((r) => r.problems.length))
+  assert.equal((await read(roots[4])).problems.length, 1)
+  assert.equal(held.length, 32)
+  held.forEach((finish) => finish({ mtimeMs: start }))
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(held.length, 32)
+  fs.promises.lstat.mock.restore()
+  assert.deepEqual((await read(roots[4])).problems, [])
 })
 
 test('large untracked directories use bounded parallel reads and preserve the latest edit', async (t) => {
