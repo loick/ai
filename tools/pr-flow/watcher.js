@@ -1160,19 +1160,22 @@ export async function serve(detached = false) {
   let stopProtection
   let lastDiscovery = 0
   let lastSync = 0
+  let nextWebhookSync = 0
   let flushing
   const pending = new Map()
   let previousSessions = new Set()
   const shadow = webhookShadow()
   let phase = 'registration'
   let historyPhase
-  async function flush() {
+  async function flush(final = false) {
     const reporting = () => {
       historyPhase = 'history error reporting'
     }
     historyPhase = 'history sync'
     try {
-      await flushHistory(reporting)
+      const defer = !final && Date.now() < nextWebhookSync
+      if (!defer) nextWebhookSync = Date.now() + 300000
+      await flushHistory(reporting, defer)
     } catch (error) {
       reporting()
       await report(error)
@@ -1286,7 +1289,7 @@ export async function serve(detached = false) {
     await shadow.flush()
     phase = null
     await flushing
-    await flush()
+    await flush(true)
     clearInterval(watchdog)
     clearTimeout(expiry)
     fs.rmSync(daemon, { force: true })

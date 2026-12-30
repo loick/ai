@@ -1,3 +1,4 @@
+import { exportWebhooks, webhookPending } from './webhook-history.js'
 import { shadowInsights } from './webhook-shadow.js'
 import { incident } from './diagnostics.js'
 import { failureKind, gh } from './recovery.js'
@@ -81,13 +82,14 @@ export function syncFailureKind(error) {
   return failureKind(error)
 }
 
-export async function flushHistory(onFailure) {
+export async function flushHistory(onFailure, deferWebhooks = false) {
   const h = config().history
   if (!h.enabled || h.storage !== 'git' || !h.directory) return
   if (
     !files(state + '/pending-diagnostics').length &&
     !files(state + '/pending-memory').length &&
-    !files(state + '/export').length
+    !files(state + '/export').length &&
+    (deferWebhooks || !webhookPending(path.resolve(h.directory)))
   )
     return
   try {
@@ -178,6 +180,7 @@ async function checkArchive(dir, tip, head) {
   // Search every outgoing commit, including reverted files and both sides of renames.
   const unrelated = await archiveGit(
     dir, 'log', '-1', '--format=%H', '--full-history', '-m', '--no-renames', range, '--', '.',
+    ':(exclude,glob)webhook-shadow/' + '[a-f0-9]'.repeat(32) + '/????-??-??*.jsonl',
     ...['memory', 'history', 'diagnostics', 'config'].map((name) => ':(exclude)' + name + '/**'),
   )
   check(!unrelated, reason)
@@ -276,6 +279,7 @@ export async function sync(includeConfig, migrate = false) {
   const reports = diagnostics.map((file) => [file, read(file)])
   for (const [file, report] of reports) save(dir + '/diagnostics/' + path.basename(file), report)
   for (const file of entries) save(dir + '/history/' + path.basename(file), read(file))
+  const webhooks = c.history.enabled && c.history.storage === 'git' ? exportWebhooks(dir) : null
   if (includeConfig) {
     for (const f of fs.readdirSync(configDir, { recursive: true })) {
       if (!/\.(yaml|md)$/.test(f)) continue
@@ -298,10 +302,12 @@ export async function sync(includeConfig, migrate = false) {
       ...(entries.length ? ['history'] : []),
       ...(diagnostics.length ? ['diagnostics'] : []),
       ...(includeConfig ? ['config'] : []),
+      ...(webhooks && fs.existsSync(webhooks.directory) ? [webhooks.directory] : []),
     )
     await git(dir, 'commit', '-m', archiveSubject)
   }
   await pushArchive(dir, branch, tip, repo)
+  webhooks?.complete()
   for (const f of entries) fs.unlinkSync(f)
   for (const [file, report] of reports)
     if (JSON.stringify(read(file)) === JSON.stringify(report)) fs.unlinkSync(file)
@@ -641,6 +647,10 @@ export function insights({ repo, org, company, since } = {}) {
         (!repo || name === repo.toLowerCase()) &&
         (!org || name.startsWith(org.toLowerCase() + '/')) &&
         (!company || companyOf(name) === company),
+      Date.now(),
+      history.enabled && history.storage === 'git' && history.directory
+        ? path.resolve(history.directory)
+        : undefined,
     ),
     diagnostics: diagnosticSummary(
       sources,
