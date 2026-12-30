@@ -725,6 +725,25 @@ test('restarting a watch invalidates outstanding reads and unmatched observation
   assert.equal(s.topics.head.pending, 2)
 })
 
+test('a wrapper exit waits for trailing stderr before reporting one failure', async (t) => {
+  const old = process.env.PATH
+  process.env.PATH = home + ':' + old
+  const shadow = webhookShadow()
+  t.after(() => {
+    shadow.sync([])
+    process.env.PATH = old
+  })
+  enable(true)
+  fs.writeFileSync(home + '/gh', `#!/bin/sh
+(sleep 0.05; echo 'HTTP 403' >&2) &
+exit 1
+`, { mode: 0o700 })
+  shadow.sync([p])
+  for (let i = 0; i < 150 && !stats().disconnects; i++) await sleep(20)
+  assert.deepEqual(stats().disconnectCauses, { permission: 1 })
+  assert.equal(stats().disconnects, 1)
+})
+
 for (const crash of [true, false])
   test('extension stops after ' + (crash ? 'daemon crash' : 'wrapper exit'), async (t) => {
     enable(true)
@@ -1067,4 +1086,14 @@ test('active reads distinguish changes, misses, failed attempts and signals duri
   assert.equal(result.medianEarlyLatencyMs, 150)
   assert.equal(result.regularSuccesses, 2)
   assert.equal(result.regularChangesWithoutSignal, 1)
+})
+
+test('early latency median counts repeated samples and ignores invalid values', () => {
+  const at = Date.now()
+  const dir = state + '/webhook-shadow'
+  fs.mkdirSync(dir, { recursive: true })
+  const file = dir + '/' + new Date(at).toISOString().slice(0, 10) + '.jsonl'
+  for (const latencyMs of [0, 2, 2, 2, 20, 200, -1, null])
+    fs.appendFileSync(file, JSON.stringify({ at, repo, kind: 'activeRead', early: true, latencyMs }) + '\n')
+  assert.equal(stats().medianEarlyLatencyMs, 2)
 })

@@ -357,8 +357,10 @@ export function renderBoard(
                 : 'Checking GitHub before continuing'),
           amber,
         )
-      if (p.unpublished)
-        row('Unpublished commit ' + p.unpublished.head.slice(0, 8) + ' · inspect candidate before pr-flow done', amber)
+      if (p.unpublished) {
+        const label = p.unpublished.unverified ? 'Unverified previous candidate ' : 'Unpublished commit '
+        row(label + p.unpublished.head.slice(0, 8) + ' · inspect before pr-flow done', amber)
+      }
       if (delay) {
         row('No confirmed activity · ' + delay.minutes + 'm · ' + delay.reason, accent)
         if (delay.alert) row('Check the original session and resume if idle', red)

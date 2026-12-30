@@ -633,6 +633,17 @@ function rollbackIndex(first, window) {
   }
 }
 
+function median(counts) {
+  let n = 0, total = 0, lower
+  for (const count of counts.values()) n += count
+  for (const value of [...counts.keys()].sort((a, b) => a - b)) {
+    total += counts.get(value)
+    if (total >= n / 2) lower ??= value
+    if (total > n / 2) return (lower + value) / 2
+  }
+  return null
+}
+
 // Match each observation once, including hooks delivered after the next poll.
 export function shadowInsights(since, include, now = Date.now()) {
   const window = 300000
@@ -676,7 +687,7 @@ export function shadowInsights(since, include, now = Date.now()) {
     }
     item.matched = true
   }
-  const latencies = []
+  const latencies = new Map()
   const leads = new Map()
   const counters = {
     start: 'starts',
@@ -749,7 +760,8 @@ export function shadowInsights(since, include, now = Date.now()) {
             summary.earlySuccesses++
             if (row.changed === true) summary.earlyChanges++
             if (row.changed == null) summary.earlyWithoutBaseline++
-            if (Number.isSafeInteger(row.latencyMs) && row.latencyMs >= 0) latencies.push(row.latencyMs)
+            if (Number.isSafeInteger(row.latencyMs) && row.latencyMs >= 0)
+              latencies.set(row.latencyMs, (latencies.get(row.latencyMs) ?? 0) + 1)
           } else {
             summary.regularSuccesses++
             if (row.changed && !row.signaled) summary.regularChangesWithoutSignal++
@@ -812,24 +824,7 @@ export function shadowInsights(since, include, now = Date.now()) {
   }
   for (let item = oldest; item; item = item.later)
     if (!item.matched) item.group[now - item.at < window ? 'pending' : item.kind + 'Only']++
-  if (latencies.length) {
-    latencies.sort((a, b) => a - b)
-    const mid = Math.floor(latencies.length / 2)
-    summary.medianEarlyLatencyMs = (latencies[mid] + latencies[Math.floor((latencies.length - 1) / 2)]) / 2
-  }
-  for (const [topic, counts] of leads) {
-    const group = summary.topics[topic]
-    const n = group.hookFirst + group.ties + group.pollFirst
-    let total = 0,
-      lower
-    for (const lead of [...counts.keys()].sort((a, b) => a - b)) {
-      total += counts.get(lead)
-      if (total >= n / 2) lower ??= lead
-      if (total > n / 2) {
-        group.medianLeadMs = (lower + lead) / 2
-        break
-      }
-    }
-  }
+  summary.medianEarlyLatencyMs = median(latencies)
+  for (const [topic, counts] of leads) summary.topics[topic].medianLeadMs = median(counts)
   return summary
 }

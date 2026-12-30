@@ -428,7 +428,8 @@ test('pause invalidates the assignment and reuses answers only for identical cor
   for (const field of ['claimed', 'claimId', 'reminder', 'monitor']) assert.ok(!(field in p.task))
   p.status = 'queued'
   assert.deepEqual(ordered([p], p.session), [])
-  await enqueue(p, snapshot, c, events, false)
+  const reordered = [{ body: 'fix', thread: 'th', source: 'bot', id: 'one' }]
+  await enqueue(p, snapshot, c, reordered, false)
   assert.deepEqual(p.task.answers, answers)
   assert.equal(p.status, 'waiting-for-origin')
   for (const change of [{ head: 'changed' }, { base: 'changed' }, { events: [{ ...events[0], body: 'edited' }] }]) {

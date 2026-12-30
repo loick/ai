@@ -26,16 +26,24 @@ function failure(stderr) {
 process.once('message', (args) => {
   if (stopping) return
   const child = spawn('gh', args, { stdio: ['ignore', 'inherit', 'pipe'] })
-  let stderr = ''
+  let stderr = '', finished = false, drain
   child.stderr.setEncoding('utf8').on('data', (chunk) => {
     stderr = (stderr + chunk).slice(-4096)
   })
   child.stderr.on('error', () => finish({ category: 'pipe' }))
   function finish(reason) {
-    if (stopping) return
+    if (finished || stopping) return
+    finished = true
+    clearTimeout(drain)
     if (process.connected) process.send(reason, stop)
     else stop()
   }
   child.once('error', () => finish({ category: 'spawn' }))
-  child.once('exit', (code, signal) => finish({ category: 'exit', code, signal, cause: failure(stderr) }))
+  child.once('exit', (code, signal) => {
+    if (finished || stopping) return
+    const report = () => finish({ category: 'exit', code, signal, cause: failure(stderr) })
+    // Wait for buffered diagnostics, but a surviving extension can hold stderr open.
+    child.once('close', report)
+    drain = setTimeout(report, 250)
+  })
 })

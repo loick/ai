@@ -221,6 +221,51 @@ test('a session that wakes during the checkout inspection gets no reminder', asy
   }
 })
 
+test('a protected edit at the watched head defers a wake despite a clean branch candidate', async () => {
+  const dir = path.join(home, 'protected-edit')
+  const base = await git(root, 'rev-parse', 'HEAD')
+  await git(root, 'worktree', 'add', '--detach', dir, base)
+  const p = { ...job(), worker: 'one', snapshot: { head: base }, protectedRoots: [fs.realpathSync(dir)] }
+  try {
+    await git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'ahead')
+    const head = await git(root, 'rev-parse', 'HEAD')
+    const edit = path.join(dir, 'active')
+    fs.writeFileSync(edit, 'editing')
+    fs.utimesSync(edit, at(1) / 1000, at(1) / 1000)
+    await poll(p, 2)
+    assert.equal(p.task.unpublished.head, head)
+    assert.equal(fs.readFileSync(log, 'utf8'), '')
+    fs.unlinkSync(edit)
+    await poll(p, 3)
+    assert.match(fs.readFileSync(log, 'utf8'), /queue --thread/)
+  } finally {
+    await git(root, 'worktree', 'remove', '--force', dir)
+  }
+})
+
+test('an inactive branch retains its warning across Git failure without waking a different checkout', async () => {
+  const p = { ...job(), snapshot: { head: await git(root, 'rev-parse', 'HEAD') } }
+  await git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'ahead')
+  const head = await git(root, 'rev-parse', 'HEAD')
+  await git(root, 'switch', '--detach', p.snapshot.head)
+  try {
+    fs.writeFileSync(file, '{partial')
+    await poll(p, 1)
+    assert.deepEqual(p.task.unpublished, { head, detached: false })
+    transcript('task_complete')
+    await poll(p, 1.5)
+    assert.equal(fs.readFileSync(log, 'utf8'), '')
+    await poll({ ...p, root: home + '/gone' }, 2)
+    assert.equal(p.task.unpublished.unverified, true)
+    assert.equal(fs.readFileSync(log, 'utf8'), '')
+    p.snapshot.head = head
+    await poll(p, 3)
+    assert.equal(p.task.unpublished, undefined)
+  } finally {
+    await git(root, 'switch', 'topic')
+  }
+})
+
 test('an unclaimed T3 correction wakes only the idle original thread once', async (t) => {
   const p = job()
   p.status = 'waiting-for-origin'

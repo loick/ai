@@ -14,6 +14,7 @@ function git(cache, cwd, ...args) {
   const timeout = budget(cache)
   const operation = args[0] === 'worktree' ? 'worktree ' + args[1] : args[0]
   return run('git', args, { cwd, env, raw: true, timeout }).catch((error) => {
+    if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && error.exitCode === 1) return false
     // Git stderr and spawn errors can include the private lock reason or other arguments.
     const status = error.signal || error.code || 'exit ' + error.exitCode
     const limit = error.timedOut ? 'timeout after ' + timeout + 'ms, ' : ''
@@ -123,25 +124,42 @@ async function worktrees(cache, root) {
   return list.split('\0\0').map((record) => record.split('\0'))
 }
 
-// Only the registered PR branch or an explicitly protected detached correction
-// can provide a candidate. Ancestry alone would also match sibling PRs.
-export async function unpublishedCommit(p) {
+// A local ref can survive a branch switch. Only an active checkout can authorize a
+// reminder, and every protected detached checkout contributes to the activity check.
+export async function inspectCorrection(p) {
   const base = p.snapshot?.head
-  if (!p.task || !/^[a-f0-9]{40}$/.test(base) || !p.branch) return
   const cache = new Map()
   cache.deadline = Date.now() + 3000
   const source = await identify(p.root, cache)
-  for (const [location, oid, ref] of await worktrees(cache, source.root)) {
+  const ref = 'refs/heads/' + p.branch
+  const roots = []
+  let candidate, branchHead
+  const descendant = async (head) =>
+    /^[a-f0-9]{40}$/.test(base) && /^[a-f0-9]{40}$/.test(head) && head !== base &&
+    (await git(cache, source.root, 'merge-base', '--is-ancestor', base, head)) !== false
+  for (const [location, oid, kind] of await worktrees(cache, source.root)) {
     const root = location.slice('worktree '.length)
     const head = oid?.slice(5)
-    if (!/^[a-f0-9]{40}$/.test(head) || head === base) continue
-    const branch = ref === 'branch refs/heads/' + p.branch && (root === source.root || p.parentCheckout)
-    if (!branch && !(ref === 'detached' && p.protectedRoots?.includes(root))) continue
-    const target = await identify(root, cache).catch(() => null)
-    if (target?.common !== source.common) continue
-    const ancestor = await git(cache, root, 'merge-base', base, head).catch(() => '')
-    if (ancestor.trim() === base) return { root, head, detached: !branch }
+    const detached = kind === 'detached'
+    if (detached ? !p.protectedRoots?.includes(root) : kind !== 'branch ' + ref) continue
+    const target = await identify(root, cache)
+    check(target.common === source.common, 'Checkout repository changed')
+    if (!detached) branchHead = head
+    const ahead = await descendant(head)
+    if (ahead) candidate ??= { root, head, detached }
+    if (detached || root === source.root || p.parentCheckout)
+      roots.push({
+        root: root === source.root ? p.root : root,
+        detached,
+        eligible: !detached || ahead || head === base,
+      })
   }
+  if (!branchHead && !candidate && base) {
+    const refs = await git(cache, source.root, 'for-each-ref', '--format=%(refname) %(objectname)', ref)
+    const head = refs.split('\n').find((line) => line.startsWith(ref + ' '))?.split(' ')[1]
+    if (await descendant(head)) candidate = { head, detached: false }
+  }
+  return { candidate, roots }
 }
 
 async function inventory(cache, cwd) {

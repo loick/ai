@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { capacity } from './work.js'
 import { recurrence, signals } from './recurrence.js'
@@ -99,7 +100,11 @@ export async function enqueue(p, s, c, events, failed) {
   const parts = [fingerprint(s), p.requests, p.findings]
   if (p.queueExit) parts.push(p.queueExit)
   const signature = hash(JSON.stringify(parts))
-  if (p.task?.signature === signature && JSON.stringify(p.task.events) === JSON.stringify(events)) {
+  // Compare persisted event shapes. Optional fields set to undefined disappear on disk.
+  if (
+    p.task?.signature === signature &&
+    isDeepStrictEqual(p.task.events, JSON.parse(JSON.stringify(events)))
+  ) {
     p.status = 'waiting-for-origin'
     return
   }
