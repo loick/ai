@@ -5,7 +5,7 @@ import { claim, read, run, state } from './store.js'
 import { delegationPrompt, limitPrompt, pendingLimit, recordLimit } from './progress.js'
 import { ordered } from './origin.js'
 import { manualFeedback } from './github.js'
-import { inspectCorrection } from './git-worktree-lock.js'
+import { checkoutActivity, inspectCorrection } from './git-worktree-lock.js'
 
 const minute = 60_000
 const reminder =
@@ -39,25 +39,12 @@ function sessionState(session) {
   }
 }
 
-async function checkoutState(p, roots) {
-  let time = 0, root
-  for (const checkout of roots) {
-    const output = await run(
-      'git',
-      ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--branch', '--no-renames'],
-      { cwd: checkout.root, raw: true, timeout: 10000 },
-    )
-    const [branch, ...changes] = output.split('\0')
-    const expected = checkout.detached ? 'HEAD (no branch)' : p.branch
-    if (branch.split('...')[0] !== '## ' + expected) return
-    if (checkout.eligible && (!root || !checkout.detached)) root = checkout.root
-    for (const entry of changes) {
-      if (!entry) continue
-      const stat = fs.lstatSync(path.join(checkout.root, entry.slice(3)), { throwIfNoEntry: false })
-      if (stat) time = Math.max(time, stat.mtimeMs)
-    }
+function originState(p) {
+  try {
+    if (!p.author || p.author === 'codex') return sessionState(p.session)
+  } catch {
+    // A partial transcript cannot confirm an idle session.
   }
-  if (root) return { root, time }
 }
 
 // The T3 CLI exposes app thread IDs. Resolve the exact Codex binding read-only,
@@ -134,51 +121,25 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
   if (!eligible(p) || !p.session) return
   const queued = p.status === 'waiting-for-origin' && !task.claimed
   const sendingLimit = dispatching.has(p.session)
-  let session
-  try {
-    if (!p.author || p.author === 'codex') session = sessionState(p.session)
-  } catch {
-    // A partial transcript must prevent a wake, but never hide an unpublished commit.
-  }
-  let roots
-  try {
-    const inspection = await inspectCorrection(p)
-    task.unpublished = inspection.candidate
-    roots = inspection.roots
-  } catch {
-    if (task.unpublished) task.unpublished.unverified = true
-    task.monitor = { since, reason: 'Checkout inspection failed' }
-    return
-  }
+  const inspection = await inspectCorrection(p)
+  task.unpublished = inspection.candidate
   // Parent or sibling activity says nothing about a dispatched worker's checkout.
   const worker = p.worker && task.claimed
-  const monitor = { since, reason: worker ? 'Worker activity unconfirmed' : 'Activity unconfirmed' }
-  if (worker) task.monitor = monitor
-  if (!session) return
-  if (!worker) monitor.since = Math.max(since, session.time)
-  if (!session.idle) monitor.reason = 'Session busy or interrupted'
-  else if (task.reminder) monitor.reason = task.reminder
-  else if (!remindersEnabled(c)) monitor.reason = 'Automatic reminders disabled'
-  else if (task.events.some((event) => manualFeedback(p.snapshot, event)))
-    monitor.reason = 'Human feedback requires inspection'
-  else if (sendingLimit || dispatching.has(p.session)) monitor.reason = 'Limit reminder in progress'
-  else if (read(state + '/stopped.json')) return
-  else monitor.reason = null
-  if (monitor.reason) {
+  const monitor = { since, reason: worker ? 'Worker activity unconfirmed' : 'Original session unavailable' }
+  let checkout, session
+  if (worker) {
     task.monitor = monitor
+    checkout = await checkoutActivity(p, inspection.roots)
+    task.workerActivity = Math.max(task.workerActivity || 0, checkout.time)
+    monitor.since = Math.max(since, task.workerActivity)
+  }
+  if (inspection.incomplete || checkout?.incomplete) {
+    task.monitor = { since: monitor.since, reason: 'Checkout inspection failed' }
     return
   }
-  let workerEdit
   if (worker) {
-    monitor.reason = 'Worker activity unconfirmed'
-    const checkout = await checkoutState(p, roots)
-    if (!checkout) {
-      monitor.reason = 'Worktree branch changed'
-      return
-    }
-    monitor.since = Math.max(since, checkout.time)
-    if (checkout.time > session.time && now - monitor.since < 30 * minute) return
-    workerEdit = checkout
+    session = originState(p)
+    if (session && checkout.time > session.time && now - monitor.since < 30 * minute) return
   }
   const release = claim('origin:' + p.session)
   if (!release) return
@@ -189,8 +150,27 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     const next = queue.find((job) => job.task.claimed ? !job.worker : eligible(job))
     if ((next || queue[0]) !== p) return
     task.monitor = monitor
-    const checkout = workerEdit ?? await checkoutState(p, roots)
-    if (!checkout) {
+    if (!worker) session = originState(p)
+    if (!session) {
+      monitor.reason = 'Original session unavailable'
+      return
+    }
+    if (!worker) monitor.since = Math.max(since, session.time)
+    if (!session.idle) monitor.reason = 'Session busy or interrupted'
+    else if (task.reminder) monitor.reason = task.reminder
+    else if (!remindersEnabled(c)) monitor.reason = 'Automatic reminders disabled'
+    else if (task.events.some((event) => manualFeedback(p.snapshot, event)))
+      monitor.reason = 'Human feedback requires inspection'
+    else if (sendingLimit || dispatching.has(p.session)) monitor.reason = 'Limit reminder in progress'
+    else if (read(state + '/stopped.json')) monitor.reason = 'Watcher stopped'
+    else monitor.reason = null
+    if (monitor.reason) return
+    checkout ??= await checkoutActivity(p, inspection.roots)
+    if (checkout.incomplete || checkout.changed) {
+      monitor.reason = checkout.changed ? 'Worktree revision changed' : 'Checkout inspection failed'
+      return
+    }
+    if (!checkout.root) {
       // A publishing checkout is disposable. Before a claim there is no stalled worker.
       if (queued && p.parentCheckout) {
         monitor.awaitingCheckout = true
@@ -218,9 +198,10 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
       return
     }
     // Git status can take seconds on large worktrees. Recheck before waking the session.
-    const latest = sessionState(p.session)
+    const latest = originState(p)
     if (!latest?.idle || latest.time !== session.time || read(state + '/stopped.json')) {
-      delete task.monitor
+      if (!worker) delete task.monitor
+      else monitor.reason = 'Original session changed'
       return
     }
     const unlock = claim('wait:' + p.session)

@@ -741,6 +741,8 @@ exit 1
   shadow.sync([p])
   for (let i = 0; i < 150 && !stats().disconnects; i++) await sleep(20)
   assert.deepEqual(stats().disconnectCauses, { permission: 1 })
+  await sleep(350) // Observe beyond the supervisor's 250 ms drain timeout.
+  await shadow.flush()
   assert.equal(stats().disconnects, 1)
 })
 
@@ -1093,7 +1095,7 @@ test('early latency median counts repeated samples and ignores invalid values', 
   const dir = state + '/webhook-shadow'
   fs.mkdirSync(dir, { recursive: true })
   const file = dir + '/' + new Date(at).toISOString().slice(0, 10) + '.jsonl'
-  for (const latencyMs of [0, 2, 2, 2, 20, 200, -1, null])
+  for (const latencyMs of [0, 2, 2, 20, 40, 200, -1, null])
     fs.appendFileSync(file, JSON.stringify({ at, repo, kind: 'activeRead', early: true, latencyMs }) + '\n')
-  assert.equal(stats().medianEarlyLatencyMs, 2)
+  assert.equal(stats().medianEarlyLatencyMs, 11)
 })

@@ -152,6 +152,102 @@ test('a recent worker edit skips the session queue scan', async () => {
   }
 })
 
+test('worker activity survives missing transcripts and previous reminders inside an old untracked directory', async (t) => {
+  const p = { ...job(), worker: 'one' }
+  const dir = path.join(root, 'old folder')
+  const edit = path.join(dir, 'active file')
+  fs.mkdirSync(dir)
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  fs.writeFileSync(edit, 'editing')
+  fs.utimesSync(dir, start / 1000, start / 1000)
+  fs.utimesSync(edit, at(55) / 1000, at(55) / 1000)
+  fs.unlinkSync(file)
+  await poll(p, 61)
+  assert.equal(originDelay(p, at(61)), undefined)
+  transcript('task_complete')
+  await poll(p, 61)
+  assert.equal(fs.readFileSync(log, 'utf8'), '')
+  p.task.reminder = 'already sent'
+  transcript('task_started', 60)
+  fs.utimesSync(edit, at(62) / 1000, at(62) / 1000)
+  await poll(p, 63)
+  fs.rmSync(dir, { recursive: true })
+  transcript('task_complete', 64)
+  await poll(p, 76)
+  assert.equal(originDelay(p, at(76)), undefined)
+  assert.equal(originDelay(p, at(78)).reason, 'already sent')
+})
+
+test('only the selected non-worker reads the transcript and missing sessions remain visible', async (t) => {
+  const p = job()
+  const queued = { ...job(), key: 'owner/repo#2', status: 'waiting-for-origin' }
+  delete queued.task.claimed
+  const glob = t.mock.method(fs, 'globSync')
+  await poll(queued, 61, [p])
+  assert.equal(glob.mock.callCount(), 0)
+  fs.unlinkSync(file)
+  await poll(p, 61)
+  assert.match(originDelay(p, at(61)).reason, /session unavailable/)
+  transcript('task_complete')
+  await poll(p, 62)
+  assert.match(originDelay(p, at(62)).reason, /queued/)
+})
+
+test('a status deadline includes filesystem work and prevents a wake', async (t) => {
+  const p = job()
+  const edit = path.join(root, 'old')
+  fs.writeFileSync(edit, 'old')
+  fs.utimesSync(edit, start / 1000, start / 1000)
+  t.after(() => fs.rmSync(edit))
+  const now = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const stat = fs.lstatSync
+  t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (file === edit) t.mock.timers.tick(10001)
+    return stat(file, options)
+  })
+  await poll(p, 61)
+  assert.equal(p.task.monitor.reason, 'Checkout inspection failed')
+  assert.equal(fs.readFileSync(log, 'utf8'), '')
+})
+
+test('a detached checkout changing commits after inventory cannot authorize a wake', async () => {
+  const { checkoutActivity, inspectCorrection } = await import('../git-worktree-lock.js')
+  const dir = path.join(home, 'moving')
+  const base = await git(root, 'rev-parse', 'HEAD')
+  await git(root, 'worktree', 'add', '--detach', dir, base)
+  try {
+    const p = { ...job(), snapshot: { head: base }, protectedRoots: [fs.realpathSync(dir)] }
+    const { roots } = await inspectCorrection(p)
+    await git(dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'moved')
+    const result = await checkoutActivity(p, roots)
+    assert.equal(result.changed, true)
+    assert.equal(result.root, undefined)
+  } finally {
+    await git(root, 'worktree', 'remove', dir)
+  }
+})
+
+test('an inaccessible branch checkout preserves the local ref candidate but blocks dispatch', async () => {
+  const branch = 'missing-checkout'
+  const dir = path.join(home, branch)
+  const base = await git(root, 'rev-parse', 'HEAD')
+  await git(root, 'worktree', 'add', '-b', branch, dir)
+  try {
+    await git(dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'ahead')
+    const head = await git(dir, 'rev-parse', 'HEAD')
+    const p = { ...job(), parentCheckout: true, branch, snapshot: { head: base } }
+    fs.renameSync(dir, dir + '-away')
+    await poll(p, 61)
+    assert.deepEqual(p.task.unpublished, { head, detached: false })
+    assert.equal(p.task.monitor.reason, 'Checkout inspection failed')
+    assert.equal(fs.readFileSync(log, 'utf8'), '')
+  } finally {
+    if (fs.existsSync(dir + '-away')) fs.renameSync(dir + '-away', dir)
+    await git(root, 'worktree', 'remove', dir)
+  }
+})
+
 test('a stalled second worker stays visible while the parent and first worker are busy', async () => {
   const first = { ...job(), worker: 'one' }
   const second = { ...job(), key: 'owner/repo#2', worker: 'two' }

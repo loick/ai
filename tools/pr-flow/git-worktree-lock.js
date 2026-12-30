@@ -127,13 +127,24 @@ async function worktrees(cache, root) {
 // A local ref can survive a branch switch. Only an active checkout can authorize a
 // reminder, and every protected detached checkout contributes to the activity check.
 export async function inspectCorrection(p) {
+  const inspection = { roots: [], incomplete: false }
+  try {
+    await collectCheckouts(p, inspection)
+  } catch {
+    inspection.incomplete = true
+  }
+  if (inspection.incomplete && !inspection.candidate && p.task.unpublished)
+    inspection.candidate = { ...p.task.unpublished, unverified: true }
+  return inspection
+}
+
+async function collectCheckouts(p, inspection) {
   const base = p.snapshot?.head
   const cache = new Map()
   cache.deadline = Date.now() + 3000
   const source = await identify(p.root, cache)
   const ref = 'refs/heads/' + p.branch
-  const roots = []
-  let candidate, branchHead
+  let branchHead
   const descendant = async (head) =>
     /^[a-f0-9]{40}$/.test(base) && /^[a-f0-9]{40}$/.test(head) && head !== base &&
     (await git(cache, source.root, 'merge-base', '--is-ancestor', base, head)) !== false
@@ -142,24 +153,58 @@ export async function inspectCorrection(p) {
     const head = oid?.slice(5)
     const detached = kind === 'detached'
     if (detached ? !p.protectedRoots?.includes(root) : kind !== 'branch ' + ref) continue
-    const target = await identify(root, cache)
-    check(target.common === source.common, 'Checkout repository changed')
-    if (!detached) branchHead = head
-    const ahead = await descendant(head)
-    if (ahead) candidate ??= { root, head, detached }
-    if (detached || root === source.root || p.parentCheckout)
-      roots.push({
-        root: root === source.root ? p.root : root,
-        detached,
-        eligible: !detached || ahead || head === base,
-      })
+    try {
+      const target = await identify(root, cache)
+      check(target.common === source.common, 'Checkout repository changed')
+      const ahead = await descendant(head)
+      if (!detached) branchHead = head
+      if (ahead) inspection.candidate ??= { root, head, detached }
+      if (detached || root === source.root || p.parentCheckout)
+        inspection.roots.push({
+          root: root === source.root ? p.root : root,
+          head,
+          detached,
+          eligible: !detached || ahead || head === base,
+        })
+    } catch {
+      // A stale registration cannot authorize a wake or hide a healthy sibling.
+      inspection.incomplete = true
+    }
   }
-  if (!branchHead && !candidate && base) {
+  if (!branchHead && !inspection.candidate && base) {
     const refs = await git(cache, source.root, 'for-each-ref', '--format=%(refname) %(objectname)', ref)
     const head = refs.split('\n').find((line) => line.startsWith(ref + ' '))?.split(' ')[1]
-    if (await descendant(head)) candidate = { head, detached: false }
+    if (await descendant(head)) inspection.candidate = { head, detached: false }
   }
-  return { candidate, roots }
+}
+
+// Bound the entire status pass, including filesystem reads between Git calls.
+export async function checkoutActivity(p, roots) {
+  const cache = { deadline: Date.now() + 10000 }
+  const activity = { time: 0 }
+  try {
+    for (const checkout of roots) {
+      const output = await git(cache, checkout.root, '--no-optional-locks', 'status',
+        '--porcelain=v2', '-z', '--branch', '--no-renames', '--untracked-files=all')
+      const [oid, branch, ...changes] = output.split('\0')
+      const expected = checkout.detached ? '(detached)' : p.branch
+      if (oid !== '# branch.oid ' + checkout.head || branch !== '# branch.head ' + expected)
+        return { time: activity.time, changed: true }
+      if (checkout.eligible && (!activity.root || !checkout.detached)) activity.root = checkout.root
+      for (const entry of changes) {
+        if (!entry || entry.startsWith('# ')) continue
+        budget(cache)
+        // Porcelain v2 has seven metadata fields for ordinary files and nine for conflicts.
+        const prefix = check(/^(?:\? |1 (?:\S+ ){7}|u (?:\S+ ){9})/.exec(entry), 'Unknown status record')
+        const stat = fs.lstatSync(join(checkout.root, entry.slice(prefix[0].length)), { throwIfNoEntry: false })
+        if (stat) activity.time = Math.max(activity.time, stat.mtimeMs)
+      }
+      budget(cache)
+    }
+    return activity
+  } catch {
+    return { time: activity.time, incomplete: true }
+  }
 }
 
 async function inventory(cache, cwd) {

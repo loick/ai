@@ -46,10 +46,7 @@ try {
         'At the next safe checkpoint follow pr-watch in this session. '
       if (limits.length) instruction += limitPrompt + ' PRs ' + limits.map(({ key }) => key).join(', ') + '. '
       if (p && (!p.task.claimed || resume)) {
-        const local = await inspectCorrection(p).then(
-          ({ candidate }) => candidate,
-          () => p.task.unpublished && { ...p.task.unpublished, unverified: true },
-        )
+        const { candidate: local } = await inspectCorrection(p)
         if (/^[a-f0-9]{40}$/.test(local?.head))
           instruction += (local.unverified ? 'Unverified previous candidate ' : 'Unpublished commit ') +
             local.head + '. Inspect this candidate before editing or publishing. '
