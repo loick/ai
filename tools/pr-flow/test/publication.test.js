@@ -93,10 +93,11 @@ fake(
 const pr=JSON.parse(fs.readFileSync(home+'/pr.json')),author={login:'me'}
 const cursor=process.argv.find(arg=>arg.startsWith('cursor='))?.slice(7)
 if(cursor){
- const {id,field,page,head}=pr.pages[cursor]
+ const {id,field,page,head,viewer,replacement}=pr.pages[cursor]
+ if(replacement)fs.writeFileSync(home+'/pr.json',JSON.stringify(replacement))
  const args=field==='reviews'?'(first:100,after:$cursor)':'(last:100,before:$cursor)'
  if(!process.argv.includes('pr='+pr.id)||!process.argv.includes('id='+id)||!process.argv.some(arg=>arg.includes(field+args)))process.exit(1)
- log({data:{viewer:author,revision:{...pr,headRefOid:head??pr.headRefOid},node:{[field]:page}}})
+ log({data:{viewer:viewer??author,revision:{...pr,headRefOid:head??pr.headRefOid},node:{[field]:page}}})
 }else if(process.argv.some(arg=>arg.includes('mergeQueue(branch:'))){
  log({data:{repository:{mergeQueue:pr.queue}}})
 }else if(process.argv.some(arg=>arg.includes('enqueuePullRequest'))){
@@ -1079,8 +1080,39 @@ test('pagination reads three pages in order and rejects inconsistent discussions
   pr.pages.second.page.nodes = reviews.slice(200)
   pr.pages.second.head = 'moved'
   save(home + '/pr.json', pr)
-  await assert.rejects(snapshot(p), /changed during pagination/)
+  const { pollOperation } = await import('../recovery.js')
+  await assert.rejects(snapshot(p), (error) => {
+    assert.match(error.message, /changed during pagination/)
+    return pollOperation(error) === 'GraphQL PR pagination'
+  })
+  const replacement = structuredClone(pr)
+  replacement.headRefOid = 'moved'
+  replacement.comments.nodes = [comment('fresh comment')]
+  pr.pages.second.replacement = replacement
+  save(home + '/pr.json', pr)
+  const observed = []
+  const fresh = await snapshot(p, undefined, (result) => observed.push(result))
+  assert.equal(fresh.head, 'moved')
+  assert.equal(fresh.events[1].body, 'fresh comment')
+  assert.deepEqual(observed, [fresh])
+
+  pr.pages.second.viewer = { login: 'other' }
+  save(home + '/pr.json', pr)
+  await assert.rejects(snapshot(p), /unauthorized pagination/)
+  let calls = 0
+  await assert.rejects(snapshot(p, () => {
+    calls++
+    throw Error('PR changed during pagination')
+  }), /changed during pagination/)
+  assert.equal(calls, 1)
+  delete pr.pages.second.viewer
   delete pr.pages.second.head
+  pr.pages.second.page.totalCount++
+  pr.pages.second.replacement = { ...replacement, state: 'CLOSED' }
+  save(home + '/pr.json', pr)
+  assert.equal((await snapshot(p)).closed, 'CLOSED')
+  pr.pages.second.page.totalCount--
+  delete pr.pages.second.replacement
   pr.pages.first.page.pageInfo.endCursor = 'first'
   save(home + '/pr.json', pr)
   await assert.rejects(snapshot(p), /Invalid pagination cursor/)

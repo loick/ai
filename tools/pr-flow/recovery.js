@@ -55,7 +55,7 @@ export function retryAfterTransport(error) {
 }
 
 // Only explicitly classified, side-effect-free operations enter this loop.
-export async function readWithRetry(operation, fn, delay = sleep) {
+export async function readWithRetry(operation, fn, delay = sleep, classify = failureKind) {
   let clear = () => {},
     since,
     kind
@@ -65,8 +65,9 @@ export async function readWithRetry(operation, fn, delay = sleep) {
       try {
         value = await fn()
       } catch (error) {
-        kind = failureKind(error)
-        const retryable = ['transport', 'incomplete-response'].includes(kind)
+        kind = classify(error)
+        if (!kind) throw error // Already handled by the underlying read.
+        const retryable = ['transport', 'incomplete-response', 'pagination-change'].includes(kind)
         if (attempt === 3 || !retryable) {
           if (retryable) retryOnPoll.set(error, operation)
           await incident(error, operation, false, attempt, context.getStore(), kind)

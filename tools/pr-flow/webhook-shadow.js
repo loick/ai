@@ -1,11 +1,12 @@
 import fs from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
-import { StringDecoder } from 'node:string_decoder'
+import {
+  counters, directory, segments, webhookSources,
+} from './webhook-history.js'
 import { randomBytes } from 'node:crypto'
 import { fork } from 'node:child_process'
 import { config, hash, state } from './store.js'
 
-const directory = state + '/webhook-shadow'
 const events = [
   'pull_request',
   'issue_comment',
@@ -20,15 +21,10 @@ const events = [
 const observedFields = [
   'head', 'ci', 'ciRunning', 'threads', 'events', 'manualThreads', 'changes', 'approvals', 'requested',
 ]
-const disconnectLabels = new Set([
-  'spawn', 'pipe', 'supervisor', 'missing-extension', 'rate-limit', 'authentication',
-  'permission', 'conflict', 'transport', 'unavailable',
-])
 const day = 86400000
 let activeSegment, pendingTruncation
 const date = (time) => new Date(time).toISOString().slice(0, 10)
 
-const logName = /^\d{4}-\d{2}-\d{2}(?:\.(?:part-)?\d+)?\.jsonl$/
 const queue = []
 let writing,
   warning = Promise.resolve(),
@@ -57,11 +53,6 @@ function lost(count) {
   else trailing ??= setTimeout(reportLoss, Math.min(delay, 60000)).unref()
 }
 
-// Never rename a listed segment while Insights may still be opening it.
-// Legacy timestamp segments precede the daily file, then numbered parts follow.
-function segments(names) {
-  return names.filter((name) => logName.test(name)).sort()
-}
 async function selectSegment(dayName, rotate) {
   const names = segments(await fs.promises.readdir(directory))
   const latest = names.filter((name) => name.startsWith(dayName)).at(-1)
@@ -146,31 +137,6 @@ async function drain() {
     }
   }
   writing = undefined
-}
-
-// Bound memory even for damaged logs missing line breaks.
-function* lines(path, summary) {
-  const fd = fs.openSync(path, 'r')
-  try {
-    const buffer = Buffer.alloc(65536)
-    const decoder = new StringDecoder()
-    let rest = '',
-      length
-    while ((length = fs.readSync(fd, buffer))) {
-      const parts = decoder.write(buffer.subarray(0, length)).split('\n')
-      parts[0] = rest === null ? null : rest + parts[0]
-      rest = parts.pop()
-      if (rest?.length > 8192) rest = null
-      for (const line of parts) {
-        if (line === null || line.length > 8192) summary.unreadable++
-        else if (line) yield line
-      }
-    }
-    if (rest === null) summary.unreadable++
-    else if (rest) yield rest + decoder.end()
-  } finally {
-    fs.closeSync(fd)
-  }
 }
 
 // gh-webhook writes each raw JSON object followed by a newline. No HTTP headers
@@ -645,9 +611,10 @@ function median(counts) {
 }
 
 // Match each observation once, including hooks delivered after the next poll.
-export function shadowInsights(since, include, now = Date.now()) {
+export function shadowInsights(since, include, now = Date.now(), archive) {
   const window = 300000
   const summary = {
+    sources: {},
     starts: 0,
     earlyReads: 0,
     earlyReadsWithTracking: 0,
@@ -672,159 +639,109 @@ export function shadowInsights(since, include, now = Date.now()) {
     ciChangesWithSignal: 0,
     topics: {},
   }
-  const pending = new Map()
-  // Keep a global FIFO for expiry and one FIFO per identity for matching.
-  let oldest,
-    newest,
-    order = 0
-  function remove(item) {
-    const queue = pending.get(item.id)
-    if (queue.index) {
-      if (queue.index.remove(item)) pending.delete(item.id)
-    } else {
-      queue.first = item.next
-      if (!queue.first) pending.delete(item.id)
-    }
-    item.matched = true
-  }
   const latencies = new Map()
   const leads = new Map()
-  const counters = {
-    start: 'starts',
-    earlyRead: 'earlyReads',
-    capacityRejection: 'capacityRejections',
-    delivery: 'deliveries',
-    disconnect: 'disconnects',
-    ping: 'pings',
-    snapshot: 'snapshots',
-    duplicate: 'duplicates',
-    observationError: 'observationErrors',
-    ciSignal: 'ciSignals',
-  }
-  const topics = ['head', 'comment', 'review', 'resolved', 'unresolved', 'closed']
-  if (!fs.existsSync(directory)) return summary
-  let names
-  try {
-    names = segments(fs.readdirSync(directory))
-  } catch {
-    summary.unreadable++
-    return summary
-  }
-  const cutoff = date(Math.max(0, since))
-  try {
-    const fd = fs.openSync(
-      directory + '/truncated',
-      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK,
-    )
-    try {
-      const buffer = Buffer.alloc(11)
-      const marker = buffer.toString('utf8', 0, fs.readSync(fd, buffer))
-      if (marker.length !== 10 || date(Date.parse(marker)) !== marker) summary.unreadable++
-      else summary.truncated = marker >= cutoff
-    } finally {
-      fs.closeSync(fd)
-    }
-  } catch (error) {
-    if (error.code !== 'ENOENT') summary.unreadable++
-  }
-  for (const name of names) {
-    if (name.slice(0, 10) < cutoff) continue
-    try {
-      for (const line of lines(directory + '/' + name, summary)) {
-        let row
-        try {
-          row = JSON.parse(line)
-        } catch {
-          summary.unreadable++
-          continue
-        }
-        if (typeof row?.truncatedThrough === 'string') {
-          if (row.truncatedThrough >= cutoff) summary.truncated = true
-          continue
-        }
-        if (!Number.isSafeInteger(row?.at) || typeof row.repo !== 'string') {
-          summary.unreadable++
-          continue
-        }
-        const { at, repo, kind, topic, key } = row
-        if (at < since || at > now || !include(repo)) continue
-        if (Object.hasOwn(counters, kind)) summary[counters[kind]]++
-        if (kind === 'earlyRead' && row.tracksOutcome) summary.earlyReadsWithTracking++
-        if (kind === 'disconnect') {
-          const label = row.category === 'exit' ? row.cause : row.category
-          const cause = disconnectLabels.has(label) ? label : 'unknown'
-          summary.disconnectCauses[cause] = (summary.disconnectCauses[cause] || 0) + 1
-        }
-        if (kind === 'activeRead') {
-          if (row.early) {
-            summary.earlySuccesses++
-            if (row.changed === true) summary.earlyChanges++
-            if (row.changed == null) summary.earlyWithoutBaseline++
-            if (Number.isSafeInteger(row.latencyMs) && row.latencyMs >= 0)
-              latencies.set(row.latencyMs, (latencies.get(row.latencyMs) ?? 0) + 1)
-          } else {
-            summary.regularSuccesses++
-            if (row.changed && !row.signaled) summary.regularChangesWithoutSignal++
-          }
-        }
-        if (kind === 'ciChange') {
-          summary.ciChanges++
-          if (row.signaled) summary.ciChangesWithSignal++
-        }
-        if (!['hook', 'poll'].includes(kind) || !topics.includes(topic) || !key) continue
-        const group = (summary.topics[topic] ??= {
-          hookFirst: 0,
-          pollFirst: 0,
-          ties: 0,
-          hookOnly: 0,
-          pollOnly: 0,
-          pending: 0,
-          medianLeadMs: null,
-        })
-        const identity = repo + '/' + topic + '/' + key + '/'
-        while (oldest && (oldest.matched || at - oldest.at > window)) {
-          if (!oldest.matched) {
-            oldest.group[oldest.kind + 'Only']++
-            remove(oldest)
-          }
-          oldest = oldest.later
-        }
-        const opposite = pending.get(identity + (kind === 'hook' ? 'poll' : 'hook'))
-        if (opposite?.first && Math.abs(opposite.first.at - at) > window) {
-          opposite.index = rollbackIndex(opposite.first, window)
-          opposite.first = opposite.last = undefined
-        }
-        const other = opposite?.first ?? opposite?.index?.find(at - window, at + window)
-        if (!other) {
-          const id = identity + kind
-          const queue = pending.get(id) ?? {}
-          const item = { at, kind, id, group, order: order++ }
-          if (queue.index) queue.index.add(item)
-          else {
-            if (queue.last) queue.last.next = item
-            else queue.first = item
-            queue.last = item
-          }
-          pending.set(id, queue)
-          if (oldest) newest.later = item
-          else oldest = item
-          newest = item
-          continue
-        }
-        remove(other)
-        const lead = kind === 'poll' ? at - other.at : other.at - at
-        if (!leads.has(topic)) leads.set(topic, new Map())
-        const counts = leads.get(topic)
-        counts.set(lead, (counts.get(lead) ?? 0) + 1)
-        group[lead > 0 ? 'hookFirst' : lead < 0 ? 'pollFirst' : 'ties']++
-      }
-    } catch {
-      summary.unreadable++
-    }
-  }
-  for (let item = oldest; item; item = item.later)
-    if (!item.matched) item.group[now - item.at < window ? 'pending' : item.kind + 'Only']++
+  for (const source of webhookSources(summary, since, archive)) collect(source)
   summary.medianEarlyLatencyMs = median(latencies)
   for (const [topic, counts] of leads) summary.topics[topic].medianLeadMs = median(counts)
   return summary
+
+  // Keep matching local to a source, including expiry across segment boundaries.
+  function collect({ id: source, local, rows }) {
+    const pending = new Map()
+    // Keep a global FIFO for expiry and one FIFO per identity for matching.
+    let oldest,
+      newest,
+      order = 0
+    function remove(item) {
+      const queue = pending.get(item.id)
+      if (queue.index) {
+        if (queue.index.remove(item)) pending.delete(item.id)
+      } else {
+        queue.first = item.next
+        if (!queue.first) pending.delete(item.id)
+      }
+      item.matched = true
+    }
+    for (const row of rows) {
+      const { at, repo, kind, topic, key } = row
+      if (at < since || at > now || !include(repo)) continue
+      const countsBySource = (summary.sources[source] ??= {
+        local, observations: 0, deliveries: 0, earlyReads: 0,
+      })
+      countsBySource.observations++
+      if (kind === 'delivery') countsBySource.deliveries++
+      if (kind === 'earlyRead') countsBySource.earlyReads++
+      if (Object.hasOwn(counters, kind)) summary[counters[kind]]++
+      if (kind === 'earlyRead' && row.tracksOutcome) summary.earlyReadsWithTracking++
+      if (kind === 'disconnect') {
+        const cause = row.category ?? 'unknown'
+        summary.disconnectCauses[cause] = (summary.disconnectCauses[cause] || 0) + 1
+      }
+      if (kind === 'activeRead') {
+        if (row.early) {
+          summary.earlySuccesses++
+          if (row.changed === true) summary.earlyChanges++
+          if (row.changed == null) summary.earlyWithoutBaseline++
+          if (Number.isSafeInteger(row.latencyMs) && row.latencyMs >= 0)
+            latencies.set(row.latencyMs, (latencies.get(row.latencyMs) ?? 0) + 1)
+        } else {
+          summary.regularSuccesses++
+          if (row.changed && !row.signaled) summary.regularChangesWithoutSignal++
+        }
+      }
+      if (kind === 'ciChange') {
+        summary.ciChanges++
+        if (row.signaled) summary.ciChangesWithSignal++
+      }
+      if (kind !== 'hook' && kind !== 'poll') continue
+      const group = (summary.topics[topic] ??= {
+        hookFirst: 0,
+        pollFirst: 0,
+        ties: 0,
+        hookOnly: 0,
+        pollOnly: 0,
+        pending: 0,
+        medianLeadMs: null,
+      })
+      const identity = repo + '/' + topic + '/' + key + '/'
+      while (oldest && (oldest.matched || at - oldest.at > window)) {
+        if (!oldest.matched) {
+          oldest.group[oldest.kind + 'Only']++
+          remove(oldest)
+        }
+        oldest = oldest.later
+      }
+      const opposite = pending.get(identity + (kind === 'hook' ? 'poll' : 'hook'))
+      if (opposite?.first && Math.abs(opposite.first.at - at) > window) {
+        opposite.index = rollbackIndex(opposite.first, window)
+        opposite.first = opposite.last = undefined
+      }
+      const other = opposite?.first ?? opposite?.index?.find(at - window, at + window)
+      if (!other) {
+        const id = identity + kind
+        const queue = pending.get(id) ?? {}
+        const item = { at, kind, id, group, order: order++ }
+        if (queue.index) queue.index.add(item)
+        else {
+          if (queue.last) queue.last.next = item
+          else queue.first = item
+          queue.last = item
+        }
+        pending.set(id, queue)
+        if (oldest) newest.later = item
+        else oldest = item
+        newest = item
+        continue
+      }
+      remove(other)
+      const lead = kind === 'poll' ? at - other.at : other.at - at
+      if (!leads.has(topic)) leads.set(topic, new Map())
+      const counts = leads.get(topic)
+      counts.set(lead, (counts.get(lead) ?? 0) + 1)
+      group[lead > 0 ? 'hookFirst' : lead < 0 ? 'pollFirst' : 'ties']++
+    }
+    for (let item = oldest; item; item = item.later)
+      if (!item.matched) item.group[now - item.at < window ? 'pending' : item.kind + 'Only']++
+  }
 }

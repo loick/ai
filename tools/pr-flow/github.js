@@ -92,6 +92,8 @@ export async function draftComments(p, review) {
   return comments
 }
 
+class PaginationChange extends Error {}
+
 async function completeDiscussion(p, login, pr, owner, field) {
   const group = owner[field]
   let info = group.pageInfo
@@ -117,12 +119,17 @@ async function completeDiscussion(p, login, pr, owner, field) {
     const next = data.node?.[field]
     check(
       data.viewer?.login === login &&
-        data.revision?.state === 'OPEN' &&
-        data.revision.headRefOid === pr.headRefOid &&
-        data.revision.baseRefOid === pr.baseRefOid &&
-        next?.totalCount === group.totalCount,
-      'PR changed during pagination',
+        ['OPEN', 'CLOSED', 'MERGED'].includes(data.revision?.state) &&
+        data.revision.headRefOid && data.revision.baseRefOid &&
+        Number.isSafeInteger(next?.totalCount) && next.totalCount >= 0,
+      'Incomplete or unauthorized pagination response',
     )
+    if (
+      data.revision.state !== 'OPEN' ||
+      data.revision.headRefOid !== pr.headRefOid ||
+      data.revision.baseRefOid !== pr.baseRefOid ||
+      next.totalCount !== group.totalCount
+    ) throw new PaginationChange('PR changed during pagination')
     check(
       next.nodes?.length && typeof next.pageInfo?.[more] === 'boolean',
       'Incomplete pagination page',
@@ -150,9 +157,34 @@ async function findThread(p, login, pr, id) {
 export const marker = '🤖 PR Flow · '
 export async function snapshot(p, verify, observe) {
   const [owner, repo] = p.repo.split('/')
-  const data = await readDiscussion(p, query, { owner, repo, number: p.number })
-  const pr = check(data?.repository?.pullRequest, 'PR unavailable')
-  check(['OPEN', 'CLOSED', 'MERGED'].includes(pr.state), 'Unexpected GitHub state')
+  let viewer
+  async function readSnapshot() {
+    const data = await readDiscussion(p, query, { owner, repo, number: p.number })
+    const pr = check(data?.repository?.pullRequest, 'PR unavailable')
+    check(['OPEN', 'CLOSED', 'MERGED'].includes(pr.state), 'Unexpected GitHub state')
+    viewer ??= data.viewer?.login
+    check(viewer && viewer === data.viewer?.login, 'GitHub viewer changed')
+    if (pr.state !== 'OPEN') return pr
+    check(
+      pr.author?.login === data.viewer.login && !pr.isCrossRepository,
+      'Only your same-repository PRs are supported',
+    )
+    if (verify) return pr
+    for (const field of Object.keys(discussionFields))
+      await completeDiscussion(p, data.viewer.login, pr, pr, field)
+    for (const thread of pr.reviewThreads.nodes)
+      await completeDiscussion(p, data.viewer.login, pr, thread, 'comments')
+    return pr
+  }
+  // Discard every partial connection on churn. Individual requests already retry transport.
+  const pr = verify
+    ? await readSnapshot()
+    : await readWithRetry(
+        'GraphQL PR pagination',
+        readSnapshot,
+        undefined,
+        (error) => error instanceof PaginationChange ? 'pagination-change' : null,
+      )
   if (pr.state !== 'OPEN')
     return verify
       ? false
@@ -163,24 +195,16 @@ export async function snapshot(p, verify, observe) {
           branch: pr.headRefName,
           head: pr.headRefOid,
           baseBranch: pr.baseRefName,
-          merge: !pr.isCrossRepository && pr.author?.login === data.viewer.login ? pr.mergeCommit?.oid : null,
+          merge: !pr.isCrossRepository && pr.author?.login === viewer ? pr.mergeCommit?.oid : null,
         }
-  check(
-    pr.author?.login === data.viewer.login && !pr.isCrossRepository,
-    'Only your same-repository PRs are supported',
-  )
-  if (verify) return verify(pr, data.viewer.login)
-  for (const field of Object.keys(discussionFields))
-    await completeDiscussion(p, data.viewer.login, pr, pr, field)
-  for (const thread of pr.reviewThreads.nodes)
-    await completeDiscussion(p, data.viewer.login, pr, thread, 'comments')
+  if (verify) return verify(pr, viewer)
   const events = []
   const manifests = new Map(), incompleteReviews = []
   const flowReviews = [],
     cleanFlowReviews = [],
     flowFindings = [],
     reviewContext = []
-  const mine = (c) => c.author?.login === data.viewer.login
+  const mine = (c) => c.author?.login === viewer
   const human = (c) => !mine(c) && c.author?.__typename !== 'Bot'
   const approvals = new Set(),
     requested = new Set()
@@ -228,7 +252,7 @@ export async function snapshot(p, verify, observe) {
   }
   function add(group, thread) {
     for (const c of group.nodes) {
-      const mine = c.author?.login === data.viewer.login
+      const mine = c.author?.login === viewer
       const automated =
         mine &&
         thread &&
