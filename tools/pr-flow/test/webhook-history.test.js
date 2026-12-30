@@ -175,6 +175,25 @@ exec "${git}" "$@"
     run('-C', 'remote', 'show', 'HEAD:webhook-shadow/' + id + '/truncated'),
     name.slice(0, 10),
   )
+  // The clone may already have deleted the marker when its push fails.
+  const marker = state + '/webhook-shadow/truncated'
+  const archivedMarker = root + '/' + id + '/truncated'
+  save(home + '/offline', '')
+  fs.unlinkSync(marker)
+  await flushHistory()
+  assert.equal(fs.existsSync(archivedMarker), false)
+  fs.unlinkSync(home + '/offline')
+  save(marker, 'unreadable')
+  await flushHistory()
+  assert.equal(fs.readFileSync(archivedMarker, 'utf8'), name.slice(0, 10))
+  save(marker, name.slice(0, 10))
+  await flushHistory()
+  assert.equal(
+    run('-C', 'remote', 'show', 'HEAD:webhook-shadow/' + id + '/truncated'),
+    name.slice(0, 10),
+  )
+  assert.equal(run('-C', archive, 'rev-parse', 'HEAD'), head())
+
   // A failed push can change archive contents while preserving the original
   // file stamp. Reinstating a repository must rebuild that same segment.
   fs.appendFileSync(home + file, rows({ kind: 'ping', repo: 'optional/app' }))

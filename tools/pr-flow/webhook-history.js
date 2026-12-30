@@ -403,18 +403,26 @@ function install(dir, stage, remove, previous) {
     for (const name of write) fs.copyFileSync(stage + '/' + name, temp + '/' + name)
     // Until the push succeeds, a policy change may have replaced a segment
     // without changing its local file stamp. Never trust the old stamps then.
-    if (previous) save(checkpoint, { ...previous, pending: true })
-    for (const name of [...deleted, ...write]) {
+    const touched = [...deleted, ...write]
+    if (previous) {
+      // Older checkpoints marked the entire source pending.
+      const pending =
+        previous.pending === true ? true : [...new Set([...(previous.pending ?? []), ...touched])]
+      save(checkpoint, { ...previous, pending })
+    }
+    for (const name of touched) {
       const target = dir + '/' + name
       const stat = fs.lstatSync(target, { throwIfNoEntry: false })
       const backup = temp + '/old-' + name
       if (stat) {
         check(stat.isFile(), 'Invalid webhook archive target')
-        fs.copyFileSync(target, backup)
+        fs.renameSync(target, backup)
+        undo.push(() => fs.renameSync(backup, target))
       }
-      if (write.includes(name)) fs.renameSync(temp + '/' + name, target)
-      else fs.unlinkSync(target)
-      undo.push(() => (stat ? fs.renameSync(backup, target) : fs.rmSync(target, { force: true })))
+      if (write.includes(name)) {
+        fs.renameSync(temp + '/' + name, target)
+        if (!stat) undo.push(() => fs.rmSync(target, { force: true }))
+      }
     }
   } catch (error) {
     for (const restore of undo.reverse()) {
@@ -453,6 +461,9 @@ export function exportWebhooks(archive) {
   const previous = lastExport(archive)
   if (inventoryNow.missing && !previous) return
   const { stamps, marker } = inventoryNow
+  // An unconfirmed deletion or update may already be visible in the clone.
+  // Restore the last confirmed marker if the local one cannot be read.
+  const recordedMarker = marker === undefined ? previous?.marker : marker
   const source = sourceId(!!marker || Object.keys(stamps).length > 0)
   if (!source) return
   const dir = destination(archive, source)
@@ -464,7 +475,8 @@ export function exportWebhooks(archive) {
     for (const [name, stamp] of Object.entries(stamps)) {
       const prior = previous?.files[name]
       if (
-        !previous?.pending &&
+        previous?.pending !== true &&
+        !previous?.pending?.includes(name) &&
         current(prior, stamp, eligible) &&
         prior.exported === fs.existsSync(dir + '/' + name)
       ) {
@@ -501,8 +513,9 @@ export function exportWebhooks(archive) {
       else remove.push(name)
       files[name] = { stamp, repos, exported: !!content }
     }
-    if (marker) save(stage + '/truncated', marker)
-    else if (marker === null) remove.push('truncated')
+    if (validDay(recordedMarker) && readMarker(dir) !== recordedMarker)
+      save(stage + '/truncated', recordedMarker)
+    else if (recordedMarker === null) remove.push('truncated')
     destination(archive, source)
     if (fs.existsSync(dir))
       for (const name of segments(fs.readdirSync(dir)))
@@ -512,7 +525,6 @@ export function exportWebhooks(archive) {
     fs.rmSync(stage, { recursive: true, force: true })
   }
   // An append after inventory was taken stays pending even after a successful push.
-  const recordedMarker = marker === undefined ? previous?.marker : marker
   return {
     directory: dir,
     complete: () => save(checkpoint, { archive, source, files, marker: recordedMarker }),

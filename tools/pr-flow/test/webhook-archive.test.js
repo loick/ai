@@ -196,6 +196,11 @@ test('a failed replacement restores earlier writes and removals and leaves unrel
   const part = local.replace('.jsonl', '.part-00000001.jsonl')
   const failed = target.replace('.jsonl', '.part-00000001.jsonl')
   save(part, row('ping'))
+  const copy = fs.copyFileSync
+  t.mock.method(fs, 'copyFileSync', (from, to) => {
+    assert.ok(!from.startsWith(archive + '/'), 'old segments must not be copied')
+    return copy(from, to)
+  })
   const rename = fs.renameSync
   t.mock.method(fs, 'renameSync', (from, to) => {
     if (to === failed) throw Error('write failed')
@@ -207,6 +212,46 @@ test('a failed replacement restores earlier writes and removals and leaves unrel
   assert.equal(fs.readFileSync(other, 'utf8'), 'untouched')
   assert.deepEqual(fs.readdirSync(root + '/' + id).sort(), [name, 'truncated'])
   assert.equal(webhookPending(archive), true)
+})
+
+test('a failed replacement restores the original inode even after it moved to backup', (t) => {
+  exportWebhooks(archive).complete()
+  const original = fs.statSync(target).ino
+  save(local, row('start'))
+  const rename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === target && path.basename(from) === name) {
+      assert.equal(fs.existsSync(target), false)
+      throw Error('replacement failed')
+    }
+    return rename(from, to)
+  })
+  assert.throws(() => exportWebhooks(archive), /replacement failed/)
+  assert.equal(fs.statSync(target).ino, original)
+  assert.equal(fs.readFileSync(target, 'utf8'), row('delivery'))
+})
+
+test('pending marker and deletion retries leave untouched segments alone until confirmation', (t) => {
+  const part = name.replace('.jsonl', '.part-00000001.jsonl')
+  save(directory + '/' + part, row('ping'))
+  exportWebhooks(archive).complete()
+  const opened = fs.openSync
+  const mock = t.mock.method(fs, 'openSync', (file, ...args) => opened(file, ...args))
+  const pending = () => JSON.parse(fs.readFileSync(state + '/webhook-sync.json')).pending
+  save(directory + '/truncated', day)
+  exportWebhooks(archive) // marker push failed
+  assert.deepEqual(pending(), ['truncated'])
+  fs.unlinkSync(directory + '/' + part)
+  exportWebhooks(archive) // deletion push also failed
+  assert.deepEqual(pending(), ['truncated', part])
+  assert.equal(webhookPending(archive), true)
+  exportWebhooks(archive).complete()
+  assert.equal(
+    mock.mock.calls.some((call) => call.arguments[0] === local),
+    false,
+  )
+  assert.equal(webhookPending(archive), false)
+  assert.equal(pending(), undefined)
 })
 
 test('an unreadable marker does not erase the checkpoint needed for a later deletion', () => {
