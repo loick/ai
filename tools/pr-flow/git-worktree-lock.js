@@ -124,16 +124,37 @@ async function worktrees(cache, root) {
   return list.split('\0\0').map((record) => record.split('\0'))
 }
 
+// A filesystem request can outlive its checkout. Stop waiting at the shared
+// deadline and never start more work if a batch is still outstanding.
+async function beforeDeadline(cache, read) {
+  const ms = cache.deadline - Date.now()
+  check(ms > 0, 'Inspection expired')
+  let timer
+  try {
+    return await Promise.race([
+      read(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          cache.deadline = 0
+          reject(Error('Inspection expired'))
+        }, ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 // A local ref can survive a branch switch. Only an active checkout can authorize a
 // reminder, and every protected detached checkout contributes to the activity check.
 export async function inspectCorrection(p) {
-  const inspection = { roots: [], incomplete: false }
+  const inspection = { roots: [], problems: [] }
   try {
     await collectCheckouts(p, inspection)
   } catch {
-    inspection.incomplete = true
+    inspection.problems.push({ root: p.root })
   }
-  if (inspection.incomplete && !inspection.candidate && p.task.unpublished)
+  if (inspection.problems.length && !inspection.candidate && p.task.unpublished)
     inspection.candidate = { ...p.task.unpublished, unverified: true }
   return inspection
 }
@@ -148,12 +169,20 @@ async function collectCheckouts(p, inspection) {
   const descendant = async (head) =>
     /^[a-f0-9]{40}$/.test(base) && /^[a-f0-9]{40}$/.test(head) && head !== base &&
     (await git(cache, source.root, 'merge-base', '--is-ancestor', base, head)) !== false
-  for (const [location, oid, kind] of await worktrees(cache, source.root)) {
+  for (const [location, oid, kind, ...flags] of await worktrees(cache, source.root)) {
     const root = location.slice('worktree '.length)
     const head = oid?.slice(5)
     const detached = kind === 'detached'
     if (detached ? !p.protectedRoots?.includes(root) : kind !== 'branch ' + ref) continue
     try {
+      if (flags.some((flag) => flag.startsWith('prunable'))) {
+        try {
+          await beforeDeadline(cache, () => fs.promises.lstat(root))
+        } catch (error) {
+          if (error.code === 'ENOENT') continue
+          throw error
+        }
+      }
       const target = await identify(root, cache)
       check(target.common === source.common, 'Checkout repository changed')
       const ahead = await descendant(head)
@@ -162,13 +191,14 @@ async function collectCheckouts(p, inspection) {
       if (detached || root === source.root || p.parentCheckout)
         inspection.roots.push({
           root: root === source.root ? p.root : root,
+          canonical: root,
           head,
           detached,
           eligible: !detached || ahead || head === base,
         })
     } catch {
       // A stale registration cannot authorize a wake or hide a healthy sibling.
-      inspection.incomplete = true
+      inspection.problems.push({ root })
     }
   }
   if (!branchHead && !inspection.candidate && base) {
@@ -178,33 +208,52 @@ async function collectCheckouts(p, inspection) {
   }
 }
 
+async function modifiedTime(root, entry) {
+  if (!entry || entry.startsWith('# ')) return 0
+  // Porcelain v2 has seven metadata fields for ordinary files and nine for conflicts.
+  const prefix = check(/^(?:\? |1 (?:\S+ ){7}|u (?:\S+ ){9})/.exec(entry), 'Unknown status record')
+  try {
+    return (await fs.promises.lstat(join(root, entry.slice(prefix[0].length)))).mtimeMs
+  } catch (error) {
+    if (error.code === 'ENOENT') return 0 // Deleted tracked file.
+    throw error
+  }
+}
+
 // Bound the entire status pass, including filesystem reads between Git calls.
 export async function checkoutActivity(p, roots) {
   const cache = { deadline: Date.now() + 10000 }
-  const activity = { time: 0 }
-  try {
-    for (const checkout of roots) {
-      const output = await git(cache, checkout.root, '--no-optional-locks', 'status',
-        '--porcelain=v2', '-z', '--branch', '--no-renames', '--untracked-files=all')
+  const activity = { time: 0, problems: [] }
+  for (const checkout of roots) {
+    const root = checkout.canonical ?? checkout.root
+    try {
+      const output = await beforeDeadline(cache, () => git(cache, checkout.root, '--no-optional-locks',
+        'status', '--porcelain=v2', '-z', '--branch', '--no-renames', '--untracked-files=all'))
       const [oid, branch, ...changes] = output.split('\0')
       const expected = checkout.detached ? '(detached)' : p.branch
-      if (oid !== '# branch.oid ' + checkout.head || branch !== '# branch.head ' + expected)
-        return { time: activity.time, changed: true }
+      if (oid !== '# branch.oid ' + checkout.head || branch !== '# branch.head ' + expected) {
+        activity.problems.push({ root, changed: true })
+        continue
+      }
       if (checkout.eligible && (!activity.root || !checkout.detached)) activity.root = checkout.root
-      for (const entry of changes) {
-        if (!entry || entry.startsWith('# ')) continue
-        budget(cache)
-        // Porcelain v2 has seven metadata fields for ordinary files and nine for conflicts.
-        const prefix = check(/^(?:\? |1 (?:\S+ ){7}|u (?:\S+ ){9})/.exec(entry), 'Unknown status record')
-        const stat = fs.lstatSync(join(checkout.root, entry.slice(prefix[0].length)), { throwIfNoEntry: false })
-        if (stat) activity.time = Math.max(activity.time, stat.mtimeMs)
+      let failed = false
+      for (let i = 0; i < changes.length; i += 32) {
+        const batch = await beforeDeadline(cache, () =>
+          Promise.allSettled(changes.slice(i, i + 32).map((entry) => modifiedTime(checkout.root, entry))))
+        for (const stat of batch) {
+          if (stat.status === 'fulfilled') activity.time = Math.max(activity.time, stat.value)
+          else failed = true
+        }
       }
       budget(cache)
+      if (failed) activity.problems.push({ root })
+    } catch {
+      activity.problems.push({ root })
+      if (Date.now() >= cache.deadline) break
     }
-    return activity
-  } catch {
-    return { time: activity.time, incomplete: true }
   }
+  if (activity.problems.length) delete activity.root
+  return activity
 }
 
 async function inventory(cache, cwd) {

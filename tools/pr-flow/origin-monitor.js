@@ -111,6 +111,18 @@ export function originDelay(p, now = Date.now()) {
   if (minutes >= 15) return { minutes, reason, alert: minutes >= 60 && !awaitingCheckout }
 }
 
+function inspectionFailed(task, monitor, problems) {
+  if (!problems.length) return false
+  if (task.unpublished?.root && problems.some((p) => p.changed && p.root === task.unpublished.root))
+    task.unpublished.unverified = true
+  const { root, changed } = problems[0]
+  const label = path.basename(root || 'unknown').replace(/[^\w.-]/g, '_').slice(0, 64)
+  monitor.reason = (changed ? 'Worktree revision changed' : 'Checkout inspection failed') + ' · ' + label
+  monitor.problems = problems
+  task.monitor = monitor
+  return true
+}
+
 // Called only by the daemon under the PR lock. Never wait for nextTask's session lock.
 export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
   if (pendingLimit(p)) return remindLimit(p, c, saveNow, now)
@@ -133,10 +145,7 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     task.workerActivity = Math.max(task.workerActivity || 0, checkout.time)
     monitor.since = Math.max(since, task.workerActivity)
   }
-  if (inspection.incomplete || checkout?.incomplete) {
-    task.monitor = { since: monitor.since, reason: 'Checkout inspection failed' }
-    return
-  }
+  if (inspectionFailed(task, monitor, inspection.problems.concat(checkout?.problems ?? []))) return
   if (worker) {
     session = originState(p)
     if (session && checkout.time > session.time && now - monitor.since < 30 * minute) return
@@ -165,10 +174,10 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
     else if (read(state + '/stopped.json')) monitor.reason = 'Watcher stopped'
     else monitor.reason = null
     if (monitor.reason) return
-    checkout ??= await checkoutActivity(p, inspection.roots)
-    if (checkout.incomplete || checkout.changed) {
-      monitor.reason = checkout.changed ? 'Worktree revision changed' : 'Checkout inspection failed'
-      return
+    if (!worker) {
+      checkout = await checkoutActivity(p, inspection.roots)
+      monitor.since = Math.max(monitor.since, checkout.time)
+      if (inspectionFailed(task, monitor, checkout.problems)) return
     }
     if (!checkout.root) {
       // A publishing checkout is disposable. Before a claim there is no stalled worker.
@@ -183,7 +192,6 @@ export async function monitorOrigin(p, c, list, saveNow, now = Date.now()) {
       return
     }
     const edited = checkout.time
-    monitor.since = Math.max(monitor.since, edited)
     const elapsed = now - Math.max(monitor.since, session.time)
     const binding = await t3Binding(p.session)
     // A completed turn can leave a claim unfinished. Edits after that turn may

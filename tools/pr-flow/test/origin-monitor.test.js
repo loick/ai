@@ -193,21 +193,43 @@ test('only the selected non-worker reads the transcript and missing sessions rem
   assert.match(originDelay(p, at(62)).reason, /queued/)
 })
 
-test('a status deadline includes filesystem work and prevents a wake', async (t) => {
+test('a stalled asynchronous stat cannot hold a wake check past its deadline', async (t) => {
   const p = job()
   const edit = path.join(root, 'old')
   fs.writeFileSync(edit, 'old')
-  fs.utimesSync(edit, start / 1000, start / 1000)
   t.after(() => fs.rmSync(edit))
-  const now = Date.now()
-  t.mock.timers.enable({ apis: ['Date'], now })
-  const stat = fs.lstatSync
-  t.mock.method(fs, 'lstatSync', (file, options) => {
-    if (file === edit) t.mock.timers.tick(10001)
-    return stat(file, options)
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  const stat = fs.promises.lstat
+  t.mock.method(fs.promises, 'lstat', (file, options) => {
+    if (file !== edit) return stat(file, options)
+    queueMicrotask(() => t.mock.timers.tick(10001))
+    return new Promise(() => {})
   })
   await poll(p, 61)
-  assert.equal(p.task.monitor.reason, 'Checkout inspection failed')
+  assert.match(p.task.monitor.reason, /Checkout inspection failed · checkout/)
+  assert.equal(fs.readFileSync(log, 'utf8'), '')
+})
+
+test('large untracked directories use bounded parallel reads and preserve the latest edit', async (t) => {
+  const p = { ...job(), worker: 'one' }
+  const dir = path.join(root, 'many')
+  fs.mkdirSync(dir)
+  t.after(() => fs.rmSync(dir, { recursive: true }))
+  for (let i = 0; i < 513; i++) fs.writeFileSync(path.join(dir, String(i)), 'work')
+  const stat = fs.promises.lstat
+  let active = 0, peak = 0, count = 0
+  t.mock.method(fs.promises, 'lstat', async (file, options) => {
+    if (path.dirname(file) !== dir) return stat(file, options)
+    peak = Math.max(peak, ++active)
+    await new Promise((resolve) => setImmediate(resolve))
+    active--
+    count++
+    return { mtimeMs: file.endsWith('/99') ? at(60) : start }
+  })
+  await poll(p, 61)
+  assert.equal(count, 513)
+  assert.ok(peak > 1 && peak <= 32)
+  assert.equal(p.task.workerActivity, at(60))
   assert.equal(fs.readFileSync(log, 'utf8'), '')
 })
 
@@ -221,14 +243,14 @@ test('a detached checkout changing commits after inventory cannot authorize a wa
     const { roots } = await inspectCorrection(p)
     await git(dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'moved')
     const result = await checkoutActivity(p, roots)
-    assert.equal(result.changed, true)
+    assert.deepEqual(result.problems, [{ root: fs.realpathSync(dir), changed: true }])
     assert.equal(result.root, undefined)
   } finally {
     await git(root, 'worktree', 'remove', dir)
   }
 })
 
-test('an inaccessible branch checkout preserves the local ref candidate but blocks dispatch', async () => {
+test('a missing prunable checkout preserves its ref, while an inaccessible checkout blocks dispatch', async (t) => {
   const branch = 'missing-checkout'
   const dir = path.join(home, branch)
   const base = await git(root, 'rev-parse', 'HEAD')
@@ -240,11 +262,53 @@ test('an inaccessible branch checkout preserves the local ref candidate but bloc
     fs.renameSync(dir, dir + '-away')
     await poll(p, 61)
     assert.deepEqual(p.task.unpublished, { head, detached: false })
-    assert.equal(p.task.monitor.reason, 'Checkout inspection failed')
+    assert.equal(p.task.monitor.reason, 'Worktree branch changed')
+    assert.equal(fs.readFileSync(log, 'utf8'), '')
+    const stat = fs.promises.lstat
+    t.mock.method(fs.promises, 'lstat', async (file, options) => {
+      if (file.endsWith('/missing-checkout')) throw Object.assign(Error('private'), { code: 'EACCES' })
+      return stat(file, options)
+    })
+    await poll(p, 62)
+    assert.equal(p.task.monitor.reason, 'Checkout inspection failed · missing-checkout')
     assert.equal(fs.readFileSync(log, 'utf8'), '')
   } finally {
     if (fs.existsSync(dir + '-away')) fs.renameSync(dir + '-away', dir)
     await git(root, 'worktree', 'remove', dir)
+  }
+})
+
+test('a failed or moving checkout cannot hide sibling activity or invalidate a sibling candidate', async () => {
+  const dir = path.join(home, 'sibling')
+  const base = await git(root, 'rev-parse', 'HEAD')
+  await git(root, 'worktree', 'add', '--detach', dir, base)
+  const p = { ...job(), worker: 'one', snapshot: { head: base }, protectedRoots: [fs.realpathSync(dir)] }
+  const realGit = process.env.PATH.split(path.delimiter).slice(1).join(path.delimiter)
+  try {
+    await git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'ahead')
+    const edit = path.join(dir, 'active')
+    fs.writeFileSync(edit, 'editing')
+    fs.utimesSync(edit, at(55) / 1000, at(55) / 1000)
+    for (const [name, action] of [['checkout', 'exit 1'], ['checkout', 'echo moved; exit 0'], ['sibling', 'echo moved; exit 0']]) {
+      fs.writeFileSync(home + '/git', `#!/bin/sh
+if [ "$2" = status ] && [ "$(basename "$PWD")" = "${name}" ]; then ${action}; fi
+PATH="${realGit}" exec git "$@"
+`, { mode: 0o755 })
+      delete p.task.workerActivity
+      await poll(p, 61)
+      assert.match(p.task.monitor.reason, new RegExp(' · ' + name + '$'))
+      assert.equal(Boolean(p.task.unpublished.unverified), name === 'checkout' && action !== 'exit 1')
+      if (name === 'checkout') assert.ok(p.task.workerActivity >= at(55) - 1)
+      assert.equal(fs.readFileSync(log, 'utf8'), '')
+    }
+    fs.unlinkSync(home + '/git')
+    fs.renameSync(dir, dir + '-away')
+    await poll(p, 62)
+    assert.match(fs.readFileSync(log, 'utf8'), /queue --thread/)
+  } finally {
+    fs.rmSync(home + '/git', { force: true })
+    if (fs.existsSync(dir + '-away')) fs.renameSync(dir + '-away', dir)
+    await git(root, 'worktree', 'remove', '--force', dir)
   }
 })
 
