@@ -250,6 +250,13 @@ function metric(row) {
 // A failed push can leave multiple unpublished versions of the same file.
 // Check every new blob against today's sharing policy, including reverted files.
 export async function checkWebhookChanges(archive, changes, reason) {
+  const own = sourceId(false)
+  const deadline = performance.now() + 90000
+  function remaining() {
+    const ms = Math.ceil(deadline - performance.now())
+    check(ms > 0, 'Webhook archive validation timed out')
+    return ms
+  }
   const fields = changes.split('\0')
   check(fields.pop() === '' && fields.length % 2 === 0, reason)
   const eligible = eligibleRepos(archive)
@@ -264,7 +271,7 @@ export async function checkWebhookChanges(archive, changes, reason) {
     check(
       parts.length === 3 &&
         root === 'webhook-shadow' &&
-        sourceName.test(source) &&
+        source === own &&
         (name === 'truncated' || segmentName(name)),
       reason,
     )
@@ -277,7 +284,7 @@ export async function checkWebhookChanges(archive, changes, reason) {
     const { stdout } = await exec('git', ['--no-replace-objects', 'cat-file', 'blob', oid], {
       cwd: archive,
       maxBuffer: maxSegment,
-      timeout: 90000,
+      timeout: remaining(),
       encoding: 'buffer',
     })
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(stdout)
@@ -285,9 +292,18 @@ export async function checkWebhookChanges(archive, changes, reason) {
       check(validDay(text), reason)
       continue
     }
-    for (const line of text.split('\n')) {
+    let nextCheck = 65536
+    for (let offset = 0; offset < text.length;) {
+      if (offset >= nextCheck) {
+        remaining()
+        nextCheck = offset + 65536
+      }
+      const newline = text.indexOf('\n', offset)
+      const end = newline < 0 ? text.length : newline
+      check(end - offset <= 8192, reason)
+      const line = text.slice(offset, end)
+      offset = end + 1
       if (!line) continue
-      check(line.length <= 8192, reason)
       let row
       try {
         row = JSON.parse(line)
@@ -308,11 +324,14 @@ export async function checkWebhookChanges(archive, changes, reason) {
       check(eligible(row.repo), denied)
     }
   }
+  remaining()
 }
 
 function inventory() {
   try {
-    if (!fs.existsSync(directory)) return
+    const local = fs.lstatSync(directory, { throwIfNoEntry: false })
+    if (!local) return { missing: true, stamps: {}, marker: null }
+    if (!local.isDirectory()) return
     const stamps = {}
     for (const name of retained(directory)) {
       const stat = fs.lstatSync(directory + '/' + name)
@@ -338,7 +357,6 @@ function lastExport(archive) {
 }
 
 function current(entry, stamp, eligible) {
-  if (stamp === null) return true
   return (
     entry?.stamp === stamp &&
     entry.repos &&
@@ -351,6 +369,7 @@ export function webhookPending(archive) {
   if (!inventoryNow) return false
   const { stamps, marker } = inventoryNow
   const previous = lastExport(archive)
+  if (previous?.pending) return true
   const files = previous?.files ?? {}
   const eligible = eligibleRepos(archive)
   return (
@@ -370,45 +389,114 @@ function destination(archive, source) {
   return dir
 }
 
+// Keep replacements and backups on the destination filesystem. Only touch
+// this export's files, and retain backups if the filesystem also rejects undo.
+function install(dir, stage, remove, previous) {
+  const write = fs.readdirSync(stage)
+  const deleted = remove.filter((name) => fs.lstatSync(dir + '/' + name, { throwIfNoEntry: false }))
+  if (!write.length && !deleted.length) return
+  fs.mkdirSync(dir, { recursive: true })
+  const temp = fs.mkdtempSync(dir + '/.install-')
+  const undo = []
+  let clean = true
+  try {
+    for (const name of write) fs.copyFileSync(stage + '/' + name, temp + '/' + name)
+    // Until the push succeeds, a policy change may have replaced a segment
+    // without changing its local file stamp. Never trust the old stamps then.
+    if (previous) save(checkpoint, { ...previous, pending: true })
+    for (const name of [...deleted, ...write]) {
+      const target = dir + '/' + name
+      const stat = fs.lstatSync(target, { throwIfNoEntry: false })
+      const backup = temp + '/old-' + name
+      if (stat) {
+        check(stat.isFile(), 'Invalid webhook archive target')
+        fs.copyFileSync(target, backup)
+      }
+      if (write.includes(name)) fs.renameSync(temp + '/' + name, target)
+      else fs.unlinkSync(target)
+      undo.push(() => (stat ? fs.renameSync(backup, target) : fs.rmSync(target, { force: true })))
+    }
+  } catch (error) {
+    for (const restore of undo.reverse()) {
+      try {
+        restore()
+      } catch {
+        clean = false
+      }
+    }
+    check(clean, 'Webhook rollback failed. Inspect backups in ' + temp)
+    throw error
+  } finally {
+    if (clean) fs.rmSync(temp, { recursive: true, force: true })
+  }
+}
+
+// An oversized input or sanitized result cannot replace the last valid
+// segment. Keep that copy only while all of its repositories remain eligible.
+function keepPrevious(dir, name, repos, eligible) {
+  if (!fs.existsSync(dir + '/' + name)) return false
+  const status = { unreadable: 0, readFailed: false }
+  let keep = true
+  for (const row of observations(dir, [name], status, '')) {
+    repos[row.repo] ??= eligible(row.repo)
+    if (!repos[row.repo]) keep = false
+  }
+  check(!status.readFailed && !status.unreadable, 'Cannot verify previous webhook segment')
+  return keep
+}
+
 // Stage sanitized segments outside the clone so a config failure on a later
 // repository cannot partially modify the archive. Keep one segment in memory.
 export function exportWebhooks(archive) {
   const inventoryNow = inventory()
   if (!inventoryNow) return
+  const previous = lastExport(archive)
+  if (inventoryNow.missing && !previous) return
   const { stamps, marker } = inventoryNow
   const source = sourceId(!!marker || Object.keys(stamps).length > 0)
   if (!source) return
   const dir = destination(archive, source)
   const eligible = eligibleRepos(archive)
-  const previous = lastExport(archive)?.files ?? {}
   const files = {}
   const stage = fs.mkdtempSync(state + '/webhook-export-')
   const remove = []
   try {
     for (const [name, stamp] of Object.entries(stamps)) {
-      if (stamp === null) {
-        if (previous[name]) files[name] = previous[name]
-        continue
-      }
+      const prior = previous?.files[name]
       if (
-        current(previous[name], stamp, eligible) &&
-        previous[name].exported === fs.existsSync(dir + '/' + name)
+        !previous?.pending &&
+        current(prior, stamp, eligible) &&
+        prior.exported === fs.existsSync(dir + '/' + name)
       ) {
-        files[name] = previous[name]
+        files[name] = prior
         continue
       }
       const repos = {}
       let content = ''
-      const status = { unreadable: 0, readFailed: false }
-      for (const row of observations(directory, [name], status, '')) {
-        repos[row.repo] ??= eligible(row.repo)
-        if (!repos[row.repo]) continue
-        if (row.key) row.key = hash(source + row.key).slice(0, 32)
-        content += JSON.stringify(row) + '\n'
+      let bytes = 0
+      function append(row) {
+        if (bytes > maxSegment) return
+        const line = JSON.stringify(row) + '\n'
+        bytes += Buffer.byteLength(line)
+        if (bytes <= maxSegment) content += line
       }
-      if (status.readFailed) continue
-      if (status.marker) content += JSON.stringify({ truncatedThrough: status.marker }) + '\n'
-      if (Buffer.byteLength(content) > maxSegment) continue
+      const status = { unreadable: 0, readFailed: false }
+      if (stamp !== null) {
+        for (const row of observations(directory, [name], status, '')) {
+          repos[row.repo] ??= eligible(row.repo)
+          if (!repos[row.repo]) continue
+          if (row.key) row.key = hash(source + row.key).slice(0, 32)
+          append(row)
+        }
+        if (status.readFailed) continue
+        if (status.marker) append({ truncatedThrough: status.marker })
+      }
+      if (stamp === null || bytes > maxSegment) {
+        const exported = keepPrevious(dir, name, repos, eligible)
+        if (!exported) remove.push(name)
+        files[name] = { stamp, repos, exported }
+        continue
+      }
       if (content) save(stage + '/' + name, content)
       else remove.push(name)
       files[name] = { stamp, repos, exported: !!content }
@@ -419,15 +507,14 @@ export function exportWebhooks(archive) {
     if (fs.existsSync(dir))
       for (const name of segments(fs.readdirSync(dir)))
         if (!Object.hasOwn(stamps, name)) remove.push(name)
-    for (const name of remove) fs.rmSync(dir + '/' + name, { force: true })
-    for (const name of fs.readdirSync(stage))
-      save(dir + '/' + name, fs.readFileSync(stage + '/' + name, 'utf8'))
+    install(dir, stage, remove, previous)
   } finally {
     fs.rmSync(stage, { recursive: true, force: true })
   }
   // An append after inventory was taken stays pending even after a successful push.
+  const recordedMarker = marker === undefined ? previous?.marker : marker
   return {
     directory: dir,
-    complete: () => save(checkpoint, { archive, source, files, marker }),
+    complete: () => save(checkpoint, { archive, source, files, marker: recordedMarker }),
   }
 }

@@ -175,6 +175,23 @@ exec "${git}" "$@"
     run('-C', 'remote', 'show', 'HEAD:webhook-shadow/' + id + '/truncated'),
     name.slice(0, 10),
   )
+  // A failed push can change archive contents while preserving the original
+  // file stamp. Reinstating a repository must rebuild that same segment.
+  fs.appendFileSync(home + file, rows({ kind: 'ping', repo: 'optional/app' }))
+  await flushHistory()
+  const mixed = remoteFile()
+  assert.match(mixed, /optional/)
+  save(home + '/offline', '')
+  setConfig('history.enabled', 'false', 'optional/app')
+  await flushHistory()
+  assert.doesNotMatch(fs.readFileSync(root + '/' + id + '/' + name, 'utf8'), /optional/)
+  assert.equal(remoteFile(), mixed)
+  fs.unlinkSync(home + '/offline')
+  setConfig('history.enabled', 'true', 'optional/app')
+  await flushHistory()
+  assert.equal(run('-C', archive, 'rev-parse', 'HEAD'), head())
+  assert.equal(remoteFile(), mixed)
+
   const archived = remoteFile()
   fs.truncateSync(home + file, 16 * 1024 * 1024 + 1)
   await sync(false)
@@ -187,13 +204,37 @@ exec "${git}" "$@"
   assert.equal(fs.existsSync(root + '/' + id + '/' + name), false)
   assert.equal(stats().deliveries, 2)
 
-  for (const invalid of ['2026-02-31.jsonl', '2026-12-01.unrelated.jsonl']) {
-    const tip = head()
-    save(root + '/' + id + '/' + invalid, rows({ kind: 'start' }))
+  const commit = () => {
     run('-C', archive, 'add', 'webhook-shadow')
     run('-C', archive, 'commit', '-m', 'Update PR review history')
+  }
+  const rejected = async (change) => {
+    const tip = head()
+    change()
     await assert.rejects(sync(false), /unrelated commits/)
     assert.equal(head(), tip)
     run('-C', archive, 'reset', '--hard', tip.trim())
+  }
+  await rejected(() => {
+    const valid = root + '/' + id + '/' + name
+    save(valid, rows({ kind: 'start', repo: 'other/app', payload: 'sensitive' }))
+    commit()
+    fs.unlinkSync(valid)
+    commit()
+  })
+  const foreign = root + '/' + fs.readdirSync(root).find((source) => source !== id) + '/' + name
+  await rejected(() => {
+    fs.appendFileSync(foreign, rows({ kind: 'start', repo: 'other/app' }))
+    commit()
+  })
+  await rejected(() => {
+    fs.unlinkSync(foreign)
+    commit()
+  })
+  for (const invalid of ['2026-02-31.jsonl', '2026-12-01.unrelated.jsonl']) {
+    await rejected(() => {
+      save(root + '/' + id + '/' + invalid, rows({ kind: 'start' }))
+      commit()
+    })
   }
 })

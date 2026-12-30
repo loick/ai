@@ -1,6 +1,7 @@
 import test, { after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -8,7 +9,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-webhook-archive-'))
 process.env.PR_FLOW_HOME = home
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 const { save, setConfig, configDir, state } = await import('../store.js')
-const { exportWebhooks, webhookPending, webhookSources, directory } =
+const { exportWebhooks, webhookPending, webhookSources, directory, checkWebhookChanges } =
   await import('../webhook-history.js')
 const { insights } = await import('../history.js')
 const archive = home + '/archive'
@@ -123,6 +124,7 @@ test('oversized archived files and appends beyond the original size cannot exten
   save(file, row('ping'))
   fs.truncateSync(file, 16 * 1024 * 1024 + 1)
   assert.equal(stats().unreadable, 1)
+  assert.equal(stats().pings, 0)
   save(file, row('ping'))
   const read = fs.readSync
   let appended = false
@@ -136,4 +138,105 @@ test('oversized archived files and appends beyond the original size cannot exten
   assert.equal(stats().pings, 1)
   assert.equal(appended, true)
   assert.equal(stats().pings, 2)
+})
+
+test('oversized logs keep their old copy only while its repositories are eligible', () => {
+  save(local, row('start') + row('ping', { repo: 'other/app' }))
+  exportWebhooks(archive).complete()
+  fs.truncateSync(local, 16 * 1024 * 1024 + 1)
+  exportWebhooks(archive).complete()
+  assert.equal(fs.existsSync(target), true)
+  assert.equal(webhookPending(archive), false)
+  setConfig('history.enabled', 'false', repo)
+  assert.equal(webhookPending(archive), true)
+  exportWebhooks(archive).complete()
+  assert.equal(fs.existsSync(target), false)
+  assert.equal(webhookPending(archive), false)
+})
+
+test('oversized sanitized results remain tracked without rescheduling an unchanged log', () => {
+  exportWebhooks(archive).complete()
+  // Default outcome fields in the sanitized active read make it larger than the input.
+  const input = row('activeRead', { early: true })
+  save(local, input.repeat(Math.floor((16 * 1024 * 1024) / input.length)))
+  exportWebhooks(archive).complete()
+  assert.equal(fs.readFileSync(target, 'utf8'), row('delivery'))
+  assert.equal(webhookPending(archive), false)
+  fs.unlinkSync(local)
+  assert.equal(webhookPending(archive), true)
+  exportWebhooks(archive).complete()
+  assert.equal(fs.existsSync(target), false)
+})
+
+test('only confirmed removal of the local directory schedules deletion', (t) => {
+  exportWebhooks(archive).complete()
+  const list = fs.readdirSync
+  const mock = t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+    if (dir === directory) throw Error('unreadable')
+    return list(dir, ...args)
+  })
+  assert.equal(webhookPending(archive), false)
+  assert.equal(exportWebhooks(archive), undefined)
+  assert.equal(fs.existsSync(target), true)
+  mock.mock.restore()
+  fs.rmSync(directory, { recursive: true })
+  assert.equal(webhookPending(archive), true)
+  exportWebhooks(archive).complete()
+  assert.equal(fs.existsSync(target), false)
+  assert.equal(webhookPending(archive), false)
+})
+
+test('a failed replacement restores earlier writes and removals and leaves unrelated files alone', (t) => {
+  save(directory + '/truncated', day)
+  exportWebhooks(archive).complete()
+  const other = root + '/' + 'b'.repeat(32) + '/' + name
+  save(other, 'untouched')
+  fs.unlinkSync(directory + '/truncated')
+  save(local, row('start'))
+  const part = local.replace('.jsonl', '.part-00000001.jsonl')
+  const failed = target.replace('.jsonl', '.part-00000001.jsonl')
+  save(part, row('ping'))
+  const rename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === failed) throw Error('write failed')
+    return rename(from, to)
+  })
+  assert.throws(() => exportWebhooks(archive), /write failed/)
+  assert.equal(fs.readFileSync(target, 'utf8'), row('delivery'))
+  assert.equal(fs.readFileSync(root + '/' + id + '/truncated', 'utf8'), day)
+  assert.equal(fs.readFileSync(other, 'utf8'), 'untouched')
+  assert.deepEqual(fs.readdirSync(root + '/' + id).sort(), [name, 'truncated'])
+  assert.equal(webhookPending(archive), true)
+})
+
+test('an unreadable marker does not erase the checkpoint needed for a later deletion', () => {
+  const marker = directory + '/truncated'
+  save(marker, day)
+  exportWebhooks(archive).complete()
+  save(marker, 'unreadable')
+  save(local, row('start'))
+  exportWebhooks(archive).complete()
+  assert.equal(fs.readFileSync(root + '/' + id + '/truncated', 'utf8'), day)
+  fs.unlinkSync(marker)
+  assert.equal(webhookPending(archive), true)
+  exportWebhooks(archive).complete()
+  assert.equal(fs.existsSync(root + '/' + id + '/truncated'), false)
+})
+
+test('outgoing validation bounds newline-heavy blobs and shares one deadline across blobs', async (t) => {
+  execFileSync('git', ['init', '-q', archive])
+  const change = (input) => {
+    const oid = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: archive,
+      input,
+      encoding: 'utf8',
+    }).trim()
+    return ':100644 100644 ' + oid + ' ' + oid + ' M\0webhook-shadow/' + id + '/' + name + '\0'
+  }
+  const full = change(Buffer.alloc(16 * 1024 * 1024, 10))
+  await checkWebhookChanges(archive, full, 'invalid')
+  const changes = change(row('ping')) + change(row('delivery'))
+  let time = 0
+  t.mock.method(performance, 'now', () => (time += 50000))
+  await assert.rejects(checkWebhookChanges(archive, changes, 'invalid'), /validation timed out/)
 })
