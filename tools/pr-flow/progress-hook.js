@@ -1,18 +1,19 @@
 import fs from 'node:fs'
-import { consume, delegationPrompt, limitPrompt, stopRetryFile, takeLimits } from './progress.js'
+import { consume, delegationPrompt, limitPrompt, stopRetryFile, takeLimits, unassignedPrompt } from './progress.js'
 import { inspectCorrection } from './git-worktree-lock.js'
 import { running } from './watcher.js'
-import { activeVerification, ordered } from './origin.js'
+import { activeVerification, ordered, unassigned } from './origin.js'
 import { files, read, save, state } from './store.js'
 
-// Only our own first Stop arms a retry. Consume it before checking live jobs,
+// Only our own first Stop arms retries: one, plus one per unassigned PR. Consume it before checking live jobs,
 // even on a new prompt or if the original work has since been paused.
 function consumeRetry(file) {
   try {
+    const left = Number(read(file))
     fs.unlinkSync(file)
-    return true
+    return left
   } catch {
-    return false
+    return 0
   }
 }
 
@@ -21,12 +22,14 @@ try {
   const { session_id: session, hook_event_name: event } = input
   if (session && !input.agent_id && ['UserPromptSubmit', 'Stop'].includes(event)) {
     const marker = stopRetryFile(session)
-    const retry = consumeRetry(marker) && input.stop_hook_active
+    const left = consumeRetry(marker)
+    const retry = left > 0 && input.stop_hook_active
     const jobs = files(state + '/prs')
       .map((f) => read(f))
       .filter(Boolean)
     const result = consume(session, jobs) || {}
     const p = ordered(jobs, session)[0]
+    const pending = unassigned(jobs, session)
     const waiting = jobs.some(
       (job) =>
         job.session === session &&
@@ -39,13 +42,14 @@ try {
     const resume = (waiting || p?.status === 'with-origin') && live
     const stopped = read(state + '/stopped.json')
     const limits = !stopped && !input.stop_hook_active ? takeLimits(session, jobs) : []
-    if ((limits.length || (p && !p.task.claimed) || resume) && !stopped) {
+    if ((limits.length || pending.length || resume) && !stopped) {
       // Only fixed instructions and validated PR identifiers cross the hook boundary.
       let instruction =
         'Respect stop, pause, takeover and explicit time limits. Answer the current request first. ' +
         'At the next safe checkpoint follow pr-watch in this session. '
       if (limits.length) instruction += limitPrompt + ' PRs ' + limits.map(({ key }) => key).join(', ') + '. '
-      if (p && (!p.task.claimed || resume)) {
+      if (p && (pending.length || resume)) {
+        instruction += unassignedPrompt(pending)
         const { candidate: local } = await inspectCorrection(p)
         if (/^[a-f0-9]{40}$/.test(local?.head))
           instruction += (local.unverified ? 'Unverified previous candidate ' : 'Unpublished commit ') +
@@ -58,10 +62,13 @@ try {
       if (event === 'Stop' && (!input.stop_hook_active || (retry && live))) {
         if (retry) {
           instruction += ' A watcher or an empty queue cannot confirm completion. If unable to continue, report the interruption and remaining work.'
-        } else if (live) {
-          // A retry is optional. A failed write must not suppress the first block.
+        }
+        // Dispatched PRs give back their retries, so the chain always ends.
+        const next = retry ? Math.min(left - 1, pending.length) : 1 + pending.length
+        if (live && next > 0) {
+          // A retry is optional. A failed write must not suppress this block.
           try {
-            save(marker, true)
+            save(marker, next)
           } catch {}
         }
         result.decision = 'block'

@@ -33,12 +33,15 @@ export function progress(p, c, message, { alert = false } = {}) {
   }
 }
 
+const validKey = (key) =>
+  typeof key === 'string' && /^[\w-][\w.-]*\/(?!\.{1,2}#)[\w.-]+#[1-9]\d*$/.test(key)
+
 // The foreground wait, hook and idle monitor compete for one notice per limit window.
 const noticeFile = (p) => state + '/limit-notices/' + hash(p.session + ':' + p.key) + '.json'
 export function pendingLimit(p, foreground = false) {
   if (!p?.session || !p.limitNotice || !p.budgetReached || !p.block || p.paused ||
       p.missingSince || p.status !== 'needs-attention' ||
-      typeof p.key !== 'string' || !/^[\w-][\w.-]*\/(?!\.{1,2}#)[\w.-]+#[1-9]\d*$/.test(p.key)) return false
+      !validKey(p.key)) return false
   const receipt = read(noticeFile(p))
   return receipt?.id !== p.limitNotice || (foreground && receipt.outcome === 'not-started')
 }
@@ -70,6 +73,15 @@ export function takeLimits(session, jobs) {
 export const delegationPrompt =
   'Delegate authorized diagnosis and fixes to the PR worker, reusing an existing assignment. ' +
   'Keep decisions and publication in the original session.'
+
+export function unassignedPrompt(tasks) {
+  const names = tasks
+    .filter(({ key }) => validKey(key))
+    .map(({ key, comments }) => key + (comments ? ' (' + comments + (comments === 1 ? ' comment)' : ' comments)') : ''))
+  return names.length
+    ? 'Not assigned yet: ' + names.join(', ') + '. Claim each with pr-flow next --unclaimed and dispatch it before ending the turn. '
+    : ''
+}
 
 export const limitPrompt =
   'PR Flow limit reached. Use pr-watch and pr-flow show to verify the current limit and original session. ' +

@@ -6,7 +6,7 @@ import os from 'node:os'
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-flow-origin-'))
 process.env.PR_FLOW_HOME = home
 after(() => fs.rmSync(home, { recursive: true, force: true }))
-const { ordered, nextTask, enqueue, pauseTask, waitForWork, handleTask } = await import('../origin.js')
+const { ordered, nextTask, enqueue, pauseTask, waitForWork, handleTask, unassignedDelay } = await import('../origin.js')
 const { checkpoint, persist, list, jobFile } = await import('../watcher.js')
 const { config, setConfig, save, state, hash } = await import('../store.js')
 const c = config()
@@ -44,6 +44,36 @@ test('same-session priorities preserve claimed work, then requests, failures and
   assert.equal(result.origin[0], rows[7].key)
   assert.equal(checkpoint([], { session: 'free' }).build, true)
   for (const p of rows) fs.unlinkSync(jobFile(p.key))
+})
+test('wait names every other unclaimed PR behind a claimed one', async () => {
+  const [claimed, forgotten, foreign, paused] = [51, 52, 53, 54].map((n) => make(n))
+  Object.assign(claimed, { status: 'with-origin' }).task.claimed = 1
+  forgotten.task = { ...forgotten.task, created: Date.now(), since: Date.now() - 11 * 60000, events: [{}, {}] }
+  foreign.session = 'different'
+  paused.paused = true
+  const wait = (...prs) => waitForWork(() => prs, () => 1, 'owner', 0)
+  const result = await wait(forgotten, claimed, foreign, paused)
+  assert.equal(result.key, claimed.key)
+  assert.deepEqual(result.unassigned, [{ key: forgotten.key, comments: 2, minutes: 11 }])
+  assert.equal((await wait(forgotten)).unassigned, undefined)
+})
+test('an unclaimed PR is overdue after ten minutes, even when new comments rebuild its task', async () => {
+  const p = make(55)
+  const s = { head: 'abc', base: 'base', events: [] }
+  const start = Date.now() - 9 * 60000
+  p.snapshot = s
+  p.task.created = start
+  await enqueue(p, s, c, [{ id: 'new', source: 'bot', body: 'New' }], false)
+  assert.ok(p.task.created > start)
+  assert.equal(unassignedDelay(p), undefined)
+  const late = start + 10 * 60000
+  assert.deepEqual(unassignedDelay(p, late), { minutes: 10, comments: 1 })
+  for (const change of [{ paused: true }, { block: 'x' }, { missingSince: 1 }, { status: 'with-origin' }])
+    assert.equal(unassignedDelay({ ...p, ...change }, late), undefined)
+  p.task.claimed = 1
+  assert.equal(unassignedDelay(p, late), undefined)
+  await enqueue(p, s, c, [{ id: 'later', source: 'bot', body: 'Later' }], false)
+  assert.ok(p.task.since > start)
 })
 test('keyed next reads only its own job and respects eligibility', async () => {
   const p = make(41)

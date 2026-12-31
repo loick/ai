@@ -227,7 +227,8 @@ export function renderBoard(
   const ready = prs.filter((p) => p.status === 'ready-for-you' && !p.block && !p.recovery).length
   const retries = prs.filter((p) => p.recovery && !p.block).length
   const decisions = prs.filter(decision).length
-  const alerts = prs.filter((p) => p.originDelay?.alert && !p.recovery).length
+  const agentAlert = (p) => !p.recovery && (p.originDelay?.alert || p.unassigned)
+  const alerts = prs.filter(agentAlert).length
   const baseWaits = prs.filter((p) => !p.paused && waitingForBase(p)).length
   const blocked = prs.filter((p) => p.block && !p.paused).length - decisions - baseWaits
   card(blue, (row) => {
@@ -282,7 +283,7 @@ export function renderBoard(
       row('Nothing tracked yet · Start with pr-flow watch NUMBER')
   })
   const priority = (p) =>
-    (p.block && !waitingForBase(p)) || (p.originDelay?.alert && !p.recovery)
+    (p.block && !waitingForBase(p)) || agentAlert(p)
       ? 0
       : p.status === 'waiting-for-origin'
         ? 1
@@ -316,7 +317,7 @@ export function renderBoard(
       ? amber
       : baseWait
         ? '1;95'
-        : (p.block && !p.paused) || delay?.alert
+        : (p.block && !p.paused) || agentAlert(p)
           ? red
           : delay || p.recovery || manual || p.status === 'missing-worktree'
             ? amber
@@ -372,6 +373,15 @@ export function renderBoard(
       if (delay) {
         row('No confirmed activity · ' + delay.minutes + 'm · ' + delay.reason, accent)
         if (delay.alert) row('Check the original session and resume if idle', red)
+      }
+      if (p.unassigned && !p.recovery) {
+        const { minutes, comments } = p.unassigned
+        row(
+          'Not assigned · ' + minutes + 'm' +
+            (comments ? ' · ' + comments + (comments === 1 ? ' comment' : ' comments') : ''),
+          red,
+        )
+        if (p.originLinked) row('Ask the original agent to run pr-flow next --unclaimed', red)
       }
       row(p.title, '1')
       row(p.url, '4;96', link)
