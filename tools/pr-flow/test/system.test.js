@@ -915,6 +915,7 @@ test('a failing workflow on the base never triggers a PR fix', async () => {
   const p = { root, rounds: 0, limit: 3, requests: [] }
   await enqueue(p, { base: pr.baseRefOid, head: pr.headRefOid }, config(), [], true)
   assert.match(p.block, /Base also fails/)
+  assert.equal(p.blockKind, 'base')
   assert.equal(p.rounds, 0)
 })
 test('detached watcher is a singleton, watches six paused PRs and exits on closure', async () => {

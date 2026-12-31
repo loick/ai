@@ -41,6 +41,11 @@ export function stop(p, reason, kind = 'decision') {
   p.block = reason
   p.status = 'needs-attention'
 }
+export const baseWaitReason =
+  'Base also fails. Follow-up resumes when the PR or base commit changes, or when PR CI stops failing.'
+// Watches saved by older versions only carry the text.
+export const waitingForBase = (p) =>
+  !!p.block && (p.blockKind === 'base' || p.block.startsWith('Base also fails'))
 export async function learn(p, text) {
   if (!text || !p.initiative) return
   const file = initiative(p.repo, p.initiative)
