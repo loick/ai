@@ -70,6 +70,26 @@ export function ordered(prs, session) {
     )
 }
 
+const waitingSince = (task) => task.since ?? task.created
+
+export function unassigned(prs, session, except) {
+  return ordered(prs, session)
+    .filter((p) => !p.task.claimed && p.key !== except)
+    .map((p) => ({
+      key: p.key,
+      comments: p.task.events?.length || 0,
+      minutes: Math.floor((Date.now() - waitingSince(p.task)) / 60000),
+    }))
+}
+
+// Independent of session activity: a busy agent can still have forgotten this PR.
+export function unassignedDelay(p, now = Date.now()) {
+  if (p.status !== 'waiting-for-origin' || !p.task || p.task.claimed || p.paused || p.block || p.missingSince)
+    return
+  const minutes = Math.floor((now - waitingSince(p.task)) / 60000)
+  if (minutes >= 10) return { minutes, comments: p.task.events?.length || 0 }
+}
+
 export function resetBudget(p) {
   p.budget = { started: Date.now(), baseline: p.originRounds || 0 }
   delete p.budgetReached
@@ -108,6 +128,8 @@ export async function enqueue(p, s, c, events, failed) {
     p.status = 'waiting-for-origin'
     return
   }
+  // New comments rebuild the task but must not restart its waiting time.
+  const since = p.task && !p.task.claimed ? waitingSince(p.task) : Date.now()
   delete p.task
   const integration = s.conflict ? 'conflict' : s.behind ? 'behind' : null
   const evidence = failed && !integration ? await ciEvidence(p, s) : null
@@ -132,6 +154,7 @@ export async function enqueue(p, s, c, events, failed) {
     queueExit: p.queueExit,
     integration,
     created: Date.now(),
+    since,
     failed,
     // Repeated claims should not download the same broken archive again.
     jobLogRuns: evidence?.failures?.filter((f) => f.jobLogs).map((f) => f.run),
@@ -180,7 +203,15 @@ async function waitForSession(list, running, session, seconds, scope) {
       if (limitDecisions.length) return { limitDecisions }
     }
     const task = ordered(mine, session)[0]
-    if (task) return { key: task.key, status: task.status, command: 'pr-flow next' }
+    if (task) {
+      const others = unassigned(mine, session, task.key)
+      return {
+        key: task.key,
+        status: task.status,
+        command: 'pr-flow next',
+        ...(others.length ? { unassigned: others } : {}),
+      }
+    }
     const slots = scope && capacity(scope.repo, scope.initiative, active)
     if (slots?.available) return { capacity: slots, command: 'pr-flow checkpoint' }
     const following =
@@ -330,7 +361,10 @@ export function nextTask(list, jobFile, persist, session, { key, unclaimed, veri
           },
           5000,
         )
-        if (result) return result
+        if (result) {
+          const others = verify === undefined ? unassigned(list(), session, result.key) : []
+          return others.length ? { ...result, unassigned: others } : result
+        }
       }
       const attention = active
         .filter((p) => p.session === session && (p.block || p.paused))

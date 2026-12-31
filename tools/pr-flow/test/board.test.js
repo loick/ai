@@ -273,6 +273,19 @@ test('idle original agent escalates separately from GitHub errors', () => {
   assert.doesNotMatch(render(), /BLOCKED|1 errors/)
 })
 
+test('a PR nobody claimed asks for an agent check until it recovers', () => {
+  const pr = {
+    ...data.prs[0], status: 'waiting-for-origin', block: null, originLinked: true,
+    unassigned: { minutes: 12, comments: 10 },
+  }
+  const render = (delta) => renderBoard({ ...data, prs: [{ ...pr, ...delta }] }, { columns: 140 })
+  assert.match(render(), /Not assigned · 12m · 10 comments/)
+  assert.match(render(), /pr-flow next --unclaimed/)
+  assert.match(render(), /1 agent check/)
+  assert.doesNotMatch(render({ recovery: { operation: 'read' } }), /Not assigned|agent check/)
+  assert.doesNotMatch(render({ unassigned: undefined }), /Not assigned|agent check/)
+})
+
 test('one shared GitHub cooldown for multiple waiting PRs', () => {
   const pr = { ...data.prs[0], status: 'verifying', block: null, writeWait: true }
   const githubWrites = {

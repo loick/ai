@@ -169,6 +169,7 @@ test('one retry rechecks live work and expires on a new prompt or lost eligibili
     assert.equal(stop(true), '')
     expectTask(stop())
     expectTask(stop(true))
+    expectTask(stop(true))
     assert.equal(stop(true), '')
 
     save(file, job)
@@ -203,6 +204,46 @@ test('one retry rechecks live work and expires on a new prompt or lost eligibili
     fs.rmSync(daemon, { force: true })
     fs.rmSync(state + '/stopped.json', { force: true })
     fs.rmSync(file, { force: true })
+  }
+})
+
+test('Stop names each forgotten PR, holds once more per PR and always lets the turn end', () => {
+  const session = 'forgotten'
+  const daemon = state + '/daemon.json'
+  const make = (n, delta) => ({
+    session, key: 'demo/app#' + n, status: 'waiting-for-origin', requests: [],
+    task: { created: n, events: [{ body: 'private' }] }, ...delta,
+  })
+  const store = (job) => save(state + '/prs/forgotten-' + job.key.split('#')[1] + '.json', job)
+  const claimed = make(61, { status: 'with-origin', task: { created: 1, claimed: 1, events: [] } })
+  store(claimed)
+  store(make(62))
+  store(make(63))
+  store(make(64, { key: 'bad key#64' }))
+  store(make(65, { paused: true }))
+  save(daemon, { pid: process.pid })
+  const stop = (active = true) => hook(session, 'Stop', active)
+  try {
+    const { reason } = JSON.parse(stop(false))
+    assert.match(reason, /Not assigned yet: demo\/app#62 \(1 comment\), demo\/app#63 \(1 comment\)\./)
+    assert.doesNotMatch(reason, /private|bad key|#61|#65/)
+    let holds = 1
+    for (let output; (output = stop()); ) {
+      assert.equal(JSON.parse(output).decision, 'block')
+      assert.ok(++holds < 10)
+    }
+    assert.equal(holds, 5)
+
+    // Dispatching everything drops the extra holds.
+    stop(false)
+    for (const n of [62, 63]) store({ ...claimed, key: 'demo/app#' + n })
+    fs.rmSync(state + '/prs/forgotten-64.json')
+    const last = JSON.parse(stop()).reason
+    assert.doesNotMatch(last, /Not assigned/)
+    assert.equal(stop(), '')
+  } finally {
+    fs.rmSync(daemon, { force: true })
+    for (const n of [61, 62, 63, 64, 65]) fs.rmSync(state + '/prs/forgotten-' + n + '.json', { force: true })
   }
 })
 

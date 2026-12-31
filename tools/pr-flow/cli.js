@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { incident } from './diagnostics.js'
 import { recovering, withRecovery } from './recovery.js'
 import { originSession } from './progress.js'
-import { bindOrigin, handleTask, nextTask, pauseTask, resetBudget, sessionFor, waitForWork } from './origin.js'
+import { bindOrigin, handleTask, nextTask, pauseTask, resetBudget, sessionFor, unassignedDelay, waitForWork } from './origin.js'
 import { githubWriteStatus, resetBackoff } from './github-writes.js'
 import { refreshWorktreeLocks, syncWorktreeLocks } from './worktree-locks.js'
 import { originDelay } from './origin-monitor.js'
@@ -138,6 +138,7 @@ function rows(resolveWorktree) {
       cleanupWarning: p.cleanupWarning,
       originLinked: Boolean(p.session),
       originDelay: originDelay(p),
+      unassigned: unassignedDelay(p),
       claimedAt: p.task?.claimed,
       unpublished: p.task?.unpublished,
       activity: p.activity || [],
@@ -286,6 +287,8 @@ async function control(key) {
             p.resumeLoop = true
             delete p.loopReason
           }
+          // Time on hold is not time forgotten by the agent.
+          if (p.task) p.task.since = Date.now()
           p.paused = false
           p.block = null
           delete p.proposal
