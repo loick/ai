@@ -228,7 +228,10 @@ test('Stop names each forgotten PR, holds once more per PR and always lets the t
     assert.match(reason, /Not assigned yet: demo\/app#62 \(1 comment\), demo\/app#63 \(1 comment\)\./)
     assert.doesNotMatch(reason, /private|bad key|#61|#65/)
     let holds = 1
-    while (stop()) assert.ok(++holds < 10)
+    for (let output; (output = stop()); ) {
+      assert.equal(JSON.parse(output).decision, 'block')
+      assert.ok(++holds < 10)
+    }
     assert.equal(holds, 5)
 
     // Dispatching everything drops the extra holds.

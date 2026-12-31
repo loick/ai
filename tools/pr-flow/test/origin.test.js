@@ -75,6 +75,27 @@ test('an unclaimed PR is overdue after ten minutes, even when new comments rebui
   await enqueue(p, s, c, [{ id: 'later', source: 'bot', body: 'Later' }], false)
   assert.ok(p.task.since > start)
 })
+test('next names the PRs still waiting behind a claim, but verification stays minimal', async () => {
+  const { fingerprint } = await import('../github.js')
+  const [claimed, forgotten] = [make(56), make(57)]
+  claimed.snapshot = { head: 'abc', base: 'base', events: [] }
+  claimed.status = 'with-origin'
+  Object.assign(claimed.task, { claimed: 1, requests: [], answers: [], revision: fingerprint(claimed.snapshot) })
+  const next = (prs, opt) => nextTask(() => prs, jobFile, persist, 'owner', opt)
+  persist(claimed)
+  try {
+    const task = await next([claimed, forgotten])
+    assert.equal(task.key, claimed.key)
+    assert.deepEqual(task.unassigned.map((p) => p.key), [forgotten.key])
+    assert.equal((await next([claimed])).unassigned, undefined)
+    assert.deepEqual(await next([claimed, forgotten], { key: claimed.key, verify: task.claimToken }), {
+      verified: true,
+      key: claimed.key,
+    })
+  } finally {
+    fs.rmSync(jobFile(claimed.key), { force: true })
+  }
+})
 test('keyed next reads only its own job and respects eligibility', async () => {
   const p = make(41)
   p.paused = true

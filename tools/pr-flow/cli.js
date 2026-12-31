@@ -287,6 +287,8 @@ async function control(key) {
             p.resumeLoop = true
             delete p.loopReason
           }
+          // Time on hold is not time forgotten by the agent.
+          if (p.task) p.task.since = Date.now()
           p.paused = false
           p.block = null
           delete p.proposal
