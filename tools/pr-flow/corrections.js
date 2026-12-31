@@ -41,6 +41,8 @@ export function stop(p, reason, kind = 'decision') {
   p.block = reason
   p.status = 'needs-attention'
 }
+// Watches saved by older versions carry the reason with a decision kind.
+export const waitingForBase = (p) => /^Base also fails/.test(p.block)
 export async function learn(p, text) {
   if (!text || !p.initiative) return
   const file = initiative(p.repo, p.initiative)

@@ -115,7 +115,7 @@ export async function enqueue(p, s, c, events, failed) {
     return stop(p, 'No actionable CI diagnostics. Inspect manually.')
   if (evidence?.baseFailure) {
     p.proposal = 'Investigate failing workflow on base before opening a separate fix.'
-    return stop(p, 'Base also fails. Inspect and consider a separate PR.')
+    return stop(p, 'Base also fails. Follow-up resumes when the PR, its base or its CI result changes.', 'base')
   }
   const current = signals(events, p.findings, evidence?.failures)
   const { hint, reason } = recurrence(p.attempts || [], current)

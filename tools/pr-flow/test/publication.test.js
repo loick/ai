@@ -1138,6 +1138,56 @@ test('a lost thread resolution response can be confirmed without paging unrelate
   assert.equal(read(home + '/pr.json').reviewThreads.nodes[0].isResolved, true)
 })
 
+test('a base failure holds follow-up only until the head, base or CI changes', async () => {
+  const author = { login: 'me' }
+  const review = (base) => ({
+    author,
+    state: 'COMMENTED',
+    body: '🤖 PR Flow · <!-- pr-flow-review:' + hash('new:' + base) + ' -->',
+  })
+  const pr = (base, state) => ({
+    state: 'OPEN',
+    author,
+    headRefOid: 'new',
+    baseRefOid: base,
+    headRefName: 'topic',
+    baseRefName: 'main',
+    comments: group([]),
+    reviews: group([review('base'), review('base2')]),
+    reviewThreads: group([]),
+    commits: { nodes: [{ commit: { statusCheckRollup: { state } } }] },
+  })
+  const p = {
+    root: home, repo: 'acme/demo', key: 'acme/demo#43', number: 43, mode: 'draft',
+    seen: [], requests: [], findings: [], reviewed: 'new', reviewBase: 'base',
+    status: 'needs-attention', blockKind: 'decision',
+    block: 'Base also fails. Inspect and consider a separate PR.',
+  }
+  const file = jobFile(p.key)
+  const poll = async (data, delta) => {
+    save(home + '/pr.json', data)
+    persist({ ...p, ...delta })
+    await tickOne(p.key, true)
+    return read(file)
+  }
+  try {
+    assert.equal((await poll(pr('base', 'FAILURE'))).block, p.block)
+    assert.equal((await poll(pr('base', 'SUCCESS'), { paused: true })).block, p.block)
+    const green = await poll(pr('base', 'SUCCESS'))
+    assert.equal(green.block, null)
+    assert.equal(green.status, 'ready-for-you')
+    const moved = await poll(pr('base2', 'PENDING'))
+    assert.equal(moved.block, null)
+    assert.equal(moved.status, 'waiting-for-ci')
+    // Still failing after the base moved: the hold is lifted and evidence is read again.
+    assert.notEqual((await poll(pr('base2', 'FAILURE'))).block, p.block)
+    const stacked = await poll(pr('base2', 'FAILURE'), { parent: 'acme/demo#1', snapshot: { base: 'base' } })
+    assert.match(stacked.block, /Review rebase or restack/)
+  } finally {
+    fs.rmSync(file, { force: true })
+  }
+})
+
 test('the watcher retries exhausted reads on later polls and clears only a proven review block', async () => {
   const p = {
     root: home,

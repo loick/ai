@@ -95,6 +95,19 @@ test('human disagreements are decisions and handoff is a normal wait', () => {
   assert.doesNotMatch(queued, /DECISION NEEDED|BLOCKED/)
 })
 
+test('a failing base is a wait, not a decision or an error', () => {
+  for (const blockKind of ['base', 'decision', undefined]) {
+    const block = 'Base also fails. Inspect and consider a separate PR.'
+    const text = renderBoard(
+      { ...data, prs: [{ ...data.prs[0], block, blockKind }] },
+      { tty: false, columns: 140 },
+    )
+    assert.match(text, /Waiting for base {2}·/)
+    assert.match(text, /1 waiting for base/)
+    assert.doesNotMatch(text, /DECISION NEEDED|BLOCKED|1 decisions|1 errors/)
+  }
+})
+
 test('agent commands stay in details and missing session links remain visible', () => {
   const draw = (originLinked, details, status = 'waiting-for-origin') =>
     renderBoard(

@@ -33,7 +33,7 @@ import { capacity, checkReservation, localWork, published } from './work.js'
 import { deltaDecisions, review, localReviewPolicy, reviewInputs, validationJob } from './review.js'
 import { snapshot, fetchRefs, advance, manualFeedback, humanReview, replyPublished } from './github.js'
 import { bindOrigin, budgetReached, enqueue, ordered, resetBudget } from './origin.js'
-import { stop, finishResponses } from './corrections.js'
+import { stop, finishResponses, waitingForBase } from './corrections.js'
 import { archive, remember, recall, flushHistory, watcherHistory } from './history.js'
 import { record, initiative } from './publish.js'
 export { jobFile }
@@ -904,6 +904,19 @@ async function pollPR(key, manual, shadow) {
       if (!cooling && (await recoverPublication(p, s))) {
         p.block = null
         delete p.blockKind
+        saveNow()
+      }
+      // shortcut: a base rerun on unchanged commits needs resume, poll base runs if that proves common
+      if (
+        !cooling &&
+        !p.paused &&
+        waitingForBase(p) &&
+        (p.reviewed !== s.head || p.reviewBase !== s.base || !['FAILURE', 'ERROR'].includes(s.ci))
+      ) {
+        p.block = null
+        delete p.blockKind
+        delete p.proposal
+        p.status = 'queued'
         saveNow()
       }
       if (!cooling && !p.paused && !p.block && !p.pollRetry) {

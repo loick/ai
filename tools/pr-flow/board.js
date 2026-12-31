@@ -2,6 +2,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { sep } from 'node:path'
 import { run } from './store.js'
+import { waitingForBase } from './corrections.js'
 
 async function listWorktrees(root) {
   const env = { ...process.env }
@@ -217,17 +218,18 @@ export function renderBoard(
     }
   }
   const decision = (p) =>
-    !p.paused && p.block &&
+    !p.paused && p.block && !waitingForBase(p) &&
     (p.blockKind === 'decision' ||
       (!p.blockKind &&
-        /^(Human objection dismissed|Review rebase or restack|Confirm disagreement|Base also fails|No actionable CI)/.test(
+        /^(Human objection dismissed|Review rebase or restack|Confirm disagreement|No actionable CI)/.test(
           p.block,
         )))
   const ready = prs.filter((p) => p.status === 'ready-for-you' && !p.block && !p.recovery).length
   const retries = prs.filter((p) => p.recovery && !p.block).length
   const decisions = prs.filter(decision).length
   const alerts = prs.filter((p) => p.originDelay?.alert && !p.recovery).length
-  const blocked = prs.filter((p) => p.block && !p.paused).length - decisions
+  const baseWaits = prs.filter((p) => !p.paused && waitingForBase(p)).length
+  const blocked = prs.filter((p) => p.block && !p.paused).length - decisions - baseWaits
   card(blue, (row) => {
     row(
       [
@@ -252,6 +254,7 @@ export function renderBoard(
         planned.length + ' not started',
         retries ? retries + ' recovering' : null,
         decisions ? decisions + ' decisions' : null,
+        baseWaits ? baseWaits + ' waiting for base' : null,
         alerts ? alerts + (alerts === 1 ? ' agent check' : ' agent checks') : null,
         blocked ? blocked + ' errors' : null,
       ]
@@ -279,7 +282,7 @@ export function renderBoard(
       row('Nothing tracked yet · Start with pr-flow watch NUMBER')
   })
   const priority = (p) =>
-    p.block || (p.originDelay?.alert && !p.recovery)
+    (p.block && !waitingForBase(p)) || (p.originDelay?.alert && !p.recovery)
       ? 0
       : p.status === 'waiting-for-origin'
         ? 1
@@ -306,34 +309,39 @@ export function renderBoard(
   }
   for (const p of [...prs].sort((a, b) => priority(a) - priority(b))) {
     const waiting = decision(p)
+    const baseWait = !p.paused && waitingForBase(p)
     const manual = p.status === 'waiting-for-reviewer' && p.humanReview?.pending
     const delay = !p.recovery && p.originDelay
     const accent = waiting
       ? amber
-      : (p.block && !p.paused) || delay?.alert
-        ? red
-        : delay || p.recovery || manual || p.status === 'missing-worktree'
-          ? amber
-          : p.status === 'ready-for-you'
-            ? green
-            : p.status === 'in-merge-queue'
-              ? '1;94'
-              : ['waiting-for-ci', 'ci-delayed', 'waiting-for-reviewer'].includes(p.status)
-                ? '1;95'
-                : blue
+      : baseWait
+        ? '1;95'
+        : (p.block && !p.paused) || delay?.alert
+          ? red
+          : delay || p.recovery || manual || p.status === 'missing-worktree'
+            ? amber
+            : p.status === 'ready-for-you'
+              ? green
+              : p.status === 'in-merge-queue'
+                ? '1;94'
+                : ['waiting-for-ci', 'ci-delayed', 'waiting-for-reviewer'].includes(p.status)
+                  ? '1;95'
+                  : blue
     const link = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(p.url) ? p.url : null
     card(accent, (row) => {
       row(
         [
           waiting
             ? 'DECISION NEEDED'
-            : p.block && !p.paused
-              ? '! BLOCKED'
-              : p.recovery
-                ? 'RECOVERING'
-                : manual
-                  ? 'Your turn'
-                  : p.writeWait ? 'Waiting to write to GitHub' : labels[p.status] || p.status.replaceAll('-', ' '),
+            : baseWait
+              ? 'Waiting for base'
+              : p.block && !p.paused
+                ? '! BLOCKED'
+                : p.recovery
+                  ? 'RECOVERING'
+                  : manual
+                    ? 'Your turn'
+                    : p.writeWait ? 'Waiting to write to GitHub' : labels[p.status] || p.status.replaceAll('-', ' '),
           p.key,
           p.draft ? 'Draft' : null,
           p.mergeQueue
@@ -414,7 +422,7 @@ export function renderBoard(
           row('Retry required · pr-flow resume ' + p.key, amber)
         } else {
           row('Reason · ' + p.block, accent)
-          row('Inspect · pr-flow show ' + p.key, amber)
+          row('Inspect · pr-flow show ' + p.key, baseWait ? undefined : amber)
           if (p.budgetReached && !p.paused) row('Restart limits · pr-flow resume ' + p.key, amber)
           if (p.loopReason && !p.paused)
             row('Continue once · pr-flow resume ' + p.key + ' · or take over manually', amber)
