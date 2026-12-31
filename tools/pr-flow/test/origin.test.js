@@ -87,7 +87,9 @@ test('next names the PRs still waiting behind a claim, but verification stays mi
     const task = await next([claimed, forgotten])
     assert.equal(task.key, claimed.key)
     assert.deepEqual(task.unassigned.map((p) => p.key), [forgotten.key])
-    assert.equal((await next([claimed])).unassigned, undefined)
+    const alone = await next([claimed])
+    assert.equal(alone.key, claimed.key)
+    assert.equal(alone.unassigned, undefined)
     assert.deepEqual(await next([claimed, forgotten], { key: claimed.key, verify: task.claimToken }), {
       verified: true,
       key: claimed.key,
