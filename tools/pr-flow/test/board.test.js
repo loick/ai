@@ -104,7 +104,9 @@ test('a failing base is a wait, not a decision or an error', () => {
     )
     assert.match(text, /Waiting for base {2}·/)
     assert.match(text, /1 waiting for base/)
-    assert.doesNotMatch(text, /DECISION NEEDED|BLOCKED|1 decisions|1 errors/)
+    assert.match(text, /Follow-up resumes when/)
+    assert.match(text, /If only the base was rerun · pr-flow resume/)
+    assert.doesNotMatch(text, /DECISION NEEDED|BLOCKED|1 decisions|1 errors|separate PR/)
   }
 })
 

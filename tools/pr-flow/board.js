@@ -2,7 +2,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { sep } from 'node:path'
 import { run } from './store.js'
-import { waitingForBase } from './corrections.js'
+import { baseWaitReason, waitingForBase } from './corrections.js'
 
 async function listWorktrees(root) {
   const env = { ...process.env }
@@ -421,8 +421,9 @@ export function renderBoard(
           )
           row('Retry required · pr-flow resume ' + p.key, amber)
         } else {
-          row('Reason · ' + p.block, accent)
+          row('Reason · ' + (baseWait ? baseWaitReason : p.block), accent)
           row('Inspect · pr-flow show ' + p.key, baseWait ? undefined : amber)
+          if (baseWait) row('If only the base was rerun · pr-flow resume ' + p.key)
           if (p.budgetReached && !p.paused) row('Restart limits · pr-flow resume ' + p.key, amber)
           if (p.loopReason && !p.paused)
             row('Continue once · pr-flow resume ' + p.key + ' · or take over manually', amber)

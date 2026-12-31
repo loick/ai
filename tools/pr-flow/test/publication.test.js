@@ -11,6 +11,7 @@ process.env.PATH = home + path.delimiter + process.env.PATH
 const { addedLines, changedLines, publicationDiff, verified, payload, reviewPolicy, draftMismatch } = await import('../review-publication.js')
 const { snapshot, advance, resolve, reply, reconcileReplies, draftComments } = await import('../github.js')
 const { jobFile, persist, processSnapshot, tickOne } = await import('../watcher.js')
+const { baseWaitReason } = await import('../corrections.js')
 const { config, save, read, git, hash, files, state } = await import('../store.js')
 const group = (nodes) => ({ nodes, totalCount: nodes.length })
 const candidate = {
@@ -103,6 +104,10 @@ if(cursor){
 }else if(process.argv.some(arg=>arg.includes('enqueuePullRequest'))){
  if(!process.argv.includes('id=PR42')||!process.argv.includes('head=new')||pr.rejectQueue)process.exit(1)
  log({data:{enqueuePullRequest:{mergeQueueEntry:{position:3,state:'QUEUED'}}}})
+}else if(process.argv[2]==='run'&&process.argv[3]==='list'){
+ log(pr.failedCommits.includes(process.argv[5])?[{databaseId:7,workflowName:'CI',conclusion:'failure'}]:[])
+}else if(process.argv[2]==='run'&&process.argv[3]==='view'){
+ console.log('CI error')
 }else if(process.argv[2]==='pr'&&process.argv[3]==='merge'){
  fs.writeFileSync(home+'/merge',JSON.stringify(process.argv))
 }else if(process.argv.some(arg=>arg.includes('addPullRequestReviewThreadReply'))){
@@ -1138,22 +1143,23 @@ test('a lost thread resolution response can be confirmed without paging unrelate
   assert.equal(read(home + '/pr.json').reviewThreads.nodes[0].isResolved, true)
 })
 
-test('a base failure holds follow-up only until the head, base or CI changes', async () => {
+test('a base failure holds follow-up until the head or base changes or CI stops failing', async () => {
   const author = { login: 'me' }
-  const review = (base) => ({
+  const review = (base, head = 'new') => ({
     author,
     state: 'COMMENTED',
-    body: '🤖 PR Flow · <!-- pr-flow-review:' + hash('new:' + base) + ' -->',
+    body: '🤖 PR Flow · <!-- pr-flow-review:' + hash(head + ':' + base) + ' -->',
   })
-  const pr = (base, state) => ({
+  const pr = (base, state, head = 'new', failedCommits = [head]) => ({
     state: 'OPEN',
     author,
-    headRefOid: 'new',
+    failedCommits,
+    headRefOid: head,
     baseRefOid: base,
     headRefName: 'topic',
     baseRefName: 'main',
     comments: group([]),
-    reviews: group([review('base'), review('base2')]),
+    reviews: group([review('base'), review('base2'), review('base', 'newer')]),
     reviewThreads: group([]),
     commits: { nodes: [{ commit: { statusCheckRollup: { state } } }] },
   })
@@ -1179,8 +1185,16 @@ test('a base failure holds follow-up only until the head, base or CI changes', a
     const moved = await poll(pr('base2', 'PENDING'))
     assert.equal(moved.block, null)
     assert.equal(moved.status, 'waiting-for-ci')
-    // Still failing after the base moved: the hold is lifted and evidence is read again.
-    assert.notEqual((await poll(pr('base2', 'FAILURE'))).block, p.block)
+    for (const data of [pr('base2', 'FAILURE'), pr('base', 'FAILURE', 'newer')]) {
+      const resumed = await poll(data)
+      assert.equal(resumed.block, null)
+      assert.equal(resumed.status, 'waiting-for-origin')
+    }
+    // Only the new base commit has a failed run, so this hold proves it was looked up.
+    const held = await poll(pr('base2', 'FAILURE', 'new', ['new', 'base2']))
+    assert.equal(held.block, baseWaitReason)
+    assert.equal(held.blockKind, 'base')
+    assert.equal(held.status, 'needs-attention')
     const stacked = await poll(pr('base2', 'FAILURE'), { parent: 'acme/demo#1', snapshot: { base: 'base' } })
     assert.match(stacked.block, /Review rebase or restack/)
   } finally {
