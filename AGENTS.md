@@ -26,6 +26,5 @@ Create temporary worktrees unlocked so Orca can clean them up after merge. Use `
 
 ## Shell output
 
-Native RTK hooks rewrite supported shell commands in Claude Code and Codex. Use `rtk proxy` when unfiltered output is needed.
-
-@RTK.md
+- Use plain commands by default, especially for code, searches, diffs, debugging, and output consumed by another command.
+- When available, use `rtk test <command>` for noisy test suites or `rtk err <command>` for verbose builds and lint runs when a failure summary is enough. If details are missing, rerun the failing step unfiltered.

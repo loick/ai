@@ -21,7 +21,7 @@ A mindset, not a rulebook. The principles are stable; the numbers and mechanics 
 
 The [PR Flow toolkit](./tools/pr-flow/README.md) includes six skills, a terminal board and an on-demand watcher. Use `/pr` for reviewed publication or to draft the description alone. The watcher requires Node 22+, Git and an authenticated GitHub CLI. Installation alone does not start it.
 
-Portable AI coding-agent config, shared across machines and tools. `install.sh` links `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to the same `AGENTS.md`, and exposes the shared `RTK.md` guide to both clients. Custom skills are linked into `~/.claude/skills` for Claude Code and `~/.agents/skills` for Codex. Remote skills are installed for Claude Code, Codex, and Cursor. Plugins and MCP servers are configured for both clients. Slash commands are configured for Claude Code. Both clients default to automatic approval review: `auto` mode in Claude Code, `auto_review` with the `workspace-write` sandbox in Codex.
+Portable AI coding-agent config, shared across machines and tools. `install.sh` links `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to the same `AGENTS.md`. Custom skills are linked into `~/.claude/skills` for Claude Code and `~/.agents/skills` for Codex. Remote skills are installed for Claude Code, Codex, and Cursor. Plugins and MCP servers are configured for both clients. Slash commands are configured for Claude Code. Both clients default to automatic approval review: `auto` mode in Claude Code, `auto_review` with the `workspace-write` sandbox in Codex.
 
 ### Prerequisites
 
@@ -32,7 +32,7 @@ brew install jq node
 brew install --cask claude-code
 ```
 
-RTK must also be installed and support `rtk hook claude` and `rtk hook codex` (verified with RTK 1.1.0). The installer registers these native hooks, preserving other hooks and settings. Codex uses `$CODEX_HOME` when set, otherwise `~/.codex`.
+RTK is optional (`brew install rtk`). Agents can use it explicitly to summarize noisy test, build and lint output. Shell commands run unfiltered by default.
 
 Optional, for React Native / Expo debugging on simulators and emulators: `npx @swmansion/argent@latest init` installs the `argent` CLI, which `setup-mcp.sh` wires up as an MCP server (skipped automatically if the CLI isn't present).
 
@@ -43,11 +43,11 @@ cp .env.example .env   # fill in your tokens
 ./install.sh
 ```
 
-Re-run `./install.sh` to reconcile the managed configuration. Native RTK hook declarations are deduplicated on each run. Restart Claude Code and Codex afterward so new sessions load the hooks and shared instructions. Use this installer for RTK setup: running `rtk init` directly can rewrite the shared documents through their symlinks.
+Re-run `./install.sh` on each machine after updating this repo. It removes the previous RTK hooks and links to the old guide while preserving other hooks and settings. Codex uses `$CODEX_HOME` when set, otherwise `~/.codex`. Restart Claude Code and Codex afterward. Skip `rtk init` to keep automatic rewriting off.
 
 Each run also removes skills, commands, plugins and MCP servers that this repo listed at an earlier install and no longer lists. Anything it never listed stays in place. Run `./install.sh --dry-run` to preview the removals. Installed items are recorded in `~/.local/state/ai/installed.json`; removed files go to the Trash, or to `~/.local/state/ai/removed` without one.
 
-Check registration with `rtk init --show` and `rtk init --codex --show`. In Codex, open `/hooks` and review/trust the new RTK hook before testing: newly added or changed non-managed hooks are skipped until trusted. Verify a supported command is rewritten once in each client. Run `node --test setup-rtk.test.mjs prune.test.mjs` for the configuration merge and removal checks.
+Run `node --test setup-rtk.test.mjs prune.test.mjs` for the configuration merge and removal checks.
 
 After downloading remote skills, the installer applies `patches/grilling.patch` to ask one question at a time. Upstream remains the source; if the patch no longer applies, installation fails so the customization can be reviewed.
 
@@ -64,7 +64,6 @@ Use `/pr-feedback <GitHub PR URL>` to watch a PR until it merges and decide on f
 ### Layout
 
 - `AGENTS.md`: global agent instructions (`CLAUDE.md` is a symlink)
-- `RTK.md`: rule file `@`-imported by `AGENTS.md`
 - `skills/`: custom skills; `skills.txt`: remote skills to install
 - `commands/`: global slash commands
 - `plugins.txt`: Claude Code and Codex plugins and their marketplaces
